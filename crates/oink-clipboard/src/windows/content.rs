@@ -597,12 +597,13 @@ mod tests {
                 }
             }
 
-            let local = tempfile::tempdir().unwrap();
-            let screen_clip = local
-                .path()
-                .join(r"Packages\MicrosoftWindows.Client.Core_cw5n1h2txyewy\TempState\ScreenClip");
+            let temp = tempfile::tempdir().unwrap();
+            // Windows reports the local app data folder by its long name. TEMP can
+            // hold a short (8.3) one, as on hosted runners.
+            let local = temp.path().canonicalize().unwrap();
+            let screen_clip = local.join(r"Packages\MicrosoftWindows.Client.Core_cw5n1h2txyewy\TempState\ScreenClip");
             std::fs::create_dir_all(&screen_clip).unwrap();
-            let ordinary = local.path().join("image.png");
+            let ordinary = local.join("image.png");
             let temporary = screen_clip.join("image.PNG");
             let other = screen_clip.join("image.jpg");
             for path in [&ordinary, &temporary, &other] {
@@ -642,7 +643,7 @@ mod tests {
                     captured.items[0].representations[1].aspect = aspect.0;
                 }
                 let original = captured.clone();
-                let files = capture_file_paths(&object, &mut captured, Some(local.path())).unwrap();
+                let files = capture_file_paths(&object, &mut captured, Some(&local)).unwrap();
                 match files {
                     ClipboardFiles::Real(files) => {
                         captured = captured.with_roots(files.roots());

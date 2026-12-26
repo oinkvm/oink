@@ -46,5 +46,6 @@ export default defineConfig({
   },
   envPrefix: ["VITE_", "TAURI_ENV_"],
   build: { target: "es2022", outDir: "dist", emptyOutDir: true, sourcemap: symbols ? "hidden" : false },
-  test: { include: ["src/**/*.test.{ts,tsx}"], exclude: ["**/*.slow.test.*"], environment: "node", maxWorkers: 4 },
+  // The first test of a file also loads the page under test; that takes over 5 s on the slowest hosted runner.
+  test: { include: ["src/**/*.test.{ts,tsx}"], exclude: ["**/*.slow.test.*"], environment: "node", maxWorkers: 4, testTimeout: 20_000 },
 });
