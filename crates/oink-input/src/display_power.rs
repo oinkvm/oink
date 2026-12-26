@@ -75,6 +75,8 @@ mod platform {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::lid_closed;
+#[cfg(windows)]
 mod platform {
     use super::InputError;
     use std::collections::HashMap;
@@ -90,6 +92,11 @@ mod platform {
     use windows::core::GUID;
 
     const DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+    const LID_STATE: GUID = GUID::from_u128(0xba3e0f4d_b817_4094_a2d1_d56379e6a0f3);
+    static LID: AtomicU32 = AtomicU32::new(UNKNOWN);
+    pub(crate) fn lid_closed() -> bool {
+        LID.load(Ordering::Relaxed) == 0
+    }
     const UNKNOWN: u32 = u32::MAX;
     // Callback contexts are unique integer tokens, never dereferenced pointers. Removing
     // a subscription is safe even if a callback races with unregister (or it fails).
@@ -102,6 +109,7 @@ mod platform {
     #[derive(Debug)]
     pub(super) struct Monitor {
         registration: usize,
+        lid: Option<usize>,
         token: usize,
         state: Arc<AtomicU32>,
     }
@@ -135,7 +143,18 @@ mod platform {
                     result.0
                 )));
             }
+            let mut lid = std::ptr::null_mut();
+            // SAFETY: same opaque callback context as display. No lid on many desktops.
+            let status = unsafe {
+                PowerSettingRegisterNotification(
+                    &LID_STATE,
+                    DEVICE_NOTIFY_CALLBACK,
+                    HANDLE((&params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast_mut().cast()),
+                    &mut lid,
+                )
+            };
             Ok(Self {
+                lid: (status.0 == 0).then_some(lid as usize),
                 registration: registration as usize,
                 token,
                 state,
@@ -152,6 +171,12 @@ mod platform {
     impl Drop for Monitor {
         fn drop(&mut self) {
             states().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.token);
+            if let Some(lid) = self.lid {
+                // SAFETY: uniquely owned successful lid registration.
+                unsafe {
+                    let _ = PowerSettingUnregisterNotification(HPOWERNOTIFY(lid as isize));
+                }
+            }
             // SAFETY: handle belongs to this monitor and is unregistered exactly once.
             let result = unsafe { PowerSettingUnregisterNotification(HPOWERNOTIFY(self.registration as isize)) };
             if result.0 != 0 {
@@ -166,7 +191,7 @@ mod platform {
         // SAFETY: for this notification Windows supplies POWERBROADCAST_SETTING, valid
         // throughout the callback. Its variable-length Data is checked before reading.
         let setting = unsafe { &*setting.cast::<POWERBROADCAST_SETTING>() };
-        if setting.PowerSetting != DISPLAY_STATE || setting.DataLength != 4 {
+        if setting.DataLength != 4 {
             return 0;
         }
         // SAFETY: Windows guarantees DataLength bytes; Data may not be u32 aligned.
@@ -176,7 +201,11 @@ mod platform {
             .unwrap_or_else(|e| e.into_inner())
             .get(&(context as usize))
         {
-            state.store(value, Ordering::Relaxed);
+            if setting.PowerSetting == LID_STATE {
+                LID.store(value, Ordering::Relaxed);
+            } else if setting.PowerSetting == DISPLAY_STATE {
+                state.store(value, Ordering::Relaxed);
+            }
         }
         0
     }

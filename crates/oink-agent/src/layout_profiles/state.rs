@@ -56,6 +56,28 @@ pub struct Data {
     pub replies: VecDeque<(String, String, serde_json::Value)>,
     pub previews: BTreeMap<String, (String, PreviewReply)>,
 }
+impl Data {
+    pub(super) fn receipts(&self, operations: VecDeque<LayoutOperation>) -> Result<store::Operations> {
+        let unknown = self
+            .unknown
+            .iter()
+            .flat_map(|(id, requests)| {
+                requests.iter().map(move |(device, request)| {
+                    Ok((
+                        id.clone(),
+                        *device,
+                        request.encode(model::MAX_BYTES).map_err(super::wire::invalid)?,
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(store::Operations {
+            operations,
+            digests: self.operation_digests.clone(),
+            unknown,
+        })
+    }
+}
 #[derive(Debug)]
 pub struct Observation {
     pub layout_version: dto::ConfigVersion,
@@ -110,6 +132,7 @@ impl Node {
         let layout = &applied.layout;
         let mut snapshot = ArrangementSnapshot {
             screen_shared: Vec::new(),
+            corner_blocks: Vec::new(),
             placements: Vec::new(),
             disabled: Vec::new(),
             native: Vec::new(),
@@ -175,6 +198,7 @@ impl Node {
                     .iter()
                     .any(|s| s.id.device == member.device && s.device_hidden),
             });
+            model::set_corner_block(&mut snapshot, device, layout.corner_block(member.device));
             let screens = layout
                 .screens
                 .iter()
@@ -233,9 +257,12 @@ impl Node {
             .into();
         let mut data = lock(&self.inner.profiles.data);
         if data.catalog.as_ref().is_none_or(|c| c.group != group) {
-            let catalog = select_catalog(
-                store::load(&self.inner.data_dir, group)?,
-                || super::join::awaiting_catalog(&self.inner.data_dir, group),
+            let (catalog, receipts) = select_catalog(
+                store::load_with_operations(&self.inner.data_dir, group)?,
+                || {
+                    Ok(super::join::awaiting_catalog(&self.inner.data_dir, group)?
+                        .map(|source| (source, store::Operations::default())))
+                },
                 || {
                     let c = Catalog::initial(
                         group,
@@ -244,8 +271,9 @@ impl Node {
                         observation.device_state.clone(),
                         crate::layout_sync::now_ms(),
                     )?;
-                    store::save(&self.inner.data_dir, &c)?;
-                    Ok(c)
+                    let receipts = store::Operations::default();
+                    store::save_with_operations(&self.inner.data_dir, &c, &receipts)?;
+                    Ok((c, receipts))
                 },
             )?;
             #[cfg(test)]
@@ -253,11 +281,6 @@ impl Node {
                 loaded.wait();
                 resume.wait();
             }
-            let receipts = if catalog.group == group {
-                store::load_operations(&self.inner.data_dir, group)?
-            } else {
-                store::Operations::default()
-            };
             data.operations = receipts.operations;
             data.operation_digests = receipts.digests;
             data.replies.clear();
@@ -268,12 +291,14 @@ impl Node {
                     dto::LayoutArrangementRequest::decode(&bytes, model::MAX_BYTES).map_err(super::wire::invalid)?;
                 data.unknown.entry(id).or_default().push((device, request));
             }
-            let mut actual = observation.snapshot.clone();
-            actual.active_profile_id = catalog.active_profile_id.clone();
+            let mut changed = false;
             for op in &mut data.operations {
                 if op.status == OperationStatus::Running {
-                    op.after = Some(actual.clone());
+                    changed = true;
+                    let mut actual = observation.snapshot.clone();
+                    actual.active_profile_id = catalog.active_profile_id.clone();
                     op.history_required = model::history_changed(&op.before, &actual);
+                    op.after = Some(actual);
                     for owner in &mut op.owners {
                         if owner.phase == OwnerPhase::Applying {
                             owner.phase = OwnerPhase::Unknown;
@@ -291,45 +316,24 @@ impl Node {
             data.pending_layout = None;
             let mut recovered = catalog;
             for op in &mut data.operations {
-                let version = recovered.version.clone();
-                Self::autosave_operation(&mut recovered, op, self.id().into())?;
-                if recovered.version != version
-                    && let Some(save) = &op.manual_save
-                {
-                    recovered
-                        .profiles
-                        .iter_mut()
-                        .find(|p| p.id == save.profile_id)
-                        .unwrap()
-                        .saved_topology = observation.physical_topology.clone();
-                }
+                changed |= Self::autosave_operation(&mut recovered, op, self.id().into(), || {
+                    Ok(observation.physical_topology.clone())
+                })?;
             }
-            let receipts = store::Operations {
-                operations: data.operations.clone(),
-                digests: data.operation_digests.clone(),
-                unknown: data
-                    .unknown
-                    .iter()
-                    .flat_map(|(id, requests)| {
-                        requests.iter().map(move |(device, request)| {
-                            Ok((
-                                id.clone(),
-                                *device,
-                                request.encode(model::MAX_BYTES).map_err(super::wire::invalid)?,
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            };
-            if recovered.group == group {
+            // Only recovery changes require a write. A retained source catalog
+            // belongs to a different group and remains read-only.
+            if changed && recovered.group == group {
+                let receipts = data.receipts(data.operations.clone())?;
                 store::save_with_operations(&self.inner.data_dir, &recovered, &receipts)?;
             }
             self.prune_profile_hotkeys(&recovered.profiles.iter().map(|p| p.id.clone()).collect::<Vec<_>>())?;
             data.catalog = Some(recovered);
         }
         let applied_version = self.link_config().map_err(unavailable)?.applied().version.clone();
+        // A concurrent layout can win with a smaller writer ID at the same
+        // counter. Only the catalog itself uses writer order for freshness.
         if data.pending_layout.as_ref().is_some_and(|v| {
-            oink_protocol::v1::retained::version_cmp(&applied_version, v).is_ok_and(|o| o != std::cmp::Ordering::Less)
+            oink_protocol::v1::retained::layout_version_cmp(&applied_version, v).is_ok_and(|o| o.is_ge())
         }) {
             data.pending_layout = None;
         }
@@ -404,28 +408,8 @@ impl Node {
             }
         }
         let Some(catalog) = &data.catalog else { return Ok(()) };
-        let unknown = data
-            .unknown
-            .iter()
-            .flat_map(|(id, requests)| {
-                requests.iter().map(move |(device, request)| {
-                    Ok((
-                        id.clone(),
-                        *device,
-                        request.encode(model::MAX_BYTES).map_err(super::wire::invalid)?,
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        store::save_operations(
-            &self.inner.data_dir,
-            catalog.group,
-            &store::Operations {
-                operations: data.operations.clone(),
-                digests: data.operation_digests.clone(),
-                unknown,
-            },
-        )
+        let receipts = data.receipts(data.operations.clone())?;
+        store::save_operations(&self.inner.data_dir, catalog.group, &receipts)
     }
     pub(super) fn persist_catalog(&self, catalog: Catalog) -> Result<()> {
         #[cfg(test)]

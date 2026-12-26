@@ -28,14 +28,22 @@ pub struct Palette {
     pub text: [u8; 3],
     pub disabled: [u8; 3],
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuTheme {
+    Light,
+    Dark,
+}
 impl Palette {
-    pub fn resolve(high_contrast: bool, menu_theme: Option<Self>, system: Self) -> Self {
-        // Native menus can remain light while the WebView/taskbar is dark.
-        // Their own theme, not the application's preference, owns the colors.
+    fn resolve(
+        high_contrast: bool,
+        menu_theme: MenuTheme,
+        system: Self,
+        themed: impl FnOnce(MenuTheme) -> Option<Self>,
+    ) -> Self {
         if high_contrast {
             system
         } else {
-            menu_theme.unwrap_or(system)
+            themed(menu_theme).unwrap_or(system)
         }
     }
     pub fn color(self, enabled: bool) -> [u8; 3] {
@@ -142,14 +150,21 @@ mod tests {
     }
     #[test]
     fn colors_follow_the_menu_and_high_contrast_overrides_the_theme() {
-        assert_eq!(Palette::resolve(false, Some(LIGHT), DARK), LIGHT);
-        assert_eq!(Palette::resolve(false, Some(DARK), LIGHT), DARK);
+        let themed = |theme| match theme {
+            MenuTheme::Light => Some(LIGHT),
+            MenuTheme::Dark => Some(DARK),
+        };
+        assert_eq!(Palette::resolve(false, MenuTheme::Light, DARK, themed), LIGHT);
+        assert_eq!(Palette::resolve(false, MenuTheme::Dark, LIGHT, themed), DARK);
         let contrast = Palette {
             text: [255, 255, 0],
             disabled: [0, 255, 0],
         };
-        assert_eq!(Palette::resolve(true, Some(DARK), contrast), contrast);
-        assert_eq!(Palette::resolve(false, None, contrast), contrast);
+        assert_eq!(
+            Palette::resolve(true, MenuTheme::Dark, contrast, |_| unreachable!()),
+            contrast
+        );
+        assert_eq!(Palette::resolve(false, MenuTheme::Dark, contrast, |_| None), contrast);
         assert_eq!(DARK.color(false), DARK.disabled);
         assert_eq!(LIGHT.color(true), LIGHT.text);
     }
@@ -204,10 +219,12 @@ pub use platform::MenuIcons;
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::sync::LazyLock;
     use windows::{
         Win32::{
             Foundation::{COLORREF, HWND, POINT},
             Graphics::Gdi::*,
+            System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
             UI::{
                 Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
                 Controls::*,
@@ -215,8 +232,53 @@ mod platform {
                 WindowsAndMessaging::*,
             },
         },
-        core::w,
+        core::{PCSTR, w},
     };
+
+    /// What `GetProcAddress` returns, before a cast to the real signature.
+    type Ordinal = unsafe extern "system" fn() -> isize;
+    type ThemeQuery = unsafe extern "system" fn() -> u8;
+    type ThemeUpdate = unsafe extern "system" fn();
+
+    struct MenuThemeApi {
+        should_apps_use_dark_mode: ThemeQuery,
+        is_dark_mode_allowed_for_app: Option<ThemeQuery>,
+        refresh_immersive_color_policy_state: Option<ThemeUpdate>,
+        flush_menu_themes: Option<ThemeUpdate>,
+    }
+
+    static MENU_THEME_API: LazyLock<Option<MenuThemeApi>> = LazyLock::new(|| {
+        // Win32 exposes the popup's immersive color policy and theme cache via
+        // undocumented uxtheme ordinals. Tao opts the process into AllowDark.
+        // SAFETY: uxtheme is already linked for OpenThemeDataForDpi and remains
+        // loaded. These ordinals have the signatures below on supported builds
+        // (Windows 10 1809 and later) that expose them.
+        unsafe {
+            let module = GetModuleHandleW(w!("uxtheme.dll")).ok()?;
+            let ordinal = |id: u16| GetProcAddress(module, PCSTR(id as usize as *const u8));
+            Some(MenuThemeApi {
+                should_apps_use_dark_mode: std::mem::transmute::<Ordinal, ThemeQuery>(ordinal(132)?),
+                is_dark_mode_allowed_for_app: ordinal(139).map(|f| std::mem::transmute::<Ordinal, ThemeQuery>(f)),
+                refresh_immersive_color_policy_state: ordinal(104)
+                    .map(|f| std::mem::transmute::<Ordinal, ThemeUpdate>(f)),
+                flush_menu_themes: ordinal(136).map(|f| std::mem::transmute::<Ordinal, ThemeUpdate>(f)),
+            })
+        }
+    });
+
+    fn menu_theme() -> MenuTheme {
+        // SAFETY: the pointers were resolved from the linked system uxtheme.
+        // Refresh the OS's cached preference before each lookup so the next
+        // popup follows system switches even during a tray-only launch.
+        let dark = MENU_THEME_API.as_ref().is_some_and(|api| unsafe {
+            if let Some(refresh) = api.refresh_immersive_color_policy_state {
+                refresh();
+            }
+            (api.should_apps_use_dark_mode)() != 0
+                && api.is_dark_mode_allowed_for_app.is_none_or(|allowed| allowed() != 0)
+        });
+        if dark { MenuTheme::Dark } else { MenuTheme::Light }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Appearance {
@@ -227,9 +289,32 @@ mod platform {
     fn rgb(value: COLORREF) -> [u8; 3] {
         [value.0 as u8, (value.0 >> 8) as u8, (value.0 >> 16) as u8]
     }
+    fn theme_palette(owner: HWND, dpi: u32, theme: MenuTheme) -> Option<Palette> {
+        let class = match theme {
+            MenuTheme::Light => w!("Menu"),
+            // Win32's dark HMENU uses this undocumented theme class. A plain
+            // "Menu" lookup returns light-menu text even for a dark popup.
+            MenuTheme::Dark => w!("DarkMode::Menu"),
+        };
+        // SAFETY: the owner is live, the class is static, and every opened
+        // theme handle is closed before returning.
+        unsafe {
+            let handle = OpenThemeDataForDpi(Some(owner), class, dpi);
+            if handle.is_invalid() {
+                return None;
+            }
+            let normal = GetThemeColor(handle, MENU_POPUPITEM.0, MPI_NORMAL.0, TMT_TEXTCOLOR);
+            let disabled = GetThemeColor(handle, MENU_POPUPITEM.0, MPI_DISABLED.0, TMT_TEXTCOLOR);
+            let _ = CloseThemeData(handle);
+            normal.ok().zip(disabled.ok()).map(|(a, b)| Palette {
+                text: rgb(a),
+                disabled: rgb(b),
+            })
+        }
+    }
     fn appearance(owner: HWND, point: POINT) -> Appearance {
-        // SAFETY: read-only monitor/theme queries with initialized output buffers;
-        // owner is the live tray HWND, and theme handles are closed below.
+        // SAFETY: read-only monitor, color and accessibility queries with
+        // initialized output buffers; owner is the live tray HWND.
         unsafe {
             let mut dpi = GetDpiForWindow(owner).max(96);
             let mut y = dpi;
@@ -258,22 +343,13 @@ mod platform {
                 Some((&mut hc as *mut HIGHCONTRASTW).cast()),
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
-            let theme = OpenThemeDataForDpi(Some(owner), w!("Menu"), dpi);
-            let themed = if theme.is_invalid() {
-                None
-            } else {
-                let normal = GetThemeColor(theme, MENU_POPUPITEM.0, MPI_NORMAL.0, TMT_TEXTCOLOR);
-                let disabled = GetThemeColor(theme, MENU_POPUPITEM.0, MPI_DISABLED.0, TMT_TEXTCOLOR);
-                let _ = CloseThemeData(theme);
-                normal.ok().zip(disabled.ok()).map(|(a, b)| Palette {
-                    text: rgb(a),
-                    disabled: rgb(b),
-                })
-            };
+            let high_contrast = hc.dwFlags.contains(HCF_HIGHCONTRASTON);
             Appearance {
                 dpi,
                 size,
-                palette: Palette::resolve(hc.dwFlags.contains(HCF_HIGHCONTRASTON), themed, system),
+                palette: Palette::resolve(high_contrast, menu_theme(), system, |theme| {
+                    theme_palette(owner, dpi, theme)
+                }),
             }
         }
     }
@@ -350,6 +426,15 @@ mod platform {
             let appearance = appearance(owner, point);
             if self.appearance == Some(appearance) {
                 return Ok(());
+            }
+            // TrackPopupMenu can retain a previous palette after the immersive
+            // preference changes. Invalidate its process-local cache when our
+            // palette changes so the menu and its rebuilt bitmaps agree.
+            if self.appearance.is_none_or(|old| old.palette != appearance.palette)
+                && let Some(flush) = MENU_THEME_API.as_ref().and_then(|api| api.flush_menu_themes)
+            {
+                // SAFETY: UI thread and the resolved uxtheme cache-flush export.
+                unsafe { flush() };
             }
             self.appearance = None;
             for entry in &mut self.entries {

@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Button, Checkbox, Dialog, Icon, Tooltip, toast } from 'oink-ui';
 import type { DialogProps } from 'oink-ui';
 import { usePackageDrag, usePackageDropReceiver } from './PackageDrop';
@@ -51,11 +51,22 @@ function useUpdateCommand() {
   const [pending,setPending]=useState(false);
   const [failed,setFailed]=useState(false);
   const [reason,setReason]=useState<string|null>(null);
-  const send=async(command:UpdateCommand)=>{setPending(true);setFailed(false);setReason(null);try{await agent.query('update',()=>api.update(command));}catch(error){
-    if(command.type==='install'||command.type==='open_local'){setFailed(true);setReason(error instanceof ApiFailure?error.updateError??error.problem.code:null);}
-    else toast.danger({title:error instanceof ApiFailure&&error.updateError&&localErrors[error.updateError]?tr(localErrors[error.updateError]!):problemText(error instanceof ApiFailure?error.problem.code:'backend_failed')});
-  }finally{setPending(false);}};
-  return {pending,send,failed,reason};
+  // The dialog stays mounted. Retire local receipts on dismissal, while the
+  // store continues to receive the backend's progress and final state.
+  const attempt=useRef(0);
+  const reset=()=>{attempt.current++;setFailed(false);setReason(null);setPending(false);};
+  const send=async(command:UpdateCommand)=>{
+    const id=++attempt.current;
+    setPending(true);setFailed(false);setReason(null);
+    try{await agent.query('update',()=>api.update(command));}catch(error){
+      if(command.type==='install'||command.type==='open_local'){
+        if(id!==attempt.current)return;
+        setFailed(true);setReason(error instanceof ApiFailure?error.updateError??error.problem.code:null);
+      }
+      else toast.danger({title:error instanceof ApiFailure&&error.updateError&&localErrors[error.updateError]?tr(localErrors[error.updateError]!):problemText(error instanceof ApiFailure?error.problem.code:'backend_failed')});
+    }finally{if(id===attempt.current)setPending(false);}
+  };
+  return {pending,send,failed,reason,reset};
 }
 const inProgress=(phase:UpdatePhase|undefined)=>phase==='downloading'||phase==='verifying';
 const dialogTitle=(candidate:UpdateStatus['candidate']|undefined)=>candidate?tr('升级到 {0}', candidate.version):tr('更新 Oink');
@@ -82,9 +93,13 @@ export function UpgradeButton() {
 }
 
 const localErrors:Partial<Record<UpdateError,MessageKey>>={
+  repair_required:'请下载并运行新版安装包尝试修复，配对和设置会保留。',
   policy:'安装包确认已失效。请重新拖入安装包并重试。',
   transaction:'另一更新正在进行，或更新事务已失效。请重新确认后重试。',
+  rollback_unavailable:'无法验证当前版本的安装包，升级已停止。你仍可使用 Oink。请从发布页下载当前版本的原安装包，先拖入 Oink 修复，再升级。也可以在应用内检查更新。',
   storage:'无法保存更新状态。请检查磁盘空间和写入权限。',
+  installation_registration:'Windows 未将 Oink 登记为完整安装，无法在应用内更新。请下载并运行新版安装包。如果 Windows 继续卸载，请等它完成后再运行一次安装包。',
+  uninstall_interrupted:'上次 Oink 卸载没有完成，无法在应用内更新。请下载并运行新版安装包。如果 Windows 继续卸载，请等它完成后再运行一次安装包。',
   not_configured:'此版本未启用在线更新。请拖入本地安装包或前往发布页面下载安装。',
   metadata:'更新请求或安装包元数据无效。请重新拖入安装包。',
   busy:'无法准备安装。请确认系统集成可用且没有其他安装程序运行，然后重试。',
@@ -98,11 +113,11 @@ const localErrors:Partial<Record<UpdateError,MessageKey>>={
 const RELEASES='https://github.com/oinkvm/oink/releases';
 // GitHub's latest-release page skips pre-releases, which the beta channel offers.
 const releasesPage=(channel:UpdateStatus['channel']|undefined)=>channel==='beta'?RELEASES:`${RELEASES}/latest`;
-const openReleases=(channel:UpdateStatus['channel']|undefined)=>{void shell.openUrl(releasesPage(channel)).catch(()=>agent.fail('unavailable'));};
+const openReleases=(status:UpdateStatus|null)=>{void shell.openUrl(status?.error==='rollback_unavailable'?RELEASES:releasesPage(status?.channel)).catch(()=>agent.fail('unavailable'));};
 
 /** The update flow as a modal inside the main window. */
 export function UpgradeDialog({container}:{container:HTMLElement|null}) {
-  const {update,boot}=useAgent();const language=useLanguage();const open=useDialogOpen();const {pending,send:command,failed:rejected,reason}=useUpdateCommand();
+  const {update,boot}=useAgent();const language=useLanguage();const open=useDialogOpen();const {pending,send:command,failed:rejected,reason,reset}=useUpdateCommand();
   const [restoredFailure,setRestoredFailure]=useState(false);
   const [localFile,setLocalFile]=useState(false);
   // The user started a check from this dialog; its outcome is shown here even when nothing is found.
@@ -116,11 +131,12 @@ export function UpgradeDialog({container}:{container:HTMLElement|null}) {
   const localPackage=localFile||update?.candidate?.local_package===true;
   const failed=rejected||restoredFailure&&(!update||update.phase==='idle'||update.phase==='ready');
   const send=(value:UpdateCommand)=>{setRestoredFailure(false);return command(value);};
-  const discardLocal=()=>{
-    if(localPackage&&(update?.phase==='ready'||update?.phase==='failed')) {setLocalFile(false);void send({type:'cancel'});}
+  const dismissDialog=()=>{
+    // A rejected drop never took ownership of an online candidate.
+    if(localPackage&&(!update?.candidate||update.candidate.local_package)&&(update?.phase==='ready'||update?.phase==='failed'))void send({type:'cancel'});
+    reset();setLocalFile(false);setRestoredFailure(false);setRechecked(false);closeUpdateDialog();
   };
-  const dismissDialog=()=>{discardLocal();setRestoredFailure(false);setRechecked(false);closeUpdateDialog();};
-  const changeOpen=(value:boolean)=>{if(!value){discardLocal();setRestoredFailure(false);setRechecked(false);}setDialogOpen(value);};
+  const changeOpen=(value:boolean)=>{if(value)openUpdateDialog();else dismissDialog();};
   useEffect(()=>{if(boot?.open_update_failure){setRestoredFailure(true);openUpdateDialog();}},[boot?.open_update_failure]);
   // A critical update opens its dialog by itself once, the first time the
   // window is visible with it; the backend shows the window at launch.
@@ -133,7 +149,7 @@ export function UpgradeDialog({container}:{container:HTMLElement|null}) {
   },[unprompted,visible]);
   const manual=update?.phase==='disabled';
   const progress=inProgress(update?.phase)&&!failed;
-  const ready=update?.phase==='ready';
+  const ready=!failed&&update?.phase==='ready';
   const candidate=update?.candidate??null;
   const kind=localPackage?'normal':candidate?.kind??'normal';
   // A failed download keeps its candidate: the dialog offers the same build
@@ -143,7 +159,11 @@ export function UpgradeDialog({container}:{container:HTMLElement|null}) {
   // A failed check has no candidate: retry the check from here.
   const recoverable=!failed&&!localPackage&&update?.phase==='failed'&&!candidate&&!(update.error&&localErrors[update.error]);
   const offered=!localPackage&&!!candidate&&(update?.phase==='available'||retryDownload);
-  const action=failed||kind==='manual'?null:recoverable?<Button variant="accent" loading={pending} onClick={()=>{setRechecked(true);void send({type:'check'});}}>{tr('检查更新')}</Button>
+  const problem = rejected ? reason : update?.error;
+  const installationError = problem === 'installation_registration' || problem === 'uninstall_interrupted' ? problem : null;
+  const needsInstaller = !!installationError || problem === 'repair_required' || update?.phase === 'repair_required';
+  const action=needsInstaller?<Button variant="accent" onClick={()=>openReleases(update)}>{tr('下载安装包')}</Button>
+    :failed||kind==='manual'?null:recoverable?<Button variant="accent" loading={pending} onClick={()=>{setRechecked(true);void send({type:'check'});}}>{tr('检查更新')}</Button>
     :offered?<Button variant="accent" loading={pending} onClick={()=>{void send({type:'download'});}}>{tr('下载')}</Button>
     :ready&&update.candidate?<Button variant="accent" loading={pending} onClick={()=>{void send({type:'install',expected_build:update.candidate!.build});}}>{tr('重启升级')}</Button>
     :progress&&!localPackage?<Button loading={pending} onClick={()=>{void send({type:'cancel'});}}><ProgressFill value={shownProgress(update?.phase,update?.progress)}>{tr('取消下载')}</ProgressFill></Button>:null;
@@ -153,14 +173,16 @@ export function UpgradeDialog({container}:{container:HTMLElement|null}) {
   // Closing a local confirmation discards its private staged copy. A running
   // feed download continues in the background (the title-bar indicator reopens the dialog), so it reads
   // Hide next to Cancel download; without an action there is nothing to cancel.
-  const dismiss=progress?tr('隐藏'):action&&!recoverable?tr('取消'):tr('关闭');
+  const dismiss=progress?tr('隐藏'):action&&!needsInstaller&&!recoverable?tr('取消'):tr('关闭');
   const installAfterDownload=update?.install_after_download??true;
   const offersAutoInstall=!localPackage&&!!candidate&&kind!=='manual'&&(offered||progress);
   const setInstallAfterDownload=(value:boolean)=>{
     if(!update)return;
     void send({type:'set_preferences',preferences:preferencesWith(update,{install_after_download:value})});
   };
-  const errorLine=downloadFailed?tr('下载失败，请检查网络连接后重试，或前往发布页手动下载安装包后拖拽进窗口安装。')
+  const errorLine=installationError?tr(localErrors[installationError]!)
+    :needsInstaller?tr(localErrors.repair_required!)
+    :downloadFailed?tr('下载失败，请检查网络连接后重试，或前往发布页手动下载安装包后拖拽进窗口安装。')
     :kind==='manual'&&candidate?tr('版本过低，请前往发布页手动下载更新。')
     // A network failure that belongs to another build is history: the candidate now offered has not failed.
     :!localPackage&&candidate&&update?.error==='network'&&update.failed_build!==candidate.build?null
@@ -170,7 +192,7 @@ export function UpgradeDialog({container}:{container:HTMLElement|null}) {
   const notice=kind==='critical'&&candidate?.notice?releaseNotesForLanguage(candidate.notice,language):null;
   return <Dialog {...({contained:true} as Partial<DialogProps>)} open={open&&!dragging} onOpenChange={changeOpen} container={container} size={520} className="upgrade-dialog" title={dialogTitle(update?.candidate)} actions={<div className="upgrade-footer">
     <div className="upgrade-footer__row">
-      <Button variant="ghost" size="sm" className="upgrade-footer__link" leading={<Icon name="external"/>} onClick={()=>openReleases(update?.channel)}>{tr('发布页')}</Button>
+      {!needsInstaller&&<Button variant="ghost" size="sm" className="upgrade-footer__link" leading={<Icon name="external"/>} onClick={()=>openReleases(update)}>{tr('发布页')}</Button>}
       <span className="upgrade-footer__actions">
         {skippable&&<Button onClick={()=>{void send({type:'skip',expected_build:candidate!.build});closeUpdateDialog();}}>{tr('跳过此版本')}</Button>}
         <Button onClick={dismissDialog}>{dismiss}</Button>

@@ -128,6 +128,18 @@ impl OwnerStore {
             .filter(|item| item.option() != Ok(LocalOption::KeyboardDisabled))
             .collect()
     }
+    // from_raw requires strictly increasing option numbers. Both insertion
+    // paths sort them and edits replace a value under the same option. Read
+    // only the option tag while searching, never unrelated composite values.
+    fn item_index(items: &[RawValue], option: LocalOption) -> Option<usize> {
+        items
+            .binary_search_by_key(&option.number(), |raw| {
+                oink_protocol::v1::schema::required::<LocalOption>(raw.as_map().expect("validated preference"), 1)
+                    .expect("validated option")
+                    .number()
+            })
+            .ok()
+    }
     /// Frozen v1 projection: Disabled is represented by the original bool option,
     /// never by sending the local-only KeyboardMode value 2 to an old peer.
     pub fn preferences(&self) -> Vec<DevicePreference> {
@@ -164,9 +176,9 @@ impl OwnerStore {
             )
             .ok();
         }
-        self.stored_preferences()
-            .into_iter()
-            .find(|item| item.option() == Ok(option))
+        let items = store::entries(&self.raw).expect("validated items");
+        let item = DevicePreference::read(&items[Self::item_index(items, option)?]).expect("validated preference");
+        (item.option() == Ok(option)).then_some(item)
     }
     pub fn revision(&self, option: LocalOption) -> Option<u64> {
         self.item(option).and_then(|item| item.revision().ok())
@@ -261,10 +273,7 @@ impl OwnerStore {
         let RawValue::Array(items) = self.raw.get_mut(&2).expect("validated items") else {
             unreachable!()
         };
-        let index = items
-            .iter()
-            .position(|v| DevicePreference::read(v).expect("validated item").option() == item.option())
-            .expect("known option");
+        let index = Self::item_index(items, item.option().expect("validated option")).expect("known option");
         items[index] = item.write();
     }
     /// Both source modes use the same durable Disabled -> Shared release before
@@ -980,6 +989,33 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn indexed_preference_lookup_matches_the_full_scan_across_volume_edits() {
+        let mut owner = fresh();
+        let RawValue::Array(items) = owner.raw.get_mut(&2).unwrap() else {
+            unreachable!()
+        };
+        items.push(map([
+            (1, 99u32.write()),
+            (2, 7u64.write()),
+            (3, RawValue::Bytes(vec![1, 2])),
+        ]));
+        let mut owner = OwnerStore::decode(&owner.encode().unwrap()).unwrap();
+        for volume in [41u16, 42, 43] {
+            let option = LocalOption::ForwardingControls;
+            let revision = owner.revision(option).unwrap();
+            owner.edit(option, revision, map([(1, volume.write())])).unwrap();
+            let items = owner.stored_preferences();
+            for number in 1..=100 {
+                let option = LocalOption::from_number(number);
+                if option != LocalOption::KeyboardDisabled {
+                    let scanned = items.iter().find(|item| item.option() == Ok(option));
+                    assert_eq!(owner.item(option).as_ref(), scanned);
+                }
+            }
+        }
+    }
+
     #[test]
     fn keyboard_and_mouse_modes_share_runtime_and_release_lifecycle() {
         for option in [LocalOption::KeyboardMode, LocalOption::MouseMode] {

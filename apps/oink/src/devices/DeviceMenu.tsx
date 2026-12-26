@@ -12,7 +12,7 @@ import { faultReason, screenValue } from './data';
 import type { ShareKind, ShareValue } from './data';
 import type { IncomingRequest, Peer } from '../pairing/data';
 type Ctx = {
-    kind: 'device' | 'screen' | 'tray' | 'request' | 'nearby';
+    kind: 'device' | 'screen' | 'request' | 'nearby';
     id: string;
 };
 function readCtx(target: EventTarget | null): Ctx | null {
@@ -22,7 +22,7 @@ function readCtx(target: EventTarget | null): Ctx | null {
         return null;
     const i = raw.indexOf(':');
     const kind = raw.slice(0, i);
-    if (kind !== 'device' && kind !== 'screen' && kind !== 'tray' && kind !== 'request' && kind !== 'nearby')
+    if (kind !== 'device' && kind !== 'screen' && kind !== 'request' && kind !== 'nearby')
         return null;
     return { kind, id: raw.slice(i + 1) };
 }
@@ -120,7 +120,6 @@ const valueOf = (d: Device, kind: ShareKind | 'game'): string => (kind === 'game
 /** Device glyphs (keyboard, gamepad, speaker) at menu icon size, the same set as the device list. */
 const glyph = (name: GlyphName) => <span className="devmenu__glyph"><Glyph name={name} waves={name === 'speaker' ? 3 : 0}/></span>;
 const PauseIcon = <Icon><path d="M7.4 5v10M12.6 5v10"/></Icon>;
-const PowerIcon = <Icon><path d="M10 3.2v6.3M6.1 5.6a6.2 6.2 0 1 0 7.8 0"/></Icon>;
 const LeaveIcon = <Icon><path d="M8.2 3.6H5.4a1.8 1.8 0 0 0-1.8 1.8v9.2a1.8 1.8 0 0 0 1.8 1.8h2.8M12.6 6.6 16 10l-3.4 3.4M16 10H8.4"/></Icon>;
 const BlockIcon = <Icon><circle cx="10" cy="10" r="6.6"/><path d="M5.3 5.3l9.4 9.4"/></Icon>;
 const UnlockIcon = <Icon><rect x="4.5" y="9" width="11" height="7.5" rx="2"/><path d="M7.2 9V6.6a2.8 2.8 0 0 1 5.5-.7"/></Icon>;
@@ -145,9 +144,6 @@ export interface SideContextMenuProps {
     onPause: (id: string, paused: boolean) => void;
     onLeave: (id: string) => void;
     onEditAddress: (id: string) => void;
-    onShowWindow: () => void;
-    onAbout: () => void;
-    onQuit: () => void;
     onSpeaker: (id: string, a: SpeakerAction) => void;
     onAccept: (req: IncomingRequest) => void;
     onReject: (req: IncomingRequest) => void;
@@ -155,26 +151,22 @@ export interface SideContextMenuProps {
     onBlock: (peer: Peer) => void;
     onOpenChange?: (open: boolean, kind: Ctx['kind'] | null) => void;
     children: ReactNode;
-    standalone?: boolean;
 }
-export function SideContextMenu({ devices, screens = [], onHideScreen, onScreensHidden, screenEditPending = false, editableScreenDevices: _editableScreenDevices, requests, nearby, onShare, onMicrophone, onGrantPermission, onGameMode, onPause, onLeave, onEditAddress, onShowWindow, onAbout, onQuit, onAccept, onReject, onPair, onBlock, onOpenChange, children, standalone = false }: SideContextMenuProps) {
+export function SideContextMenu({ devices, screens = [], onHideScreen, onScreensHidden, screenEditPending = false, editableScreenDevices: _editableScreenDevices, requests, nearby, onShare, onMicrophone, onGrantPermission, onGameMode, onPause, onLeave, onEditAddress, onAccept, onReject, onPair, onBlock, onOpenChange, children }: SideContextMenuProps) {
     const [ctx, setCtx] = useState<Ctx | null>(null);
     const [open, setOpenState] = useState(false);
     const ctxRef = useRef<Ctx | null>(null);
     const setOpen = (o: boolean) => { setOpenState(o); onOpenChange?.(o, o ? ctxRef.current?.kind ?? null : null); };
-    const tray = standalone || ctx?.kind === 'tray';
     const screen = ctx?.kind === 'screen' ? screens.find(s => s.id === ctx.id && !s.hidden) : undefined;
-    const device = ctx?.kind === 'device' ? devices.find((d) => d.id === ctx.id)
-        : tray ? devices.find((d) => d.group === 'self') : undefined;
+    const device = ctx?.kind === 'device' ? devices.find((d) => d.id === ctx.id) : undefined;
     const request = ctx?.kind === 'request' ? requests.find((r) => r.id === ctx.id) : undefined;
     const peer = ctx?.kind === 'nearby' ? nearby.find((n) => n.id === ctx.id) : undefined;
     const alive = !!(device || screen || request || peer);
     useEffect(() => { if (open && !alive)
         setOpen(false); }, [open, alive]);
     const lastBody = useRef<ReactNode>(null);
-    const panel = !!device;
     const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
-        if (!panel)
+        if (!device)
             return;
         const root = e.currentTarget;
         const active = document.activeElement as HTMLElement | null;
@@ -209,7 +201,7 @@ export function SideContextMenu({ devices, screens = [], onHideScreen, onScreens
         const speakerSource = d.speaker.configuredMode === 'source' || d.speaker.mode === 'forwarding';
         const unavailable = (kind: ShareKind) => d.unknown || d.actionability?.[kind] === 'unavailable';
         const leaveItem = <MenuItem icon={LeaveIcon} tone="danger" onSelect={() => onLeave(d.id)}>{leave}</MenuItem>;
-        body = <Fragment key={`${tray ? 'tray' : 'device'}:${d.id}`}>
+        body = <Fragment key={`device:${d.id}`}>
           {ro ? <><MenuItem icon={anyHidden ? 'eye' : EyeOffIcon} disabled={screenEditPending} onSelect={() => onScreensHidden(d.id, !anyHidden)}>{anyHidden ? tr('显示全部屏幕') : tr('隐藏全部屏幕')}</MenuItem><MenuItem icon="edit" onSelect={() => onEditAddress(d.id)}>{tr('编辑 IP')}</MenuItem><MenuSeparator/>{leaveItem}</> : <>
             <MenuItem icon={locked ? UnlockIcon : 'lock'} disabled={unavailable('screen')} onSelect={() => onShare(d.id, 'screen', locked ? 'shared' : 'locked')}>{locked ? tr('解锁指针') : tr('锁定指针')}</MenuItem>
             <MenuItem icon={anyHidden ? 'eye' : EyeOffIcon} disabled={unavailable('screen') || screenEditPending} onSelect={() => onScreensHidden(d.id, !anyHidden)}>{anyHidden ? tr('显示全部屏幕') : tr('隐藏全部屏幕')}</MenuItem>
@@ -246,7 +238,6 @@ export function SideContextMenu({ devices, screens = [], onHideScreen, onScreens
             <MenuItem icon={d.paused ? 'play' : PauseIcon} disabled={d.canPause === false} onSelect={() => onPause(d.id,!d.paused)}>{d.paused ? tr('恢复共享') : tr('暂停共享')}</MenuItem>
             {leaveItem}
           </>}
-          {tray && <><MenuSeparator/><MenuItem icon="external" onSelect={onShowWindow}>{tr('显示界面')}</MenuItem><MenuItem icon="info" onSelect={onAbout}>{tr('关于 Oink')}</MenuItem><MenuItem icon={PowerIcon} onSelect={onQuit}>{tr('退出 Oink')}</MenuItem></>}
         </Fragment>;
     }
     else if (screen) {
@@ -297,8 +288,6 @@ export function SideContextMenu({ devices, screens = [], onHideScreen, onScreens
         ctxRef.current = c;
         setCtx(c);
     };
-    if (standalone)
-        return <div className="devmenu" onKeyDownCapture={onKeyDownCapture}>{body}</div>;
     return (<ContextMenu open={open} onOpenChange={setOpen} menu={lastBody.current} className="devmenu">
       <div className="side-ctx" onContextMenu={pick} onPointerDown={pickTouch}>{children}</div>
     </ContextMenu>);

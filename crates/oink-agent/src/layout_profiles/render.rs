@@ -13,6 +13,7 @@ pub fn capture(layout: &Layout, owners: &Owners) -> ArrangementSnapshot {
         placements: Vec::new(),
         disabled: Vec::new(),
         screen_shared: Vec::new(),
+        corner_blocks: Vec::new(),
         native: Vec::new(),
         topology: layout.settings.clone(),
         active_profile_id: String::new(),
@@ -23,6 +24,7 @@ pub fn capture(layout: &Layout, owners: &Owners) -> ArrangementSnapshot {
         };
         let device = DeviceKey(id);
         snapshot.placements.push(Placement { device, origin, scale });
+        model::set_corner_block(&mut snapshot, device, layout.corner_block(id));
         let owner = owners.get(&id).cloned().unwrap_or_default();
         snapshot.screen_shared.push(DeviceSharing {
             device,
@@ -96,6 +98,7 @@ pub fn render(snapshot: &ArrangementSnapshot, base: &Layout, owners: &Owners) ->
             .iter()
             .find(|p| p.device == n.device)
             .ok_or_else(invalid)?;
+        layout.set_corner_block(n.device.0, model::corner_block(snapshot, n.device));
         for native in &n.screens {
             let s = layout
                 .screens

@@ -7,8 +7,13 @@ body { margin: 0; background: var(--ok-bg); color: var(--ok-text); font-family: 
 input::-ms-reveal, input::-ms-clear { display: none; }
 
 /* The UI kit's font stacks list Simplified Chinese faces first, which would
-   draw Japanese and Korean with Chinese glyph forms. The document language
-   selects each language's own system faces instead (Latin stays on SF / Segoe). */
+   draw Traditional Chinese, Japanese and Korean with Simplified Chinese glyph
+   forms. The document language selects each language's own system faces instead
+   (Latin stays on SF / Segoe). */
+:root:lang(zh-Hant) {
+  --ok-font: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang TC", "Microsoft JhengHei UI", "Segoe UI", system-ui, sans-serif;
+  --ok-font-display: ui-rounded, "SF Pro Rounded", "Nunito", "Inter", -apple-system, BlinkMacSystemFont, "PingFang TC", "Microsoft JhengHei UI", system-ui, sans-serif;
+}
 :root:lang(ja) {
   --ok-font: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Segoe UI", "Yu Gothic UI", "Meiryo UI", system-ui, sans-serif;
   --ok-font-display: ui-rounded, "SF Pro Rounded", "Nunito", "Inter", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Segoe UI", "Yu Gothic UI", system-ui, sans-serif;
@@ -35,11 +40,6 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .dbg > * { flex-shrink: 0; }
 .dbg__title { padding: var(--ok-s-1) var(--ok-s-2) 0; margin: 0; }
 .dbg__tags { display: inline-flex; gap: 6px; }
-.dbg__trays { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 0; list-style: none; }
-.dbg__trays li { display: grid; justify-items: center; gap: 6px; padding: 10px 2px 8px; border-radius: 8px; background: var(--ok-well); font: 450 10.5px/1.25 var(--ok-font); color: var(--ok-text-2); text-align: center; }
-.dbg__trays li[data-platform="mac"] { color: var(--ok-text); }
-.dbg__trays svg { display: block; width: 32px; height: 32px; }
-.dbg__trays span { color: var(--ok-text-2); }
 .dbg__mono { font-family: var(--ok-font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
 .dbg__small { display: inline-block; font-size: 11px; line-height: 1.45; text-align: end; }
 .dbg__swatch {
@@ -392,48 +392,6 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .dock[data-platform="win"] .dock__item[data-focused] .dock__dot { width: 16px; background: var(--ok-text); }
 
 
-.tray-icon {
-  display: grid; place-items: center; margin: 0; padding: 0; border: 0; background: none; color: var(--ok-text);
-  -webkit-tap-highlight-color: transparent; cursor: default;
-}
-.tray-icon svg { display: block; width: 16px; height: 16px; }
-
-.tray-mark__ptr { fill: #1B1E28; stroke: #1B1E28; }
-:root[data-theme="dark"] .tray-mark__ptr { fill: #F2F3F5; stroke: #F2F3F5; }
-
-:root .tray-mark__ptr[data-hollow] { fill: none; }   
-
-.tray-badge { fill: currentColor; }
-.tray-art[data-platform="win"] .tray-badge { fill: var(--ok-accent); }
-.tray-art[data-platform="win"] .tray-badge:is([data-state="paused"], [data-state="screenOff"]) { fill: var(--ok-danger); }
-.tray-icon:focus-visible { outline: 2px solid var(--ok-accent); outline-offset: 1px; }
-
-.tray-icon[data-platform="mac"] { width: 30px; height: 20px; border-radius: 5px; corner-shape: round; --ok-shape: round; }
-.tray-icon[data-platform="mac"][data-open] { background: var(--ok-hover); }
-
-.tray-icon[data-platform="win"] { width: 32px; height: 40px; border-radius: 4px; corner-shape: round; --ok-shape: round; transition: background-color var(--ok-dur-1); }
-@media (hover: hover) { .tray-icon[data-platform="win"]:hover { background: var(--ok-hover); } }
-.tray-icon[data-platform="win"][data-open] { background: var(--ok-hover); }
-
-
-.menubar {
-  --tray-bg: var(--ok-surface);
-  position: absolute; left: 0; right: 0; top: 0; z-index: 20; height: 24px;
-  display: flex; align-items: center; padding: 0 10px 0 14px;
-  background: var(--ok-surface); box-shadow: inset 0 -1px 0 var(--ok-line);
-  font: 500 12.5px/1 var(--ok-font); color: var(--ok-text);
-  transition: transform var(--ok-dur-4) var(--ok-ease-out);
-}
-.menubar[data-hidden] { transform: translateY(-110%); }
-.menubar__apple { width: 14px; height: 14px; fill: currentColor; }
-.menubar__end { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-.menubar__deco { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
-.menubar__clock { margin-left: 4px; font-variant-numeric: tabular-nums; }
-
-.wintray { --tray-bg: var(--ok-surface); position: absolute; right: 8px; top: 0; bottom: 0; display: flex; align-items: center; gap: 6px; pointer-events: auto; }
-.wintray__clock { padding: 0 8px; font: 500 12px/1 var(--ok-font); color: var(--ok-text); font-variant-numeric: tabular-nums; }
-
-
 .app-icon--mac { display: block; flex: none; }
 
 .brand-tail { stroke: var(--ok-accent); }
@@ -515,6 +473,10 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .scr__body { --scr-offline-bg: #171717; --scr-offline-ink: #7B7B7B; }
 :root[data-theme="dark"] .scr__body { --scr-offline-bg: var(--ok-surface); --scr-offline-ink: var(--ok-text-3); }
 .scr__body[data-offline] { background-color: var(--scr-offline-bg); }
+/* Edge stretches a corner block closes, one line per computer. Drawn in canvas
+   pixels, so the stroke keeps its width at every zoom. */
+.scr__blocked { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.scr__blocked path { fill: none; stroke: var(--ok-danger); stroke-width: 2; }
 .scr__content { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: calc(100% - 16px); pointer-events: none; }
 .scr__offline { flex: none; color: var(--scr-offline-ink); }
 .scr__label {
@@ -661,9 +623,9 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 html, body, #root { width: 100%; height: 100%; overflow: hidden; }
 .oink-app { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .oink-app > .side-ctx { height: 100%; }
-/* About uses the normal system frame; main and panel draw their own shape. */
+/* About uses the normal system frame; main draws its own shape. */
 .oink-app[data-view="about"] > .win { border-radius: 0; corner-shape: round; --ok-shape: round; border: 0; box-shadow: none; }
-body:has(.oink-app:is([data-view="main"], [data-view="panel"])) { background: transparent; }
+body:has(.oink-app[data-view="main"]) { background: transparent; }
 .oink-app[data-view="main"] { --main-gutter: 24px; }
 .oink-app[data-view="main"] > .side-ctx {
   display: block; position: relative;
@@ -692,14 +654,6 @@ body:has(.oink-app:is([data-view="main"], [data-view="panel"])) { background: tr
 .resize-edges [data-direction="SouthEast"] { right: 0; bottom: 0; width: 16px; height: 16px; cursor: se-resize; }
 .resize-edges [data-direction="SouthWest"] { left: 0; bottom: 0; width: 16px; height: 16px; cursor: sw-resize; }
 .resize-edges [data-direction="NorthWest"] { left: 0; top: 0; width: 16px; height: 16px; cursor: nw-resize; }
-.native-panel {
-  padding: 6px; box-sizing: border-box; height: fit-content;
-  border-radius: calc(18px * var(--ok-rk));
-  corner-shape: var(--ok-corner); --ok-shape: var(--ok-corner);
-  background: var(--ok-pop);
-  box-shadow: inset 0 0 0 1px var(--ok-line-2), inset 0 1.5px 0 var(--ok-hi);
-}
-.native-panel > .devmenu { width: 100%; box-sizing: border-box; }
 .about__license-link { border: 0; background: transparent; padding: 0; font: inherit; color: inherit; text-align: start; cursor: pointer; min-width: 0; }
 .license-text { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--ok-font-mono); }
 
@@ -793,7 +747,7 @@ body:has(.oink-app:is([data-view="main"], [data-view="panel"])) { background: tr
 .boot-content { width: 100%; max-width: 480px; text-align: center; }
 .boot.ok-empty { --_m: 64px; padding: 8px 0; }
 .boot .ok-empty__desc { max-width: 29em; }
-.boot .ok-empty__actions { display: flex; justify-content: center; gap: 8px; }
+.boot .ok-empty__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .boot__tools { display: flex; flex-wrap: wrap; justify-content: center; margin-top: 10px; }
 .boot__details { padding: 12px; background: var(--ok-surface); border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; font: 12px/1.6 var(--ok-font-mono); }
 .boot .ok-empty__media { background: var(--ok-warning-soft); color: var(--ok-warning-text); }

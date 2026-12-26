@@ -49,6 +49,7 @@ pub enum Effect {
 struct Flow {
     view: View,
     source: State,
+    repair_target: Option<[u8; 32]>,
     seed: Option<dto::MergeSeed>,
     plan: Option<dto::MergePlan>,
     permit: Option<Permit>,
@@ -103,12 +104,25 @@ fn transfer<T: WireDto>(pair: PairId, kind: dto::ObjectKind, value: &T) -> v1::R
 }
 impl Transactions {
     pub fn verified(&mut self, view: View, state: &State, journal: &mut Journal) -> Result<Vec<Effect>> {
+        self.verified_with_target(view, state, journal, None)
+    }
+
+    /// Re-pairing a split singleton is authorized only for the exact opposite
+    /// singleton observed during the removal exchange.
+    pub fn verified_with_target(
+        &mut self,
+        view: View,
+        state: &State,
+        journal: &mut Journal,
+        repair_target: Option<[u8; 32]>,
+    ) -> Result<Vec<Effect>> {
         if self.flows.contains_key(&view.id) {
             return Ok(Vec::new());
         }
         let mut flow = Flow {
             view,
             source: state.clone(),
+            repair_target,
             seed: None,
             plan: None,
             permit: None,
@@ -181,7 +195,7 @@ impl Transactions {
         Ok(effects)
     }
     fn restart_source(flow: &mut Flow, state: &State, journal: &mut Journal) -> Result<Vec<Effect>> {
-        if state.roster().anchor() != flow.source.roster().anchor() {
+        if flow.repair_target.is_some() || state.roster().anchor() != flow.source.roster().anchor() {
             return Err(conflict());
         }
         if let Some(permit) = &flow.permit {
@@ -531,6 +545,11 @@ impl Transactions {
                     return Self::restart_source(flow, state, journal);
                 }
                 let plan = dto::MergePlan::from_raw(raw)?;
+                if let Some(expected) = flow.repair_target
+                    && merge::digest(&plan.target_base()?.roster()?)? != expected
+                {
+                    return Err(conflict());
+                }
                 merge::verify_plan(
                     &flow.source,
                     &flow.view.context,

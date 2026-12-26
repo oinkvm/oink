@@ -296,7 +296,7 @@ fn native_copy_move_matrix() {
                 } else {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while source.exists() && Instant::now() < deadline {
-                        service.received_sweep();
+                        // Observe production notifications only. An explicit sweep would mask a lost move.
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     eprintln!("PRIVATE_SHELL_FINAL_OPENS {:?}", service.received.lock().unwrap().opens);

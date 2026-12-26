@@ -333,7 +333,7 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, DecodeError> {
 }
 
 /// Decode the bitmap medium's width/height + bottom-up 32-bit BGRX contract.
-pub(crate) fn bitmap_to_png(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
+fn bitmap_dimensions(bytes: &[u8]) -> Result<(i32, i32), DecodeError> {
     let width = i32_at(bytes, 0).ok_or("incomplete bitmap dimensions")?;
     let height = i32_at(bytes, 4).ok_or("incomplete bitmap dimensions")?;
     if width <= 0 || height <= 0 {
@@ -346,6 +346,36 @@ pub(crate) fn bitmap_to_png(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
     if pixels * 4 != bytes.len().saturating_sub(8) as u64 {
         return Err("invalid bitmap pixel length".into());
     }
+    Ok((width, height))
+}
+
+/// CF_BITMAP already carries bottom-up, DWORD-aligned BGRX. Replace the
+/// eight-byte wire header in place with BITMAPINFOHEADER, without a PNG
+/// round trip. Clear unused X bytes so readers cannot infer spurious alpha.
+pub(super) fn bitmap_to_dib(mut bytes: Vec<u8>) -> Result<Vec<u8>, DecodeError> {
+    let (width, height) = bitmap_dimensions(&bytes)?;
+    let pixels = bytes.len() - 8;
+    if pixels as u64 + 40 > crate::model::REPRESENTATION_BYTES {
+        return Err(DecodeError::LimitExceeded);
+    }
+    bytes.try_reserve_exact(32).map_err(|_| DecodeError::LimitExceeded)?;
+    bytes.resize(40 + pixels, 0);
+    bytes.copy_within(8..8 + pixels, 40);
+    bytes[..40].fill(0);
+    bytes[..4].copy_from_slice(&40u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&width.to_le_bytes());
+    bytes[8..12].copy_from_slice(&height.to_le_bytes());
+    bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+    bytes[14..16].copy_from_slice(&32u16.to_le_bytes());
+    bytes[20..24].copy_from_slice(&(pixels as u32).to_le_bytes());
+    for pixel in bytes[40..].as_chunks_mut::<4>().0 {
+        pixel[3] = 0;
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn bitmap_to_png(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let (width, height) = bitmap_dimensions(bytes)?;
     let stride = width as usize * 4;
     let mut data = Vec::with_capacity(bytes.len() - 8);
     // GetDIBits serializes CF_BITMAP as BI_RGB, not an alpha-bearing DIBV5.
@@ -601,6 +631,88 @@ mod tests {
         assert!(bitmap_to_png(&[]).is_err());
         for (width, height) in [(0i32, 1i32), (1, -1), (i32::MAX, i32::MAX)] {
             assert!(bitmap_to_png(&[width.to_le_bytes(), height.to_le_bytes()].concat()).is_err());
+        }
+    }
+
+    #[test]
+    fn bitmap_dib_preserves_odd_width_rows_and_ignores_unused_bytes() {
+        for (w, h) in [(5usize, 3usize), (1921, 1081)] {
+            let mut wire = vec![0xa5; 8 + w * h * 4];
+            wire[..4].copy_from_slice(&(w as i32).to_le_bytes());
+            wire[4..8].copy_from_slice(&(h as i32).to_le_bytes());
+            let corners = [
+                ("top left", 0, 0, [222, 41, 22]),
+                ("top right", w - 1, 0, [47, 205, 59]),
+                ("bottom left", 0, h - 1, [17, 77, 201]),
+                ("bottom right", w - 1, h - 1, [250, 227, 98]),
+            ];
+            for (_, x, y, [r, g, b]) in corners {
+                let i = 8 + ((h - 1 - y) * w + x) * 4;
+                wire[i..i + 3].copy_from_slice(&[b, g, r]);
+            }
+            let dib = bitmap_to_dib(wire).unwrap();
+            assert_eq!(dib.len(), 40 + w * h * 4);
+            assert_eq!(u32_at(&dib, 16), Some(BI_RGB));
+            assert!(dib[40..].as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+            let decoded = pixels(decode_dib(&dib).unwrap());
+            for (corner, x, y, [r, g, b]) in corners {
+                let i = (y * w + x) * 4;
+                assert_eq!(&decoded.data[i..i + 4], &[r, g, b, 255], "CF_DIB {w}x{h}: {corner}");
+            }
+        }
+        assert!(bitmap_to_dib(vec![0; 8]).is_err());
+        assert!(bitmap_to_dib(vec![1; 12]).is_err());
+    }
+
+    #[test]
+    fn odd_width_dib_and_transparent_v5_keep_corners_in_both_row_orders() {
+        let mut image = sample();
+        // Keep all four corners distinct even after blending over white.
+        image.data[12..15].copy_from_slice(&[16, 96, 224]);
+        for (format, mut dib, offset, expected) in [
+            (
+                "CF_DIB 24",
+                rgba_to_dib24(&image),
+                40,
+                [
+                    [255u8, 0, 0, 255],
+                    [255, 255, 255, 255],
+                    [16, 96, 224, 255],
+                    [128, 128, 128, 255],
+                ],
+            ),
+            (
+                "CF_DIBV5 32",
+                rgba_to_dibv5(&image),
+                124,
+                [
+                    [255, 0, 0, 255],
+                    [0, 0, 255, 0],
+                    [16, 96, 224, 255],
+                    [128, 128, 128, 255],
+                ],
+            ),
+        ] {
+            // Three pixels per row: 9 bytes + 3 padding for 24-bit, 12 for 32-bit.
+            assert_eq!(dib.len(), offset + 24);
+            for height in [2i32, -2] {
+                if height < 0 {
+                    dib[8..12].copy_from_slice(&height.to_le_bytes());
+                    dib[offset..].rotate_left(12);
+                }
+                let decoded = pixels(decode_dib(&dib).unwrap());
+                for ((corner, i), rgba) in [
+                    ("top left", 0usize),
+                    ("top right", 8),
+                    ("bottom left", 12),
+                    ("bottom right", 20),
+                ]
+                .into_iter()
+                .zip(expected)
+                {
+                    assert_eq!(&decoded.data[i..i + 4], &rgba, "{format} height={height}: {corner}");
+                }
+            }
         }
     }
 

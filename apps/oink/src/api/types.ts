@@ -65,6 +65,8 @@ export interface PauseStatus {
 
 export interface Overview {
   this_device: DeviceSummary;
+  /** The operating system's name for this computer. */
+  computer_name: string;
 
   group: GroupSummary | null;
   service: ServiceState;
@@ -155,6 +157,8 @@ export interface Screen {
   origin: Point;
   gain: number;
   remote_gain?: number;
+  /** The owning device's corner block, 0–100 % of half of each edge. */
+  corner_block?: number;
   hidden: boolean;
   device_disabled: boolean;
 
@@ -169,6 +173,8 @@ export interface Layout {
   revision: number;
   source: LayoutSource;
   geometry: LayoutGeometry;
+  /** Push needed to leave any device's screens for another device. */
+  crossing_resistance?: CrossingResistance;
 }
 
 export type KeyPreset = "win_feel" | "mac_feel" | "custom" | "none";
@@ -186,12 +192,14 @@ export type HotkeyAction = "switch_layout" | "lock_remote_windows" | "toggle_mic
 export interface Hotkey { action: HotkeyAction; device?: DeviceKey; profile?: string; keys: string[]; enabled: boolean }
 export type EventFrequency = "hz125" | "hz250" | "hz500" | "unlimited";
 export interface KeySupport { macos: number[]; windows: number[] }
+export type CrossingResistance = 'off' | 'medium' | 'high';
 export interface InputSettings {
   /** Read-only recovery chord provided by the router. */
   keyboard_release_keys: string[];
   mac_caps_switches_input_source: boolean | null;
   key_support: KeySupport;
   /** Local normal pointer-motion rate; persisted by the settings owner. */
+  low_latency_network?: boolean;
   event_frequency: EventFrequency;
   accept_contacts: boolean;
   /** Stored parent preference; accept_contacts is the currently effective value. */
@@ -207,6 +215,7 @@ export interface InputSettings {
   quicker_compat?: boolean;
   /** Device-local: unlock group devices with automatic unlock when this one is unlocked. */
   sync_unlock_others?: boolean;
+  sync_lock_others?: boolean;
   emergency_hold_ms: number;
   device_gain: number;
   scroll: ScrollSettings;
@@ -217,7 +226,9 @@ export interface InputSettings {
   return_pointer_on_display_sleep: boolean;
   wake_displays_on_input: boolean;
 
+  /** Off means never. With it on, cursor_trail_always replaces the circle gesture with any motion. */
   cursor_trail: boolean;
+  cursor_trail_always?: boolean;
   cursor_trail_duration_ms: number;
   /** Group setting, stored and shared with the layout. */
   gap_travel: boolean;
@@ -390,6 +401,12 @@ export interface BootInfo {
 
 // Diagnostic recorder IPC schema (UI composition belongs to the UI agent).
 export interface DiagnosticRecorderStatus {
+  unavailable?: {
+    operation: string;
+    location: string;
+    reason: 'permission' | 'readonly' | 'full' | 'conflict' | 'link' | 'io';
+    code: number | null;
+  };
 
   configured_enabled: boolean;
 

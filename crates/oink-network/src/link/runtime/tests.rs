@@ -76,6 +76,41 @@ async fn manual_query_closed_udp_port_returns_a_terminal_probe_error() {
     ));
 }
 
+#[test]
+fn connection_sweep_visits_each_slot_once_per_connection_after_any_cursor_offset() {
+    for streams in [4, 8, 16] {
+        for physical in [0, 1, 3] {
+            for start in 0..SERVICE_SLOTS {
+                // A one-slot budget preserves both cursor and empty count.
+                let mut counts = [0; SERVICE_SLOTS];
+                for empty in 0..SERVICE_SLOTS * (streams + 1) {
+                    if connection_sweep_pending(empty, physical) {
+                        counts[(start + empty) % SERVICE_SLOTS] += 1;
+                    }
+                }
+                assert_eq!(counts[3], physical.max(1));
+                assert_eq!(counts[4], physical.max(1));
+            }
+        }
+    }
+}
+
+#[test]
+fn reused_datagram_buffer_sends_only_the_current_flow_and_payload() {
+    let queue = queue::DatagramQueue::new(QueueSpec { messages: 2, bytes: 64 });
+    let mut buffer = [0; frame::MAX_DATAGRAM];
+    queue.post_lossy(&[1, 2, 3, 4]).unwrap();
+    assert_eq!(
+        &take_datagram(&queue, 7, &mut buffer).unwrap()[..],
+        &[7, 0, 0, 0, 1, 2, 3, 4]
+    );
+    let previous = buffer;
+    assert!(take_datagram(&queue, 8, &mut buffer).is_none());
+    assert_eq!(buffer, previous);
+    queue.post_lossy(&[5]).unwrap();
+    assert_eq!(&take_datagram(&queue, 258, &mut buffer).unwrap()[..], &[2, 1, 0, 0, 5]);
+}
+
 #[tokio::test]
 async fn expired_service_budgets_still_process_queued_commands() {
     let (a, _, _) = node().await;

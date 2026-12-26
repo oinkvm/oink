@@ -130,6 +130,15 @@ pub struct PresenceStore {
     dirty: bool,
 }
 impl PresenceStore {
+    pub(crate) fn load_at_startup(data_dir: &Path) -> Result<Self, StoreError> {
+        store::load_rebuild(
+            &data_dir.join(PRESENCE_FILE),
+            || Self::load(data_dir),
+            StoreError::malformed,
+            |value| store::save(&value.path, &value.raw, MAX_RECORD_BYTES),
+        )
+    }
+
     pub fn load(data_dir: &Path) -> Result<Self, StoreError> {
         let path = data_dir.join(PRESENCE_FILE);
         let raw = store::read(&path, MAX_RECORD_BYTES)?.unwrap_or_else(store::empty);

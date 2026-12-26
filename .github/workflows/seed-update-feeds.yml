@@ -28,7 +28,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Require a live published release (its prerelease flag selects the channel) and validate trusted update notes
+      - name: Require a live published release (its prerelease flag selects the channel) and validate update notes and manual-check builds
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}

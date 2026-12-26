@@ -109,6 +109,7 @@ hot_map!(InputScroll, no_validation, {
     101 => forwarded_hops: u8 = 0;
     102 => capture_time_us: Option<u32> = optional;
     103 => wheel_steps: Option<Point> = optional;
+    104 => inverted: Option<bool> = optional;
 });
 
 hot_map!(InputHeldSync, no_validation, {
@@ -922,3 +923,6 @@ wire_map!(ControlUnlockReply,no_validation,{1=>epoch:u64=required;2=>unlocked:bo
 // An unlocked source's per-edge hint. The target never trusts it: it challenges
 // the source with ControlUnlockQuery on the same session before acting.
 wire_map!(ControlSyncUnlock,no_validation,{1=>epoch:u64=required;});
+wire_map!(ControlLockFence,no_validation,{1=>epoch:u64=required;});
+wire_map!(ControlLockAck,no_validation,{1=>epoch:u64=required;});
+wire_map!(ControlSyncLock,no_validation,{1=>epoch:u64=required;});

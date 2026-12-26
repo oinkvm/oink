@@ -169,6 +169,9 @@ private var nativeWatchdog: DispatchSourceTimer?
                         observer.enumerator.invalidate()
                     }
                     let cacheManager = domains.first(where: { $0.identifier == id && $0.isHidden }).flatMap { NSFileProviderManager(for: $0) }
+                    // Only the read-only report shares a per-batch protection
+                    // snapshot. Eviction always queries current protection.
+                    var receivedBatches = ReceivedProtectionIndex()
                     for item in items {
                         guard let manager = cacheManager else { incomplete = true; continue }
                         do {
@@ -176,7 +179,10 @@ private var nativeWatchdog: DispatchSourceTimer?
                             var metadata = stat()
                             guard lstat(url.path, &metadata) == 0 else { throw CocoaError(.fileReadUnknown) }
                             // Received OS copies have an independent user lifecycle.
-                            if try receivedProtected(String(item.itemIdentifier.rawValue.split(separator:"-").first ?? ""),in:container()) {
+                            let batch = receivedKey(item.itemIdentifier.rawValue)
+                            let received = clear ? try receivedProtected(batch, in: container())
+                                : try receivedBatches.contains(batch, in: container())
+                            if received {
                                 if metadata.st_flags & UInt32(SF_DATALESS)==0,item.contentType?.conforms(to:.folder) != true,UInt64(max(0,metadata.st_size))==(item.documentSize ?? nil)?.uint64Value {evicted.insert(item.itemIdentifier.rawValue)}
                                 continue
                             }

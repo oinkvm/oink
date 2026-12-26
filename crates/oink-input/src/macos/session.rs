@@ -35,37 +35,7 @@ pub(crate) fn idle_refresh_allowed() -> bool {
 /// actual password lock by 5.422 seconds (the configured grace period). Missing
 /// or contradictory observations remain unknown; notifications cannot grant it.
 pub(crate) fn authoritative() -> Option<bool> {
-    type Cf = *const c_void;
-    #[link(name = "IOKit", kind = "framework")]
-    unsafe extern "C" {
-        fn IORegistryGetRootEntry(port: u32) -> u32;
-        fn IORegistryEntryCreateCFProperty(entry: u32, key: Cf, allocator: Cf, options: u32) -> Cf;
-        fn IOObjectRelease(object: u32) -> i32;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(value: Cf);
-        fn CFGetTypeID(value: Cf) -> usize;
-        fn CFBooleanGetTypeID() -> usize;
-        fn CFBooleanGetValue(value: Cf) -> u8;
-    }
-    let key = CFString::from_static_str("IOConsoleLocked");
-    // SAFETY: read-only registry lookup, release both returned owned references;
-    // only read a CFBoolean after validating its runtime type.
-    let io = unsafe {
-        let root = IORegistryGetRootEntry(0);
-        if root == 0 {
-            return None;
-        }
-        let value = IORegistryEntryCreateCFProperty(root, (&*key as *const CFString).cast(), std::ptr::null(), 0);
-        IOObjectRelease(root);
-        if value.is_null() {
-            return None;
-        }
-        let flag = (CFGetTypeID(value) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(value) != 0);
-        CFRelease(value);
-        flag
-    };
+    let io = registry_bool("IOConsoleLocked", None);
     let dict = CGSessionCopyCurrentDictionary()?;
     // SAFETY: CG's dictionary uses CFString keys and CF object values.
     let dict: &CFDictionary<CFString, CFType> = unsafe { dict.cast_unchecked() };
@@ -79,6 +49,56 @@ pub(crate) fn authoritative() -> Option<bool> {
         flag("kCGSSessionOnConsoleKey"),
         flag("kCGSessionLoginDoneKey"),
     )
+}
+
+pub(crate) fn lid_closed() -> bool {
+    registry_bool("AppleClamshellState", Some(c"IOPMrootDomain")) == Some(true)
+}
+
+fn registry_bool(key: &'static str, service: Option<&std::ffi::CStr>) -> Option<bool> {
+    type Cf = *const c_void;
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IORegistryGetRootEntry(port: u32) -> u32;
+        fn IOServiceMatching(name: *const std::ffi::c_char) -> *mut c_void;
+        fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
+        fn IORegistryEntryCreateCFProperty(entry: u32, key: Cf, allocator: Cf, options: u32) -> Cf;
+        fn IOObjectRelease(object: u32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: Cf);
+        fn CFGetTypeID(value: Cf) -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(value: Cf) -> u8;
+    }
+    let key = CFString::from_static_str(key);
+    // SAFETY: read-only registry lookup, release both returned owned references;
+    // only read a CFBoolean after validating its runtime type.
+    unsafe {
+        let root = match service {
+            Some(name) => {
+                // Match the service class. The registry path varies across Macs.
+                let matching = IOServiceMatching(name.as_ptr());
+                if matching.is_null() {
+                    return None;
+                }
+                IOServiceGetMatchingService(0, matching) // consumes matching
+            }
+            None => IORegistryGetRootEntry(0),
+        };
+        if root == 0 {
+            return None;
+        }
+        let value = IORegistryEntryCreateCFProperty(root, (&*key as *const CFString).cast(), std::ptr::null(), 0);
+        IOObjectRelease(root);
+        if value.is_null() {
+            return None;
+        }
+        let flag = (CFGetTypeID(value) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(value) != 0);
+        CFRelease(value);
+        flag
+    }
 }
 fn authoritative_state(io: Option<bool>, cg: Option<bool>, console: Option<bool>, login: Option<bool>) -> Option<bool> {
     if console != Some(true) || login != Some(true) {
@@ -171,6 +191,7 @@ extern "C" fn did_lock(_: *mut c_void, _: *mut c_void, _: *const c_void, _: *con
 }
 extern "C" fn did_unlock(_: *mut c_void, _: *mut c_void, _: *const c_void, _: *const c_void, _: *const c_void) {
     SHIELDED.store(false, Ordering::Release);
+    crate::lock_activity::session_changed();
     changed(false);
 }
 
@@ -234,6 +255,38 @@ pub(crate) fn init() {
             tracing::info!(locked = ?locked(), "session lock observer installed");
         });
     });
+}
+
+// There is no public immediate-lock counterpart to LockWorkStation. Posting
+// Ctrl+Cmd+Q risks hitting the foreground app; display sleep obeys password
+// grace. Resolve the private login.framework entry only on demand, fail closed
+// if absent, and always confirm through authoritative() in the observer.
+// Export observed on 26.6.2; actual locking still needs signed-build validation.
+pub(super) fn request_lock() -> Result<(), crate::InputError> {
+    type Lock = unsafe extern "C" fn();
+    static LOCK: std::sync::OnceLock<Option<Lock>> = std::sync::OnceLock::new();
+    // SAFETY: constant absolute image and symbol. Pin the image for the lifetime
+    // of the cached no-argument C entry. No return value is relied on.
+    let entry = LOCK.get_or_init(|| unsafe {
+        let image = libc::dlopen(
+            c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        if image.is_null() {
+            return None;
+        }
+        let p = libc::dlsym(image, c"SACLockScreenImmediate".as_ptr());
+        if p.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*mut c_void, Lock>(p))
+    });
+    let Some(lock) = entry else {
+        return Err(crate::InputError::Unsupported);
+    };
+    // SAFETY: see lookup above; only the active logged-in user's backend calls this.
+    unsafe { lock() };
+    Ok(())
 }
 
 #[cfg(all(test, debug_assertions))]

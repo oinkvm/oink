@@ -350,7 +350,12 @@ hot_map!(ExitClaimStamp,validate_claim_stamp,{
 wire_map!(AudioExitClaim,no_validation,{
     1=>stamp:ExitClaimStamp=required;2=>claimed:bool=required;
 });
-wire_map!(GameObservation,no_validation,{1=>active:bool=required;2=>detected:bool=required;});
+wire_map!(GameObservation, no_validation, {
+    1 => active: bool = required;
+    2 => detected: bool = required;
+    // This owner's effective setting, including a temporary shortcut override.
+    3 => mode: Option<GameMode> = optional;
+});
 wire_map!(PauseDevice,no_validation,{
     1=>request_id:Id16=required;2=>target:Boot=required;3=>paused:bool=required;4=>expected_revision:u64=required;
 });

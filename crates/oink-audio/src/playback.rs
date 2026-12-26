@@ -6,7 +6,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicI64, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -70,8 +70,8 @@ pub fn outputs() -> Result<Vec<OutputDevice>, String> {
         let host = cpal::default_host();
         let default = host
             .default_output_device()
-            .and_then(|d| d.id().ok())
-            .map(|id| id.to_string());
+            .map(|device| device.id().map(|id| id.to_string()).map_err(|e| e.to_string()))
+            .transpose()?;
         let mut result = Vec::new();
         for d in host.output_devices().map_err(|e| e.to_string())? {
             let id = d.id().map_err(|e| e.to_string())?.to_string();
@@ -105,6 +105,7 @@ pub struct PlaybackOptions {
     /// None explicitly selects the driver-default baseline. Some(0) requests
     /// the supported minimum; Some(n) requests n, with actual values reported.
     pub requested_buffer_frames: Option<u32>,
+    #[cfg(any(test, feature = "test-support"))]
     /// Bounded callback traces; false keeps diagnostic timestamp work off.
     pub trace: bool,
 }
@@ -112,6 +113,7 @@ impl Default for PlaybackOptions {
     fn default() -> Self {
         Self {
             requested_buffer_frames: Some(128),
+            #[cfg(any(test, feature = "test-support"))]
             trace: false,
         }
     }
@@ -170,6 +172,7 @@ static PRESENTATION_OBSERVER: std::sync::OnceLock<PresentationObserver> = std::s
 pub fn set_presentation_observer(enabled: fn() -> bool, record: fn(Instant, Instant, PresentationCodec)) {
     let _ = PRESENTATION_OBSERVER.set(PresentationObserver { enabled, record });
 }
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug)]
 pub struct PlaybackTrace {
     pub sequence: Option<u64>,
@@ -307,7 +310,6 @@ struct CallbackMetrics {
     fade_out: std::sync::atomic::AtomicBool,
     fade_silent_at_ns: AtomicU64,
     drain_silent_at_ns: AtomicU64,
-    zero_periods: AtomicUsize,
     quality: std::sync::OnceLock<Arc<crate::sink::DropoutCounters>>,
     quality_active: std::sync::atomic::AtomicBool,
     quality_generation: AtomicU64,
@@ -372,7 +374,9 @@ pub struct Playback {
     error: Arc<Mutex<Option<String>>>,
     started: Instant,
     callback_ms: Arc<AtomicU64>,
-    _traces: Mutex<handoff::Consumer<PlaybackTrace>>,
+    #[cfg(any(test, feature = "test-support"))]
+    _traces: Option<Mutex<handoff::Consumer<PlaybackTrace>>>,
+    #[cfg(any(test, feature = "test-support"))]
     trace_dropped: Arc<AtomicU64>,
     underrun_frames: Arc<AtomicU64>,
     info: PlaybackInfo,
@@ -386,6 +390,12 @@ impl std::fmt::Debug for Playback {
             .finish_non_exhaustive()
     }
 }
+#[cfg(any(test, feature = "test-support"))]
+fn trace_channel(enabled: bool) -> Option<(handoff::Producer<PlaybackTrace>, handoff::Consumer<PlaybackTrace>)> {
+    enabled.then(|| handoff::channel(8192, empty_trace()))
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn empty_trace() -> PlaybackTrace {
     PlaybackTrace {
         sequence: None,
@@ -441,10 +451,12 @@ impl Playback {
         #[cfg(not(any(target_os = "macos", windows)))]
         let raw_id = id;
 
-        let (trace_tx, traces) = handoff::channel(8192, empty_trace());
+        #[cfg(any(test, feature = "test-support"))]
+        let (trace_tx, traces) = trace_channel(options.trace).unzip();
         let error = Arc::new(Mutex::new(None));
         let started = Instant::now();
         let callback_ms = Arc::new(AtomicU64::new(0));
+        #[cfg(any(test, feature = "test-support"))]
         let trace_dropped = Arc::new(AtomicU64::new(0));
         let underrun_frames = Arc::new(AtomicU64::new(0));
         let metrics = Arc::new(CallbackMetrics::default());
@@ -453,7 +465,9 @@ impl Playback {
             metrics.clone(),
             started,
             callback_ms.clone(),
-            options.trace.then_some(trace_tx),
+            #[cfg(any(test, feature = "test-support"))]
+            trace_tx,
+            #[cfg(any(test, feature = "test-support"))]
             trace_dropped.clone(),
             underrun_frames.clone(),
         );
@@ -493,7 +507,9 @@ impl Playback {
             error,
             started,
             callback_ms,
-            _traces: Mutex::new(traces),
+            #[cfg(any(test, feature = "test-support"))]
+            _traces: traces.map(Mutex::new),
+            #[cfg(any(test, feature = "test-support"))]
             trace_dropped,
             underrun_frames,
             info,
@@ -504,6 +520,7 @@ impl Playback {
     pub fn info(&self) -> PlaybackInfo {
         self.info.clone()
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn trace_dropped(&self) -> u64 {
         self.trace_dropped.load(Ordering::Relaxed)
     }
@@ -550,9 +567,6 @@ impl Playback {
     }
     pub fn underrun_frames(&self) -> u64 {
         self.underrun_frames.load(Ordering::Relaxed)
-    }
-    pub fn queued_frames(&self) -> usize {
-        0
     }
     pub fn device_invalidated(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -618,9 +632,12 @@ pub(crate) struct Render {
     previous_callback: Option<Instant>,
     started: Instant,
     callback_ms: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
     traces: Option<handoff::Producer<PlaybackTrace>>,
+    #[cfg(any(test, feature = "test-support"))]
     trace_dropped: Arc<AtomicU64>,
     underrun_frames: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
     pending_trace: Option<PlaybackTrace>,
     pending_period_ns: u64,
     pending_at_ms: u64,
@@ -635,8 +652,8 @@ impl Render {
         metrics: Arc<CallbackMetrics>,
         started: Instant,
         callback_ms: Arc<AtomicU64>,
-        traces: Option<handoff::Producer<PlaybackTrace>>,
-        trace_dropped: Arc<AtomicU64>,
+        #[cfg(any(test, feature = "test-support"))] traces: Option<handoff::Producer<PlaybackTrace>>,
+        #[cfg(any(test, feature = "test-support"))] trace_dropped: Arc<AtomicU64>,
         underrun_frames: Arc<AtomicU64>,
     ) -> Self {
         let mut scratch = vec![0.0; (MAX_PULL_FRAMES + 1) * 2].into_boxed_slice();
@@ -660,9 +677,12 @@ impl Render {
             previous_callback: None,
             started,
             callback_ms,
+            #[cfg(any(test, feature = "test-support"))]
             traces,
+            #[cfg(any(test, feature = "test-support"))]
             trace_dropped,
             underrun_frames,
+            #[cfg(any(test, feature = "test-support"))]
             pending_trace: None,
             pending_period_ns: 0,
             pending_at_ms: 0,
@@ -703,7 +723,10 @@ impl Render {
                     .max(1) as u64,
             );
         }
-        self.pending_trace = None;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.pending_trace = None;
+        }
         self.pending_at_ms = (crate::diagnostics::monotonic_us(timing.callback_at).max(0) / 1000) as u64;
         self.pending_native_gap = timing.native_gap_frames;
         self.metrics.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -845,7 +868,6 @@ impl Render {
             }
         }
         if output.iter().all(|sample| *sample == 0.0) {
-            self.metrics.zero_periods.fetch_add(1, Ordering::Release);
             let at = timing.playback_at.unwrap_or_else(|| {
                 timing.callback_at
                     + Duration::from_secs_f64(
@@ -869,7 +891,6 @@ impl Render {
                     .compare_exchange(0, ns, Ordering::Release, Ordering::Relaxed);
             }
         } else {
-            self.metrics.zero_periods.store(0, Ordering::Release);
             self.metrics.drain_silent_at_ns.store(0, Ordering::Release);
         }
         if let Some(observer) = PRESENTATION_OBSERVER.get()
@@ -878,6 +899,7 @@ impl Render {
         {
             (observer.record)(timing.callback_at, at, self.input.presentation_codec());
         }
+        #[cfg(any(test, feature = "test-support"))]
         if self.traces.is_some() {
             self.pending_trace = Some(PlaybackTrace {
                 sequence: None,
@@ -938,6 +960,7 @@ impl NativeRender for Render {
                 ..Default::default()
             });
         }
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(mut trace) = self.pending_trace.take()
             && let Some(tx) = &mut self.traces
         {
@@ -952,13 +975,12 @@ impl NativeRender for Render {
 #[cfg(feature = "test-support")]
 impl Render {
     pub(crate) fn simulated(input: Box<dyn PullInput>, trace: bool) -> Self {
-        let (tx, _) = handoff::channel(8192, empty_trace());
         Self::new(
             input,
             Arc::new(CallbackMetrics::default()),
             Instant::now(),
             Arc::new(AtomicU64::new(0)),
-            trace.then_some(tx),
+            trace_channel(trace).map(|(tx, _)| tx),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
         )
@@ -1016,6 +1038,7 @@ impl Render {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     #[test]
     fn presentation_codec_collapses_rates_but_not_different_encodings() {
         use crate::dsp::Config;
@@ -1460,6 +1483,24 @@ mod tests {
         let (control, mut render, _) = renderer(false);
         render.fill(&mut [0.0; 256], timing(48_000));
         assert_eq!(control.frames.load(Ordering::Relaxed), 128);
+    }
+    #[test]
+    fn disabled_tracing_skips_allocation_and_preserves_output() {
+        crate::allocation_audit::assert_no_heap(|| {
+            assert!(trace_channel(PlaybackOptions::default().trace).is_none());
+        });
+        let (_, mut plain, _) = renderer(true);
+        plain.traces = None;
+        let (_, mut traced, mut traces) = renderer(true);
+        for _ in 0..4 {
+            let native = timing(48_000);
+            let mut actual = [0.0; 256];
+            let mut reference = [0.0; 256];
+            plain.fill(&mut actual, native);
+            traced.fill(&mut reference, native);
+            assert_eq!(actual.map(f32::to_bits), reference.map(f32::to_bits));
+            assert!(traces.pop().is_some());
+        }
     }
     #[test]
     fn trace_marks_the_current_pull_submission_without_queued_pcm_age() {

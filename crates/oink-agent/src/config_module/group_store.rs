@@ -19,7 +19,7 @@ const MAX_ENVELOPE_BYTES: usize = v1::limits::CONFIG_STATE * 2;
 pub struct StoredGroupState {
     pub device: DeviceId,
     pub state: dto::GroupState,
-    envelope: serde_json::Value,
+    pub(super) envelope: serde_json::Value,
 }
 impl StoredGroupState {
     pub fn new(device: DeviceId, state: dto::GroupState) -> Result<Self, StoreError> {

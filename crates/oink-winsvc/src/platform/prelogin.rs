@@ -336,6 +336,16 @@ fn store_access() -> &'static prelogin_policy::StoreAccess {
     ACCESS.get_or_init(prelogin_policy::StoreAccess::default)
 }
 
+// An extra byte distinguishes an oversized key from a valid key. Never
+// generate an identity or modify a snapshot while checking readiness.
+fn snapshot_key(directory: &Path) -> io::Result<Vec<u8>> {
+    let key = SnapshotFile::DeviceKey;
+    let file = super::update::protected::open_one(&directory.join(key.name()), false)?;
+    let mut bytes = Vec::new();
+    file.take(key.max_bytes() as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl Store for Protected {
     fn machine(&self) -> io::Result<Machine> {
         machine()
@@ -353,6 +363,9 @@ impl Store for Protected {
             if !directory.join(file.name()).exists() {
                 return Ok(None);
             }
+        }
+        if snapshot_key(&directory)?.len() != SnapshotFile::DeviceKey.max_bytes() {
+            return Ok(None);
         }
         match read_bounded(&directory.join(OWNER_FILE), MAX_OWNER) {
             Ok(bytes) => Ok(Some(String::from_utf8(bytes).map_err(|_| denied())?)),
@@ -376,8 +389,22 @@ impl Store for Protected {
         let current = root.join("snapshot");
         let old = root.join("snapshot.old");
         remove_flat(&old)?;
-        if current.exists() {
-            std::fs::rename(&current, &old)?;
+        if current.try_exists()? {
+            let retire = {
+                let _current = pin(&["snapshot"], false)?;
+                match snapshot_key(&current) {
+                    Ok(key) => prelogin_policy::retire_snapshot(&key, files),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                    Err(error) => return Err(error),
+                }
+            };
+            if retire {
+                let archive = root.join("snapshot.invalid");
+                remove_flat(&archive)?;
+                std::fs::rename(&current, archive)?;
+            } else {
+                std::fs::rename(&current, &old)?;
+            }
         }
         std::fs::rename(&next, &current)?;
         remove_flat(&old)
@@ -388,7 +415,7 @@ impl Store for Protected {
             return Ok(());
         }
         let _pinned = pin(&[], false)?;
-        for name in ["snapshot.new", "snapshot", "snapshot.old"] {
+        for name in ["snapshot.new", "snapshot", "snapshot.old", "snapshot.invalid"] {
             remove_flat(&root.join(name))?;
         }
         Ok(())

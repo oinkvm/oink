@@ -37,6 +37,8 @@ class Provenance(unittest.TestCase):
                      'LICENSE-ADDITIONAL-TERMS.md', 'PRIVACY.md', 'THIRD_PARTY_LICENSES.md', 'licenses/native/LICENSE.md'):
             self.assertTrue(P.product_source(path), path)
         self.assertTrue(P.product_source('tools/generate-paste-menu-icons.py'))
+        for file in ('build.py', 'test_inventory.py', 'windows.cpp', 'inventory.h'):
+            self.assertTrue(P.product_source('tools/oink-cleanup/' + file))
         for path in ('.claude/agents/developer.md', 'AGENTS.md', 'CLAUDE.md',
                      'RELEASING.md', 'docs/release/packaging.md', 'docs/nested/example.md', 'docs/example.md', 'build-support/update/README.md',
                      'crates/example/README.md', 'scripts/dev.sh', 'tools/probe/main.swift',

@@ -208,21 +208,29 @@ pub(super) fn serialize(medium: &STGMEDIUM, kind: Medium) -> io::Result<Vec<u8>>
                     return Err(failed());
                 }
                 let w = usize::try_from(bitmap.bmWidth).map_err(|_| failed())?;
-                let h = usize::try_from(bitmap.bmHeight).map_err(|_| failed())?;
+                // Request a positive height from GetDIBits even for a top-down
+                // source. The wire bitmap is always bottom-up, opaque BGRX.
+                let height = bitmap.bmHeight.checked_abs().ok_or_else(failed)?;
+                let h = height as usize;
+                if w == 0 || h == 0 {
+                    return Err(failed());
+                }
                 let n = checked(
                     w.checked_mul(h)
                         .and_then(|n| n.checked_mul(4))
                         .and_then(|n| n.checked_add(8))
                         .ok_or_else(failed)?,
                 )?;
-                let mut out = vec![0; n];
+                let mut out = Vec::new();
+                out.try_reserve_exact(n).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                out.resize(n, 0);
                 out[..4].copy_from_slice(&bitmap.bmWidth.to_le_bytes());
-                out[4..8].copy_from_slice(&bitmap.bmHeight.to_le_bytes());
+                out[4..8].copy_from_slice(&height.to_le_bytes());
                 let mut info = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER {
                         biSize: size_of::<BITMAPINFOHEADER>() as u32,
                         biWidth: bitmap.bmWidth,
-                        biHeight: bitmap.bmHeight,
+                        biHeight: height,
                         biPlanes: 1,
                         biBitCount: 32,
                         biCompression: BI_RGB.0,
@@ -271,6 +279,11 @@ pub(super) fn restore(kind: Medium, bytes: &[u8]) -> windows::core::Result<STGME
                     }
                 };
                 stream.SetSize(bytes.len() as u64)?;
+                // IDataObject::GetData defines the payload as [0, cursor).
+                // SetSize alone leaves it empty for delayed OLE rendering and
+                // OleFlushClipboard. Each GetData owns a fresh stream, including
+                // drag data. Virtual FileContents uses its own streaming object.
+                stream.Seek(0, STREAM_SEEK_END, None)?;
                 STGMEDIUM_0 {
                     pstm: ManuallyDrop::new(Some(stream)),
                 }
@@ -339,7 +352,7 @@ pub(super) fn restore(kind: Medium, bytes: &[u8]) -> windows::core::Result<STGME
                 STGMEDIUM_0 { hBitmap: HBITMAP(h.0) }
             }
             Medium::Bitmap => {
-                if bytes.len() < 8 {
+                if bytes.len() < 8 || bytes.len() as u64 > REPRESENTATION_BYTES {
                     return Err(STG_E_READFAULT.into());
                 }
                 let w = i32::from_le_bytes(bytes[..4].try_into().unwrap());
@@ -359,13 +372,27 @@ pub(super) fn restore(kind: Medium, bytes: &[u8]) -> windows::core::Result<STGME
                     },
                     ..Default::default()
                 };
-                let mut ptr = std::ptr::null_mut();
-                let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut ptr, None, 0)?;
-                if ptr.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                // A DIB section cannot be pasted across processes. On Win10
+                // 19045 the owner could read synthesized DIB/V5 but Edge could
+                // not. Create an initialized display-compatible bitmap instead.
+                // This is only the GDI medium. Explicit PNG, DIB/V5 and palette
+                // media keep their own bytes (including any alpha or masks).
+                let dc = GetDC(None);
+                if dc.is_invalid() {
                     return Err(STG_E_READFAULT.into());
                 }
-                std::ptr::copy_nonoverlapping(bytes[8..].as_ptr(), ptr.cast(), bytes.len() - 8);
+                let bitmap = CreateDIBitmap(
+                    dc,
+                    Some(&info.bmiHeader),
+                    CBM_INIT as u32,
+                    Some(bytes[8..].as_ptr().cast()),
+                    Some(&info),
+                    DIB_RGB_COLORS,
+                );
+                let _ = ReleaseDC(None, dc);
+                if bitmap.is_invalid() {
+                    return Err(STG_E_READFAULT.into());
+                }
                 STGMEDIUM_0 { hBitmap: bitmap }
             }
             Medium::File => return Err(DV_E_TYMED.into()),

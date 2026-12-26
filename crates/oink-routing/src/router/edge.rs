@@ -83,6 +83,8 @@ impl Router {
                 .layout
                 .first_portal_native(&at, normal)
                 .is_some_and(|p| p.to.screen.device != self.me())
+                // With gap travel, edges that no screen faces can resist too.
+                || self.resisting(&at.screen, normal)
             {
                 return Some(constrained);
             }

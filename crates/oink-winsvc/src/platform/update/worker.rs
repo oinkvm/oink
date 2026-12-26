@@ -25,21 +25,58 @@ use windows_sys::Win32::{
     },
 };
 
+/// Keep the journal's stable error codes while recording the failing condition.
+trait Step<T> {
+    fn step(self, condition: &'static str) -> Result<T, Error>;
+}
+impl<T> Step<T> for Result<T, Error> {
+    fn step(self, condition: &'static str) -> Result<T, Error> {
+        self.inspect_err(|error| {
+            // Other processes routinely probe the held maintenance lock while
+            // a healthy worker is publishing records. Busy is not a failure.
+            if *error != Error::Busy {
+                tracing::error!(condition, %error, "update step failed");
+            }
+        })
+    }
+}
+
+fn storage_error<E: std::fmt::Display>(condition: &'static str) -> impl FnOnce(E) -> Error {
+    move |error| {
+        tracing::error!(condition, %error, "update storage operation failed");
+        Error::Storage
+    }
+}
+
+fn transaction_error(condition: &'static str) -> impl FnOnce(std::io::Error) -> Error {
+    move |error| {
+        tracing::error!(condition, %error, "update transaction operation failed");
+        Error::Transaction
+    }
+}
+
 fn json<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(value).map_err(|_| Error::Metadata)
 }
 fn write_plan(plan: &Plan) -> Result<(), Error> {
-    protected::write(&transaction_dir(&plan.transaction)?.join("plan.json"), &json(plan)?)
+    protected::write(
+        &transaction_dir(&plan.transaction)
+            .step("resolve worker plan directory")?
+            .join("plan.json"),
+        &json(plan)?,
+    )
+    .step("publish worker plan")
 }
 fn system_dir() -> Result<PathBuf, Error> {
     let mut buf = [0u16; 32768];
     // SAFETY: correctly sized writable buffer for the OS-owned system path.
     let length = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if length == 0 || length >= buf.len() {
+        tracing::error!(error = %std::io::Error::last_os_error(), "get Windows system directory failed");
         return Err(Error::Storage);
     }
     Ok(PathBuf::from(
-        String::from_utf16(&buf[..length]).map_err(|_| Error::Storage)?,
+        String::from_utf16(&buf[..length]).map_err(storage_error("decode Windows system directory"))?,
     ))
 }
 fn command(binary: &'static str) -> Result<Command, Error> {
@@ -48,7 +85,7 @@ fn command(binary: &'static str) -> Result<Command, Error> {
     command
         .env_clear()
         .envs(system_environment()?)
-        .current_dir(protected::maintenance().map_err(|_| Error::Storage)?)
+        .current_dir(protected::maintenance().map_err(storage_error("resolve maintenance directory"))?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -68,37 +105,72 @@ fn msi_arguments(operation: &str, target: &std::ffi::OsStr, log: &Path) -> Vec<s
     .map(std::ffi::OsStr::to_owned)
     .collect()
 }
-fn repair_source_path(directory: &Path, name: &str) -> Result<PathBuf, Error> {
-    // Windows Installer resolves repairs with the original registered basename,
-    // even when /i names another file. Treat that OS metadata as one leaf only.
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(' ')
-        .replace('¹', "1")
-        .replace('²', "2")
-        .replace('³', "3")
-        .to_ascii_uppercase();
-    if name.encode_utf16().count() > 255
-        || !name.to_ascii_lowercase().ends_with(".msi")
-        || name.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
-        || name.ends_with(['.', ' '])
-        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+// Same contract as build-support/identity.py::artifact_stem. Never use a URL,
+// the dropped file's basename, or Windows Installer metadata as a path.
+fn release_name(version: &str) -> Result<String, Error> {
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
     {
         return Err(Error::Metadata);
     }
-    Ok(directory.join("repair-source").join(name))
+    let name = format!("Oink-{version}-windows-x64.msi");
+    if name.len() > 255 {
+        return Err(Error::Metadata);
+    }
+    Ok(name)
+}
+
+fn cached_msi(release: &feed::Release) -> Result<PathBuf, Error> {
+    Ok(cache(release.build)?.join(release_name(&release.version)?))
+}
+
+fn register_source(path: &Path, mut set: impl FnMut(&str, &str) -> Result<(), Error>) -> Result<(), Error> {
+    let parent = path.parent().and_then(Path::to_str).ok_or(Error::Storage)?;
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or(Error::Storage)?;
+    // LastUsedSource also registers the directory. Switch the lookup key last.
+    set("LastUsedSource", &format!("{parent}\\"))?;
+    set("PackageName", name)
+}
+
+fn bind_source(product: &str, path: &Path) -> Result<(), Error> {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::*;
+    register_source(path, |key, value| {
+        let flags = if key == "LastUsedSource" {
+            MSISOURCETYPE_NETWORK as u32
+        } else {
+            0
+        };
+        // SAFETY: machine product, null user SID, and live NUL-terminated strings.
+        // Source is pinned and authenticated by the caller. No Installer registry edits.
+        let code = unsafe {
+            MsiSourceListSetInfoW(
+                wide(product).as_ptr(),
+                ptr::null(),
+                MSIINSTALLCONTEXT_MACHINE,
+                MSICODE_PRODUCT as u32 | flags,
+                wide(key).as_ptr(),
+                wide(value).as_ptr(),
+            )
+        };
+        if code != ERROR_SUCCESS {
+            tracing::error!(code, key, "cannot register verified MSI source");
+            return Err(Error::InstallationRegistration);
+        }
+        Ok(())
+    })?;
+    let registered = registered_package_name(product)?;
+    if path.file_name() != Some(std::ffi::OsStr::new(&registered)) {
+        return Err(Error::InstallationRegistration);
+    }
+    Ok(())
 }
 fn registered_package_name(product: &str) -> Result<String, Error> {
     use windows_sys::Win32::System::ApplicationInstallationAndServicing::*;
     let mut buffer = [0u16; 256];
     let mut length = buffer.len() as u32;
-    // SAFETY: query only, exact independently inspected machine ProductCode;
-    // no source-list, security policy or Windows Installer registry mutation.
+    // SAFETY: machine ProductCode, null user SID and bounded UTF-16 output.
     let code = unsafe {
         MsiSourceListGetInfoW(
             wide(product).as_ptr(),
@@ -136,10 +208,11 @@ fn run_command(mut command: Command) -> Result<u32, Error> {
     // using an unpinned path. A stalled engine stays pending; never kill it.
     command
         .status()
-        .map_err(|_| Error::Transaction)?
+        .map_err(transaction_error("spawn or wait for installer command"))?
         .code()
         .map(|n| n as u32)
         .ok_or(Error::Transaction)
+        .step("installer process did not report an exit code")
 }
 pub(super) fn windows_build() -> Result<u32, Error> {
     let mut value = [0u16; 32];
@@ -165,7 +238,7 @@ pub(super) fn windows_build() -> Result<u32, Error> {
         .parse()
         .map_err(|_| Error::Metadata)
 }
-fn installed_product_code() -> Result<String, Error> {
+fn read_registration_value(name: &str) -> Result<String, u32> {
     let mut value = [0u16; 64];
     let mut bytes = size_of_val(&value) as u32;
     // SAFETY: fixed, read-only product registry record written by MSI.
@@ -173,7 +246,7 @@ fn installed_product_code() -> Result<String, Error> {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             wide(r"Software\Oink").as_ptr(),
-            wide("ProductCode").as_ptr(),
+            wide(name).as_ptr(),
             RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
             ptr::null_mut(),
             value.as_mut_ptr().cast(),
@@ -181,14 +254,74 @@ fn installed_product_code() -> Result<String, Error> {
         )
     };
     if code != 0 {
-        return Err(Error::Storage);
+        return Err(code);
     }
-    let length = value.iter().position(|c| *c == 0).ok_or(Error::Metadata)?;
-    String::from_utf16(&value[..length]).map_err(|_| Error::Metadata)
+    let length = value.iter().position(|c| *c == 0).ok_or(ERROR_INVALID_DATA)?;
+    String::from_utf16(&value[..length]).map_err(|_| ERROR_INVALID_DATA)
+}
+
+fn installed_product_code() -> Result<String, Error> {
+    read_registration_value("ProductCode").map_err(|code| {
+        tracing::error!(code, "read HKLM Oink ProductCode failed");
+        if code == ERROR_INVALID_DATA {
+            Error::Metadata
+        } else {
+            Error::Storage
+        }
+    })
+}
+
+pub(super) fn require_registration() -> Result<(), Error> {
+    require_machine_registration(
+        read_registration_value("ProductCode"),
+        read_registration_value("UninstallProductCode").ok().as_deref(),
+        consistent_machine_product_state,
+    )
+}
+
+fn require_machine_registration(
+    product: Result<String, u32>,
+    uninstalling: Option<&str>,
+    query: impl FnOnce(&str) -> Result<Option<String>, Error>,
+) -> Result<(), Error> {
+    let product = product.map_err(|code| match code {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_INVALID_DATA | ERROR_UNSUPPORTED_TYPE | ERROR_MORE_DATA => {
+            Error::InstallationRegistration
+        }
+        _ => {
+            tracing::error!(code, "read HKLM Oink ProductCode for installation preflight failed");
+            Error::Storage
+        }
+    })?;
+    let guid = product.as_bytes();
+    if guid.len() != 38
+        || guid[0] != b'{'
+        || guid[37] != b'}'
+        || !guid[1..37].iter().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Err(Error::InstallationRegistration);
+    }
+    if uninstalling.is_some_and(|marker| marker.eq_ignore_ascii_case(&product)) {
+        return Err(Error::UninstallInterrupted);
+    }
+    // Live, read-only MSI state. Win10 22H2 can unpublish an interrupted
+    // removal while its SCM entry and installed files remain. A receipt or
+    // preserved ProductCode by itself cannot prove that the MSI is installed.
+    match query(&product)?.as_deref() {
+        Some("5") => Ok(()),
+        None | Some("1") => Err(Error::InstallationRegistration),
+        _ => Err(Error::Transaction),
+    }
 }
 fn cache(build: u64) -> Result<PathBuf, Error> {
     Ok(protected::maintenance()
-        .map_err(|_| Error::Storage)?
+        .map_err(storage_error("resolve maintenance directory"))?
         .join("cache")
         .join(build.to_string()))
 }
@@ -221,6 +354,28 @@ impl PackageTrust {
         }
     }
 }
+fn match_media(size: Option<u64>, hash: &str, expected: u64, digest: &str) -> Result<(), Error> {
+    if expected == 0 || expected > feed::MAX_PACKAGE || size != Some(expected) || hash != digest {
+        return Err(Error::RollbackUnavailable);
+    }
+    Ok(())
+}
+
+fn match_rollback(installed: &msi::Inventory, package: &msi::Inventory) -> Result<(), Error> {
+    if package.build != installed.build
+        || package.product_code != installed.product_code
+        || package.hashes != installed.hashes
+    {
+        return Err(Error::RollbackUnavailable);
+    }
+    Ok(())
+}
+
+fn rollback_error(error: Error) -> Error {
+    tracing::warn!(%error, "cannot verify the previous installer for local rollback");
+    Error::RollbackUnavailable
+}
+
 pub(super) fn prepare_package(
     candidate: feed::Release,
     previous: Option<feed::Release>,
@@ -228,17 +383,20 @@ pub(super) fn prepare_package(
     channel: Channel,
     roots: &PackageTrust,
     local: bool,
+    current: impl Fn() -> Result<(), Error>,
 ) -> Result<PreparedPackage, Error> {
     if local != matches!(roots, PackageTrust::Local(_)) {
         return Err(Error::Policy);
     }
     protected::system().map_err(|_| Error::Policy)?;
-    let _lock = protected::lock()?;
-    if pending() {
+    let _lock = protected::lock().step("acquire exclusive maintenance lock")?;
+    if super::read_journal()?.is_some() {
         return Err(Error::Busy);
     }
-    let receipt = installed()?;
-    let machine = policy()?;
+    require_registration().step("verify Windows Installer registration before preparing an update")?;
+    service(0).step("verify OinkInput before preparing an update")?;
+    let receipt = installed().step("read installed.json receipt")?;
+    let machine = policy().step("read protected machine policy")?;
     let floor = if local {
         receipt.build
     } else {
@@ -250,7 +408,7 @@ pub(super) fn prepare_package(
     if local {
         msi::local_metadata(
             &protected::maintenance()
-                .map_err(|_| Error::Storage)?
+                .map_err(storage_error("resolve maintenance directory"))?
                 .join("downloads/candidate.msi"),
             candidate.package.length,
             candidate.package.sha256.clone(),
@@ -259,84 +417,127 @@ pub(super) fn prepare_package(
     } else {
         feed::verify_version(&candidate.version, &receipt.version)?;
     }
-    let maintenance = protected::maintenance().map_err(|_| Error::Storage)?;
+    let maintenance = protected::maintenance().map_err(storage_error("resolve maintenance directory"))?;
     for name in ["transactions", "cache"] {
-        protected::directory(&maintenance.join(name)).map_err(|_| Error::Storage)?;
+        protected::directory(&maintenance.join(name))
+            .map_err(storage_error("create protected cache or transactions directory"))?;
     }
     let previous_directory = cache(receipt.build)?;
-    protected::directory(&previous_directory).map_err(|_| Error::Storage)?;
+    protected::directory(&previous_directory).map_err(storage_error("open previous-build cache directory"))?;
+    // A manual install may never have passed through the updater. An exact
+    // same-build repair can supply its own rollback source after inspection.
+    let same_build = local && candidate.build == receipt.build;
     let previous = match previous {
+        _ if same_build => candidate.clone(),
         Some(previous) => previous,
-        None if previous_directory.join("release.json").exists() => {
-            feed::strict_json(&protected::read(&previous_directory.join("release.json"), 65536)?)?
-        }
-        None if local => oink_update::local::Package {
-            product: oink_update::PRODUCT.into(),
-            version: receipt.version.clone(),
-            build: receipt.build,
-            architecture: "x64".into(),
-            source_tree_sha256: receipt.source_tree_sha256.clone(),
-            minimum_windows_build: receipt.minimum_windows_build,
-            length: 0,
-            sha256: "0".repeat(64),
-            notes: None,
-        }
-        .release(),
-        None => return Err(Error::Storage),
+        None if local => feed::strict_json(
+            &protected::read(&previous_directory.join("release.json"), 65536).map_err(rollback_error)?,
+        )
+        .map_err(rollback_error)?,
+        None => feed::strict_json(
+            &protected::read(&previous_directory.join("release.json"), 65536).step("read previous release metadata")?,
+        )?,
     };
-    if previous.build != receipt.build {
-        return Err(Error::Policy);
+    if previous.build != receipt.build || previous.version != receipt.version {
+        return Err(if local {
+            Error::RollbackUnavailable
+        } else {
+            Error::Policy
+        });
     }
-    let previous_msi = previous_directory.join("package.msi");
+    let previous_msi = cached_msi(&previous)?;
     if !local && !previous_msi.exists() && !previous.package.url.is_empty() {
-        let bytes = fetch::get(&previous.package.url, previous.package.length, true, &mut |_, _| {})?;
+        // The UI still offers Cancel while verifying. A rollback MSI fetched
+        // here belongs to the same download as the candidate.
+        current()?;
+        let bytes = fetch::get_until(&previous.package.url, previous.package.length, true, &mut |_, _| {
+            current().is_ok()
+        })?;
+        current()?;
         feed::verify_package(&bytes, &previous.package, &roots.feed()?)?;
-        protected::write(&previous_msi, &bytes)?;
-        protected::write(&previous_directory.join("release.json"), &json(&previous)?)?;
+        current()?;
+        protected::write(&previous_msi, &bytes).step("write verified previous MSI to cache")?;
+        protected::write(&previous_directory.join("release.json"), &json(&previous)?)
+            .step("write previous release metadata")?;
     }
-    let rollback_package = previous_msi.exists();
     let mut random = [0u8; 16];
-    getrandom::fill(&mut random).map_err(|_| Error::Storage)?;
+    getrandom::fill(&mut random).map_err(storage_error("generate transaction identifier"))?;
     let tx = feed::hex(&random);
-    let directory = transaction_dir(&tx)?;
-    protected::directory(&directory).map_err(|_| Error::Storage)?;
-    let candidate_msi = directory.join("candidate.msi");
-    let candidate_bytes = protected::read(&maintenance.join("downloads/candidate.msi"), feed::MAX_PACKAGE)?;
-    protected::write(&candidate_msi, &candidate_bytes)?;
-    protected::write(&directory.join("manifest.json"), envelope)?;
-    let candidate_inventory = msi::inspect(
-        &candidate_msi,
-        &directory.join("candidate-check"),
-        roots.pins(),
-        &candidate,
-    )?;
-    let previous_inventory = cached_inventory(&receipt)?;
-    if candidate_inventory.product_code == previous_inventory.product_code {
-        // Refuse unusable source metadata before the original session drains.
-        repair_source_path(&directory, &registered_package_name(&candidate_inventory.product_code)?)?;
+    let directory = transaction_dir(&tx).step("resolve the staging transaction directory")?;
+    protected::directory(&directory).map_err(storage_error("create transaction directory"))?;
+    let download = maintenance.join("downloads/candidate.msi");
+    let _download = protected::pin(&download).map_err(storage_error("pin downloaded MSI"))?;
+    let candidate_bytes = protected::read(&download, feed::MAX_PACKAGE).step("read downloaded candidate MSI")?;
+    if feed::hex(&Sha256::digest(&candidate_bytes)) != candidate.package.sha256 {
+        return Err(Error::Signature);
     }
-    let root = protected::root().map_err(|_| Error::Storage)?;
+    protected::write(&directory.join("manifest.json"), envelope).step("write candidate manifest")?;
+    let candidate_inventory = msi::inspect(&download, &directory.join("candidate-check"), roots.pins(), &candidate)?;
+    let previous_inventory =
+        cached_inventory(&receipt).map_err(|error| if local { rollback_error(error) } else { error })?;
+    // Inspection binds the version to the MSI receipt. Stage the sole install
+    // source at its retained location, never in the disposable transaction.
+    if same_build {
+        match_rollback(&previous_inventory, &candidate_inventory)?;
+    }
+    let candidate_msi = cached_msi(&candidate)?;
+    protected::directory(&cache(candidate.build)?).map_err(storage_error("open candidate cache"))?;
+    protected::write(&candidate_msi, &candidate_bytes).step("stage verified release MSI")?;
+    let rollback_pin = if local {
+        if same_build {
+            cache_verified_metadata(&previous_directory, &candidate, &candidate_inventory, protected::write)
+                .map_err(rollback_error)?;
+        }
+        let pin = protected::pin(&previous_msi).map_err(|_| Error::RollbackUnavailable)?;
+        match_media(
+            previous_msi.metadata().ok().map(|meta| meta.len()),
+            &protected::hash(&previous_msi).map_err(rollback_error)?,
+            previous.package.length,
+            &previous.package.sha256,
+        )?;
+        if !same_build {
+            let inventory = msi::inspect(
+                &previous_msi,
+                &directory.join("rollback-check"),
+                roots.pins(),
+                &previous,
+            )
+            .map_err(rollback_error)?;
+            match_rollback(&previous_inventory, &inventory)?;
+        }
+        Some(pin)
+    } else {
+        None
+    };
+    let rollback_package = rollback_pin.is_some() || previous_msi.exists();
+    let root = protected::root().map_err(storage_error("resolve installed Oink directory"))?;
     let source = root.join("oink-update-worker.exe");
     signature::verify(&source, roots.pins())?;
     let worker = directory.join("worker.exe");
-    let bytes = protected::read(&source, 64 * 1024 * 1024)?;
-    protected::write(&worker, &bytes)?;
+    let bytes = protected::read(&source, 64 * 1024 * 1024).step("read installed update worker executable")?;
+    protected::write(&worker, &bytes).step("stage copied update worker")?;
     signature::verify(&worker, roots.pins())?;
     let mut free = 0;
     // SAFETY: fixed protected installation volume; query-only space check before stopping.
     check(unsafe {
         GetDiskFreeSpaceExW(
-            wide(root.to_str().ok_or(Error::Storage)?).as_ptr(),
+            wide(
+                root.to_str()
+                    .ok_or(Error::Storage)
+                    .step("installation directory is not valid Unicode")?,
+            )
+            .as_ptr(),
             &mut free,
             ptr::null_mut(),
             ptr::null_mut(),
         )
     })
-    .map_err(|_| Error::Storage)?;
+    .map_err(storage_error("query installation volume free space"))?;
     if free < feed::MAX_UNPACKED * 2 + candidate.package.length + previous.package.length {
+        tracing::error!("insufficient free disk space for both update packages");
         return Err(Error::Storage);
     }
-    let candidate_pin = protected::pin(&candidate_msi).map_err(|_| Error::Storage)?;
+    let candidate_pin = protected::pin(&candidate_msi).map_err(storage_error("pin staged candidate MSI"))?;
     Ok(PreparedPackage {
         transaction: tx,
         local,
@@ -347,6 +548,7 @@ pub(super) fn prepare_package(
         candidate_inventory,
         previous_inventory,
         worker_sha256: feed::hex(&Sha256::digest(&bytes)),
+        _rollback_pin: rollback_pin,
         _candidate_pin: candidate_pin,
     })
 }
@@ -360,38 +562,102 @@ pub(super) struct PreparedPackage {
     candidate_inventory: msi::Inventory,
     previous_inventory: msi::Inventory,
     worker_sha256: String,
+    _rollback_pin: Option<protected::PinnedFile>,
     _candidate_pin: protected::PinnedFile,
 }
 fn cached_inventory(receipt: &msi::Receipt) -> Result<msi::Inventory, Error> {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::INSTALLPROPERTY_VERSIONSTRING;
+
+    // InstallFiles can leave a new receipt on disk while MSI still publishes
+    // the old ProductCode. The service can run in that state after a power cut.
+    // Bind the receipt to the exact machine registration before hashing files
+    // or accepting a baseline under that build's cache directory.
+    let product_code = installed_product_code()?;
+    let version = machine_product_property::<32>(&product_code, INSTALLPROPERTY_VERSIONSTRING)?;
+    check_baseline_version(receipt.build, version.as_deref())
+        .step("match installed receipt build to machine MSI product version")?;
     let destination = cache(receipt.build)?;
     // ACL recovery discards the entire untrusted maintenance subtree. Recreate
     // the protected cache boundary before capturing the installed baseline.
-    protected::directory(destination.parent().ok_or(Error::Storage)?).map_err(|_| Error::Storage)?;
-    protected::directory(&destination).map_err(|_| Error::Storage)?;
+    protected::directory(
+        destination
+            .parent()
+            .ok_or(Error::Storage)
+            .step("build cache is missing its parent directory")?,
+    )
+    .map_err(storage_error("validate or create cache directory"))?;
+    protected::directory(&destination).map_err(storage_error("open build cache directory"))?;
+    let source = destination.join(release_name(&receipt.version)?);
     let path = destination.join("inventory.json");
-    let inventory = if path.exists() {
-        feed::strict_json(&protected::read(&path, feed::MAX_FEED as u64)?)?
-    } else {
-        // A manual MSI install has no previous updater commit. Capture the
-        // protected installed payload as its rollback-health baseline once;
-        // do not open/extract its MSI or compare installed files with that MSI.
-        let inventory = msi::installed_inventory(receipt, installed_product_code()?)?;
-        protected::write(&path, &json(&inventory)?)?;
-        inventory
-    };
-    if inventory.build != receipt.build || inventory.product_code != installed_product_code()? {
+    if path
+        .try_exists()
+        .map_err(storage_error("check cached installation inventory"))?
+    {
+        let inventory = feed::strict_json(
+            &protected::read(&path, feed::MAX_FEED as u64).step("read cached installation inventory")?,
+        )
+        .step("decode cached installation inventory")?;
+        let reusable = reusable_baseline(&inventory, receipt.build, &product_code, || {
+            Ok(source.try_exists()?
+                || destination.join("package.msi").try_exists()?
+                || destination.join("release.json").try_exists()?)
+        })
+        .step("match cached inventory to installed product")?;
+        if reusable {
+            return Ok(inventory);
+        }
+        tracing::info!(build = receipt.build, cached_product = %inventory.product_code, registered_product = %product_code,
+            "replace inventory captured against an earlier MSI registration");
+    }
+
+    // A manual install has no committed package in the update cache. Capture
+    // the installed files under the verified registration, including when an
+    // older service wrote a capture-only inventory during a partial install.
+    let inventory = msi::installed_inventory(receipt, product_code)
+        .step("hash previous installed payload for rollback baseline")?;
+    if inventory.product_code != installed_product_code()? || receipt.build != installed()?.build {
+        return Err(Error::InstallationRegistration).step("recheck installation identity before publishing inventory");
+    }
+    protected::write(&path, &json(&inventory)?).step("publish cached installation inventory")?;
+    Ok(inventory)
+}
+
+fn check_baseline_version(build: u64, version: Option<&str>) -> Result<(), Error> {
+    if version != Some(msi::product_version(build).as_str()) {
+        return Err(Error::InstallationRegistration);
+    }
+    Ok(())
+}
+
+fn reusable_baseline(
+    inventory: &msi::Inventory,
+    build: u64,
+    product_code: &str,
+    has_package_records: impl FnOnce() -> std::io::Result<bool>,
+) -> Result<bool, Error> {
+    if inventory.build != build || !msi::valid_product_code(&inventory.product_code) {
         return Err(Error::Metadata);
     }
-    Ok(inventory)
+    if inventory.product_code == product_code {
+        return Ok(true);
+    }
+    // Once a verified MSI or release record is cached, its identity is bound
+    // to the whole set of artifacts. Replacing its inventory alone is unsafe.
+    if has_package_records().map_err(storage_error("check associated rollback package records"))? {
+        return Err(Error::Metadata);
+    }
+    Ok(false)
 }
 pub(super) fn stage(prepared: &PreparedPackage, sessions: Vec<Session>) -> Result<String, Error> {
     protected::system().map_err(|_| Error::Policy)?;
-    let lock = protected::lock()?;
-    if pending() {
+    let lock = protected::lock().step("acquire exclusive maintenance lock")?;
+    if super::read_journal()?.is_some() {
         return Err(Error::Busy);
     }
-    let receipt = installed()?;
-    let machine = policy()?;
+    require_registration().step("verify Windows Installer registration before publishing a transaction")?;
+    service(0).step("verify OinkInput before publishing a transaction")?;
+    let receipt = installed().step("read installed.json receipt")?;
+    let machine = policy().step("read protected machine policy")?;
     if receipt.build != prepared.previous.build
         || prepared.candidate.build < receipt.build
         || (!prepared.local && prepared.candidate.build <= receipt.build.max(machine.successful_build))
@@ -399,8 +665,11 @@ pub(super) fn stage(prepared: &PreparedPackage, sessions: Vec<Session>) -> Resul
     {
         return Err(Error::Replay);
     }
+    if prepared.local && installed_product_code()? != prepared.previous_inventory.product_code {
+        return Err(Error::RollbackUnavailable);
+    }
     let tx = prepared.transaction.clone();
-    let directory = transaction_dir(&tx)?;
+    let directory = transaction_dir(&tx).step("resolve the staging transaction directory")?;
     let worker = directory.join("worker.exe");
     let mut plan = Plan {
         schema: 1,
@@ -420,14 +689,14 @@ pub(super) fn stage(prepared: &PreparedPackage, sessions: Vec<Session>) -> Resul
         worker_sha256: prepared.worker_sha256.clone(),
     };
     write_plan(&plan)?;
-    let maintenance = protected::maintenance().map_err(|_| Error::Storage)?;
+    let maintenance = protected::maintenance().map_err(storage_error("resolve maintenance directory"))?;
     let journal = Journal::new(
         tx.clone(),
         plan.previous.build,
         plan.candidate.build,
         plan.candidate.package.sha256.clone(),
     )?;
-    protected::write(&maintenance.join("pending.json"), &json(&journal)?)?;
+    protected::write(&maintenance.join("pending.json"), &json(&journal)?).step("publish initial pending journal")?;
     launch_worker(&worker, &tx, &lock, |pid, created, remote_lock| {
         plan.lock_handle = format!("{remote_lock:016x}");
         plan.worker_pid = pid;
@@ -453,7 +722,7 @@ fn set_kill_on_close(job: &Handle, enabled: bool) -> Result<(), Error> {
             size_of_val(&limits) as u32,
         )
     })
-    .map_err(|_| Error::Transaction)
+    .map_err(transaction_error("set worker handover job limits"))
 }
 
 fn launch_worker(
@@ -467,13 +736,15 @@ fn launch_worker(
     // The job handle itself stays in the service. Disarm it only after resume:
     // the running worker must survive the service stopping during installation.
     // SAFETY: unnamed job with default security and a non-inheritable handle.
-    let job = Handle::new(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) }).map_err(|_| Error::Transaction)?;
+    let job = Handle::new(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) })
+        .map_err(transaction_error("create worker handover job"))?;
     set_kill_on_close(&job, true)?;
     let (process, thread) = spawn_worker(worker, tx, &job)?;
     let start = || {
         // SAFETY: owned creation handle pins the child's identity.
         let pid = unsafe { GetProcessId(process.0) };
         if pid == 0 {
+            tracing::error!(error = %std::io::Error::last_os_error(), "get suspended worker PID failed");
             return Err(Error::Transaction);
         }
         // A handle list limits only its own CreateProcess call. An inheritable
@@ -494,14 +765,18 @@ fn launch_worker(
                 DUPLICATE_SAME_ACCESS,
             )
         })
-        .map_err(|_| Error::Transaction)?;
+        .map_err(transaction_error("duplicate maintenance lock into suspended worker"))?;
         persist(
             pid,
-            format!("{:016x}", protected::created(process.0)?),
+            format!(
+                "{:016x}",
+                protected::created(process.0).step("query creation time of worker or session process")?
+            ),
             remote_lock as usize,
         )?;
         // SAFETY: the child's plan is durable before its primary thread runs.
         if unsafe { ResumeThread(thread.0) } == u32::MAX {
+            tracing::error!(error = %std::io::Error::last_os_error(), "resume worker primary thread failed");
             return Err(Error::Transaction);
         }
         set_kill_on_close(&job, false)
@@ -513,6 +788,7 @@ fn launch_worker(
         // for the kernel to release the child's lock before reporting failure.
         // SAFETY: the creation handle remains owned throughout the wait.
         if unsafe { WaitForSingleObject(process.0, INFINITE) } != WAIT_OBJECT_0 {
+            tracing::error!(error = %std::io::Error::last_os_error(), "wait for failed worker start to release lock failed");
             return Err(Error::Transaction);
         }
         return Err(error);
@@ -521,10 +797,21 @@ fn launch_worker(
 }
 
 fn spawn_worker(worker: &Path, tx: &str, job: &Handle) -> Result<(Handle, Handle), Error> {
-    let app = wide(worker.to_str().ok_or(Error::Storage)?);
+    let app = wide(
+        worker
+            .to_str()
+            .ok_or(Error::Storage)
+            .step("worker image path is not valid Unicode")?,
+    );
     let mut args = wide(&format!("\"{}\" {tx}", worker.display()));
     let mut environment = environment()?;
-    let directory = wide(worker.parent().and_then(Path::to_str).ok_or(Error::Storage)?);
+    let directory = wide(
+        worker
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or(Error::Storage)
+            .step("worker image directory is missing or invalid Unicode")?,
+    );
     let mut length = 0usize;
     // SAFETY: first call obtains required attribute-list size; no output buffer yet.
     unsafe {
@@ -533,7 +820,8 @@ fn spawn_worker(worker: &Path, tx: &str, job: &Handle) -> Result<(Handle, Handle
     let mut storage = vec![0usize; length.div_ceil(size_of::<usize>())];
     let list = storage.as_mut_ptr().cast();
     // SAFETY: aligned storage of returned size; initialized list lives through process creation.
-    check(unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut length) }).map_err(|_| Error::Storage)?;
+    check(unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut length) })
+        .map_err(storage_error("initialize suspended worker process attributes"))?;
     // SAFETY: assign membership without inheriting the job handle.
     if unsafe {
         UpdateProcThreadAttribute(
@@ -547,6 +835,7 @@ fn spawn_worker(worker: &Path, tx: &str, job: &Handle) -> Result<(Handle, Handle
         )
     } == 0
     {
+        tracing::error!(error = %std::io::Error::last_os_error(), "associate private job with worker at creation failed");
         // SAFETY: this list was initialized successfully.
         unsafe { DeleteProcThreadAttributeList(list) };
         return Err(Error::Storage);
@@ -571,11 +860,12 @@ fn spawn_worker(worker: &Path, tx: &str, job: &Handle) -> Result<(Handle, Handle
             &mut process,
         )
     };
+    let created = check(created).map_err(transaction_error("create suspended worker process"));
     // SAFETY: no process creation call retains this attribute buffer.
     unsafe {
         DeleteProcThreadAttributeList(list);
     }
-    check(created).map_err(|_| Error::Transaction)?;
+    created?;
     // Successful CreateProcessW returns both owned handles.
     Ok((Handle(process.hProcess), Handle(process.hThread)))
 }
@@ -594,8 +884,13 @@ fn environment() -> Result<Vec<u16>, Error> {
 
 fn system_environment() -> Result<[(&'static str, PathBuf); 3], Error> {
     let system = system_dir()?;
-    let root = system.parent().ok_or(Error::Storage)?.to_owned();
+    let root = system
+        .parent()
+        .ok_or(Error::Storage)
+        .step("system directory has no Windows root")?
+        .to_owned();
     let Some(std::path::Component::Prefix(prefix)) = system.components().next() else {
+        tracing::error!("Windows system directory has no drive");
         return Err(Error::Storage);
     };
     let drive = PathBuf::from(prefix.as_os_str());
@@ -614,17 +909,44 @@ struct Worker {
     plan: Plan,
     directory: PathBuf,
     roots: PackageTrust,
-    lock: Option<Handle>,
+    // Drop the switching signal before releasing the exclusive maintenance lock.
+    startup_gate: Option<std::fs::File>,
+    lock: Handle,
     failure: Option<FailurePolicy>,
     canceled: bool,
+    stage: Stage,
+    previous_verified: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MsiAuthorization {
+    schema: u32,
+    product_code: String,
+    package_sha256: String,
+    remove_product_code: String,
+    remove_package_sha256: String,
+}
+impl MsiAuthorization {
+    fn matches_candidate(&self, product_code: &str, package_sha256: &str) -> bool {
+        self.schema == 1 && self.product_code == product_code && self.package_sha256 == package_sha256
+    }
 }
 pub(super) fn run() -> Result<(), Error> {
     protected::system().map_err(|_| Error::Policy)?;
+    // Use the service's protected rolling log, also when the service is stopped.
+    // Its shared writer serializes appends from the service and this process.
+    super::super::logs::init(super::super::logs::Role::Service);
+    let result = run_verified();
+    super::super::logs::flush();
+    result
+}
+
+fn run_verified() -> Result<(), Error> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [tx] = args.as_slice() else {
         return Err(Error::Policy);
     };
-    let directory = transaction_dir(tx)?;
+    let directory = transaction_dir(tx).step("resolve the worker transaction directory")?;
     // SAFETY: query this process's kernel image, never argv[0] or cwd.
     let image = security::image(unsafe { GetCurrentProcess() }).map_err(|_| Error::Policy)?;
     if !image
@@ -633,43 +955,78 @@ pub(super) fn run() -> Result<(), Error> {
     {
         return Err(Error::Policy);
     }
-    let plan: Plan = feed::strict_json(&protected::read(&directory.join("plan.json"), feed::MAX_FEED as u64)?)?;
-    if plan.schema != 1 || plan.transaction != *tx || protected::hash(&image)? != plan.worker_sha256 {
+    let Some((lock, mut journal)) = locked_pending(
+        || worker_lock(&directory).step("acquire or verify worker maintenance lock"),
+        super::read_journal,
+        Some(tx),
+    )?
+    else {
+        return Ok(());
+    };
+    let (_, plan) = read_worker_plan(&directory)?;
+    validate_worker_plan(&plan, &journal)?;
+    if protected::hash(&image).step("verify current worker image hash")? != plan.worker_sha256 {
         return Err(Error::Signature);
     }
     let roots = PackageTrust::compiled(plan.local)?;
-    signature::verify(&image, roots.pins())?;
-    let mut journal = Journal::parse(&protected::read(
-        &protected::maintenance()
-            .map_err(|_| Error::Storage)?
-            .join("pending.json"),
-        65536,
-    )?)?;
-    if journal.transaction != *tx {
-        return Err(Error::Transaction);
-    }
+    signature::verify(&image, roots.pins()).step("validate copied worker executable signature")?;
     let mut worker = Worker {
         plan,
         directory,
         roots,
-        lock: None,
+        startup_gate: None,
+        lock,
         failure: None,
         canceled: false,
+        stage: journal.stage,
+        previous_verified: false,
     };
-    transaction::execute(&mut worker, &mut journal)
+    let result = transaction::execute(&mut worker, &mut journal).step("execute protected update transaction");
+    tracing::info!(transaction = %tx, stage = ?journal.stage, failure = ?journal.failure, ?result, "update worker finished");
+    result
+}
+
+fn locked_pending(
+    acquire: impl FnOnce() -> Result<Handle, Error>,
+    read_pending: impl FnOnce() -> Result<Option<Journal>, Error>,
+    expected_transaction: Option<&str>,
+) -> Result<Option<(Handle, Journal)>, Error> {
+    let lock = acquire()?;
+    // Use a fresh read after ownership passes. The predecessor may have
+    // changed stages or deleted pending.json even if it had already started
+    // this process through Task Scheduler. Such a process must never take
+    // over another transaction.
+    Ok(read_pending()?
+        .filter(|journal| expected_transaction.is_none_or(|tx| journal.transaction == tx))
+        .map(|journal| (lock, journal)))
+}
+
+fn read_worker_plan(directory: &Path) -> Result<(Vec<u8>, Plan), Error> {
+    let bytes =
+        protected::read(&directory.join("plan.json"), feed::MAX_FEED as u64).step("read protected worker plan")?;
+    let plan = feed::strict_json(&bytes)?;
+    Ok((bytes, plan))
+}
+
+fn validate_worker_plan(plan: &Plan, journal: &Journal) -> Result<(), Error> {
+    if plan.schema != 1
+        || journal.transaction != plan.transaction
+        || journal.new_build != plan.candidate.build
+        || journal.old_build != plan.previous.build
+        || journal.package_sha256 != plan.candidate.package.sha256
+    {
+        tracing::error!("protected plan identity does not match pending journal");
+        return Err(Error::Transaction);
+    }
+    Ok(())
 }
 
 impl Worker {
-    fn verify_candidate_manifest(&self) -> Result<(), Error> {
-        let machine = policy()?;
+    fn verify_candidate_manifest(&self, path: &Path) -> Result<(), Error> {
+        let machine = policy().step("read protected machine policy")?;
         if self.plan.local {
-            let path = self.directory.join("candidate.msi");
-            let _pin = protected::pin(&path).map_err(|_| Error::Storage)?;
-            if protected::hash(&path)? != self.plan.candidate.package.sha256 {
-                return Err(Error::Signature);
-            }
             let package = msi::local_metadata(
-                &path,
+                path,
                 self.plan.candidate.package.length,
                 self.plan.candidate.package.sha256.clone(),
             )?;
@@ -680,7 +1037,8 @@ impl Worker {
             return Ok(());
         }
         catalog_admits(
-            &protected::read(&self.directory.join("manifest.json"), feed::MAX_FEED as u64)?,
+            &protected::read(&self.directory.join("manifest.json"), feed::MAX_FEED as u64)
+                .step("read staged candidate manifest")?,
             &self.roots.feed()?,
             &self.plan,
             &machine,
@@ -691,7 +1049,7 @@ impl Worker {
     fn save(&self, journal: &Journal) -> Result<(), Error> {
         protected::write(
             &protected::maintenance()
-                .map_err(|_| Error::Storage)?
+                .map_err(storage_error("resolve maintenance directory"))?
                 .join("pending.json"),
             &json(journal)?,
         )
@@ -702,37 +1060,48 @@ impl Worker {
         package: &feed::Package,
         remove: Option<(&msi::Inventory, &feed::Package)>,
     ) -> Result<(), Error> {
-        #[derive(Serialize)]
-        struct Authorization<'a> {
-            schema: u32,
-            product_code: &'a str,
-            package_sha256: &'a str,
-            remove_product_code: &'a str,
-            remove_package_sha256: &'a str,
-        }
-        let maintenance = protected::maintenance().map_err(|_| Error::Storage)?;
-        self.lock.as_ref().ok_or(Error::Transaction)?;
-        let auth = Authorization {
+        let maintenance = protected::maintenance().map_err(storage_error("resolve maintenance directory"))?;
+        let auth = MsiAuthorization {
             schema: 1,
-            product_code: &target.product_code,
-            package_sha256: &package.sha256,
-            remove_product_code: remove.map(|(i, _)| i.product_code.as_str()).unwrap_or(""),
-            remove_package_sha256: remove.map(|(_, p)| p.sha256.as_str()).unwrap_or(""),
+            product_code: target.product_code.clone(),
+            package_sha256: package.sha256.clone(),
+            remove_product_code: remove.map_or_else(String::new, |(i, _)| i.product_code.clone()),
+            remove_package_sha256: remove.map_or_else(String::new, |(_, p)| p.sha256.clone()),
         };
-        protected::write(&maintenance.join("msi-authorization.json"), &json(&auth)?)
+        protected::write(&maintenance.join("msi-authorization.json"), &json(&auth)?).step("publish MSI authorization")
+    }
+    fn verify_interrupted_candidate(&self) -> Result<protected::PinnedFile, Error> {
+        let maintenance = protected::maintenance().map_err(storage_error("resolve maintenance directory"))?;
+        let auth: MsiAuthorization = feed::strict_json(
+            &protected::read(&maintenance.join("msi-authorization.json"), 65536)
+                .step("read original candidate MSI authorization")?,
+        )
+        .step("validate original candidate MSI authorization")?;
+        let package = &self.plan.candidate.package;
+        if !auth.matches_candidate(&self.plan.candidate_inventory.product_code, &package.sha256) {
+            return Err(Error::Policy).step("original MSI authorization differs from the verified worker plan");
+        }
+        let path = cached_msi(&self.plan.candidate)?;
+        let pin = protected::pin(&path).map_err(storage_error("pin candidate MSI for interrupted update"))?;
+        if protected::hash(&path).step("hash candidate MSI for interrupted update")? != auth.package_sha256 {
+            return Err(Error::Signature).step("candidate MSI differs from original durable authorization");
+        }
+        Ok(pin)
+    }
+    fn verified_previous_package(&self) -> Result<protected::PinnedFile, Error> {
+        let path = cached_msi(&self.plan.previous)?;
+        let pin = protected::pin(&path).map_err(storage_error("pin previous package before rollback"))?;
+        if protected::hash(&path).step("hash previous package before rollback")? != self.plan.previous.package.sha256 {
+            return Err(Error::Signature).step("validate previous package before rollback");
+        }
+        Ok(pin)
     }
     fn install(&self, rollback: bool) -> Result<InstallOutcome, Error> {
-        if !rollback {
-            // Recheck manifest freshness immediately before the candidate MSI.
-            // Expired metadata must never authorize a new invocation;
-            // restoring the previously verified version remains possible offline.
-            self.verify_candidate_manifest()?;
-        }
         let (inventory, release, path, removal_inventory, removal_release) = if rollback {
             (
                 &self.plan.previous_inventory,
                 &self.plan.previous,
-                cache(self.plan.previous.build)?.join("package.msi"),
+                cached_msi(&self.plan.previous)?,
                 &self.plan.candidate_inventory,
                 &self.plan.candidate,
             )
@@ -740,7 +1109,7 @@ impl Worker {
             (
                 &self.plan.candidate_inventory,
                 &self.plan.candidate,
-                self.directory.join("candidate.msi"),
+                cached_msi(&self.plan.candidate)?,
                 &self.plan.previous_inventory,
                 &self.plan.previous,
             )
@@ -754,23 +1123,62 @@ impl Worker {
         } else {
             None
         };
-        // Package bytes were verified before staging. The protected copy is
-        // immutable to users; hold its read-only handle while msiexec opens it.
-        let _package = protected::pin(&path).map_err(|_| Error::Storage)?;
-        let repair = product_installed(&inventory.product_code);
-        let path = if repair {
-            let source = repair_source_path(&self.directory, &registered_package_name(&inventory.product_code)?)?;
-            protected::directory(source.parent().ok_or(Error::Storage)?).map_err(|_| Error::Storage)?;
-            let bytes = protected::read(&path, feed::MAX_PACKAGE)?;
-            if feed::hex(&Sha256::digest(&bytes)) != release.package.sha256 {
+        // Keep the same pin through authentication, registration and msiexec.
+        // The rollback caller already holds verified_previous_package().
+        let _package = protected::pin(&path).map_err(storage_error("pin verified MSI"))?;
+        if !rollback {
+            if protected::hash(&path)? != release.package.sha256 {
                 return Err(Error::Signature);
             }
-            protected::write(&source, &bytes)?;
-            source
-        } else {
-            path
-        };
-        let _source = protected::pin(&path).map_err(|_| Error::Storage)?;
+            // Expired metadata must never authorize a new candidate. Restoring
+            // the previously verified version remains possible offline.
+            self.verify_candidate_manifest(&path)?;
+        }
+        let repair = product_installed(&inventory.product_code);
+        if repair {
+            // SecureRepair resolves the registered basename before our MSI
+            // actions run. Bind the verified file itself, including for a
+            // manual installation originally run under an arbitrary name.
+            bind_source(&inventory.product_code, &path)?;
+            let mut old_inventory = None;
+            // Interrupted CacheRTMFile writes can leave valid-length, zeroed
+            // baseline files. Repair can choose that uncompressed source with
+            // VerifyMedia=0 even with REINSTALLMODE=vamus. There is no supported
+            // per-install bypass. Discard cache entries unless their bytes are
+            // proved against the verified MSI so Installer uses its CAB.
+            // https://learn.microsoft.com/windows/win32/msi/reinstallmode
+            super::patch_cache::scrub(
+                &system_dir()?.with_file_name("Installer"),
+                inventory,
+                || msi::baseline_files(&path, &inventory.product_code),
+                |name, hash| {
+                    if !rollback {
+                        // The candidate inventory was built from the pinned,
+                        // hash-checked package's CAB during preparation.
+                        return true;
+                    }
+                    // An old inventory can come from a manual-install snapshot.
+                    // Before retaining any matching cache file, prove its
+                    // hash against the old package itself. Decode at most once.
+                    let proof = old_inventory.get_or_insert_with(|| {
+                        let mut random = [0u8; 16];
+                        getrandom::fill(&mut random).map_err(storage_error("allocate baseline proof directory"))?;
+                        msi::inspect(
+                            &path,
+                            &self.directory.join(format!("baseline-proof-{}", feed::hex(&random))),
+                            self.roots.pins(),
+                            release,
+                        )
+                        .step("verify old MSI payload for baseline cache retention")
+                    });
+                    proof.as_ref().is_ok_and(|proof| {
+                        proof.product_code.eq_ignore_ascii_case(&inventory.product_code)
+                            && proof.hashes.get(name).is_some_and(|expected| expected == hash)
+                    })
+                },
+            )
+            .step("verify MSI repair baseline cache")?;
+        }
         self.authorize(inventory, &release.package, removal)?;
         let mut install = command("msiexec.exe")?;
         install.args(msi_arguments(
@@ -785,14 +1193,27 @@ impl Worker {
             // MSI rather than silently repairing from the previous cached one.
             install.args(["REINSTALL=ALL", "REINSTALLMODE=vamus"]);
         }
-        self.installer_outcome(run_command(install)?)
+        let code = run_command(install).step(if rollback {
+            "run rollback MSI"
+        } else {
+            "run candidate MSI"
+        })?;
+        tracing::info!(code, rollback, "msiexec install exited");
+        self.installer_outcome(code, !rollback)
     }
-    fn installer_outcome(&self, code: u32) -> Result<InstallOutcome, Error> {
-        let result = outcome(code)?;
+    fn installer_outcome(&self, code: u32, check_candidate: bool) -> Result<InstallOutcome, Error> {
+        let result = installed_outcome(code, || {
+            check_candidate && self.verify_installation(&self.plan.candidate_inventory).is_ok()
+        })?;
         if result == InstallOutcome::RebootRequired {
-            // Every 3010 needs a subsequent reboot, including rollback after a
-            // candidate reboot. Re-arm the volatile marker for this boot.
+            // Re-arm this boot's marker for a replacement that still needs
+            // reboot, including a rollback MSI after a candidate reboot.
             mark_boot(&self.plan.transaction)?;
+        } else if code == 3010 {
+            tracing::info!(
+                build = self.plan.candidate.build,
+                "MSI requested reboot; candidate installation verified, continuing to health check"
+            );
         }
         Ok(result)
     }
@@ -816,7 +1237,57 @@ impl Worker {
             self.plan.candidate_inventory.product_code.as_ref(),
             &self.directory.join("remove-candidate.log"),
         ));
-        self.installer_outcome(run_command(uninstall)?)
+        let code = run_command(uninstall).step("run candidate removal MSI")?;
+        tracing::info!(code, "msiexec removal exited");
+        self.installer_outcome(code, false)
+    }
+    fn verify_previous_installation(&self) -> Result<(), Error> {
+        let previous = &self.plan.previous_inventory;
+        let candidate = &self.plan.candidate_inventory;
+        if previous.product_code != candidate.product_code && machine_product_state(&candidate.product_code)?.is_some()
+        {
+            return Err(Error::Transaction)
+                .step("candidate MSI still registered during previous installation verification");
+        }
+        self.verify_installation(previous)
+            .step("verify previous installation before rollback")
+    }
+    fn verify_installation(&self, inventory: &msi::Inventory) -> Result<(), Error> {
+        self.verify_payload(inventory)?;
+        if installed_product_code()?.as_str() != inventory.product_code {
+            return Err(Error::Transaction).step("Oink registry ProductCode does not match verified inventory");
+        }
+        if machine_product_state(&inventory.product_code)?.as_deref() != Some("5") {
+            return Err(Error::Transaction).step("verified inventory's MSI product is not installed for the machine");
+        }
+        service_with_config(0, true).step("SCM configuration does not match the installed Oink service")?;
+        Ok(())
+    }
+    fn verify_payload(&self, inventory: &msi::Inventory) -> Result<(), Error> {
+        let root = protected::root().map_err(storage_error("resolve installation root for inventory verification"))?;
+        for (name, hash) in &inventory.hashes {
+            let path = root.join(name);
+            let actual = protected::hash(&path).inspect_err(|error| {
+                tracing::warn!(%name, %error, build = inventory.build, "cannot read installed inventory file");
+            })?;
+            if actual != *hash {
+                tracing::warn!(%name, build = inventory.build, "installed inventory hash mismatch");
+                return Err(Error::Signature);
+            }
+            if name.ends_with(".exe") {
+                signature::verify(&path, self.roots.pins()).step("verify installed executable signature")?;
+            }
+        }
+        let receipt = installed().step("read installed receipt during inventory verification")?;
+        if receipt.build != inventory.build {
+            tracing::warn!(
+                expected = inventory.build,
+                actual = receipt.build,
+                "installed receipt build mismatch"
+            );
+            return Err(Error::Transaction);
+        }
+        Ok(())
     }
     fn health(&self, previous: bool) -> Result<(), Error> {
         let inventory = if previous {
@@ -824,22 +1295,11 @@ impl Worker {
         } else {
             &self.plan.candidate_inventory
         };
-        let root = protected::root().map_err(|_| Error::Storage)?;
-        for (name, hash) in &inventory.hashes {
-            if protected::hash(&root.join(name))? != *hash {
-                return Err(Error::Signature);
-            }
-            if name.ends_with(".exe") {
-                signature::verify(&root.join(name), self.roots.pins())?;
-            }
-        }
-        let receipt = installed()?;
-        if receipt.build != inventory.build {
-            return Err(Error::Transaction);
-        }
-        protected::write(&self.directory.join("health-authorized.json"), b"{\"schema\":1}")?;
+        self.verify_installation(inventory)?;
+        protected::write(&self.directory.join("health-authorized.json"), b"{\"schema\":1}")
+            .step("authorize backend health startup")?;
         scm_start()?;
-        let live = super::pipe::sessions().map_err(|_| Error::Transaction)?;
+        let live = super::pipe::sessions().map_err(transaction_error("enumerate logged-on sessions"))?;
         // Restart only the same still-logged-on SID/session identities. No token,
         // environment, data directory or privileged user is supplied by IPC.
         for original in &self.plan.sessions {
@@ -849,18 +1309,18 @@ impl Worker {
             if STANDARD.encode(security::user_sid(original.id).map_err(|_| Error::Policy)?) != original.sid {
                 return Err(Error::Policy);
             }
-            if process_current(original)? {
+            if process_current(original).step("validate original session process identity")? {
                 continue;
             }
             super::super::backend::spawn_update(
                 original.id,
                 &STANDARD.decode(&original.sid).map_err(|_| Error::Metadata)?,
             )
-            .map_err(|_| Error::Transaction)?;
+            .map_err(transaction_error("spawn backend for original session"))?;
         }
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let mut complete = true;
+            let mut missing = None;
             for original in &self.plan.sessions {
                 if !live.contains(&original.id) {
                     continue;
@@ -868,65 +1328,161 @@ impl Worker {
                 let path = self.directory.join(format!("health-{}.json", original.id));
                 let proof: HealthProof = match protected::read(&path, 65536).and_then(|b| feed::strict_json(&b)) {
                     Ok(health) => health,
-                    Err(_) => {
-                        complete = false;
+                    Err(error) => {
+                        missing = Some((original.id, "proof unavailable", Some(error)));
                         continue;
                     }
                 };
                 let health = proof.session;
-                if now().saturating_sub(proof.observed_unix) > 3
-                    || proof.observed_unix > now() + 1
-                    || health.id != original.id
-                    || health.sid != original.sid
-                    || health.build != inventory.build
-                    || !process_current(&health)?
-                {
-                    complete = false;
+                if now().saturating_sub(proof.observed_unix) > 3 || proof.observed_unix > now() + 1 {
+                    missing = Some((original.id, "proof timestamp outside fresh window", None));
+                } else if health.id != original.id || health.sid != original.sid || health.build != inventory.build {
+                    missing = Some((original.id, "proof session identity or build differs", None));
+                } else if !process_current(&health).step("validate health proof process identity")? {
+                    missing = Some((original.id, "proof process exited", None));
                 }
             }
-            if complete {
+            let Some((session, condition, error)) = missing else {
                 return Ok(());
-            }
+            };
             if Instant::now() >= deadline {
+                tracing::error!(
+                    session,
+                    condition,
+                    ?error,
+                    build = inventory.build,
+                    "original session health check expired"
+                );
                 return Err(Error::Transaction);
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     }
 }
+fn consistent_machine_product_state(product: &str) -> Result<Option<String>, Error> {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::MsiEnumRelatedProductsW;
+
+    let state = machine_product_state(product)?;
+    if state.as_deref() != Some("5") {
+        return Ok(state);
+    }
+    let upgrade = wide(&format!("{{{}}}", msi::UPGRADE));
+    let mut index = 0;
+    loop {
+        let mut related = [0; 39];
+        // SAFETY: the upgrade code is terminated and MSI writes one fixed-
+        // size brace-delimited GUID. Query machine context separately below.
+        let code = unsafe { MsiEnumRelatedProductsW(upgrade.as_ptr(), 0, index, related.as_mut_ptr()) };
+        match code {
+            ERROR_NO_MORE_ITEMS => return Ok(state),
+            ERROR_SUCCESS => {}
+            _ => {
+                tracing::error!(code, "cannot enumerate related Windows Installer products");
+                return Err(Error::Transaction);
+            }
+        }
+        let end = related.iter().position(|value| *value == 0).ok_or(Error::Metadata)?;
+        let related = String::from_utf16(&related[..end]).map_err(|_| Error::Metadata)?;
+        // Windows may restore a stale older registration after losing
+        // power during uninstall. A live current code returning state 5
+        // is insufficient if another code is still published for the exact
+        // same machine upgrade family. Per-user registrations are ignored.
+        if !related.eq_ignore_ascii_case(product) && !matches!(machine_product_state(&related), Ok(None)) {
+            tracing::error!(%product, %related, "Windows Installer returned two Oink machine registrations");
+            return Err(Error::InstallationRegistration);
+        }
+        index += 1;
+    }
+}
+
+fn machine_product_state(product: &str) -> Result<Option<String>, Error> {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::INSTALLPROPERTY_PRODUCTSTATE;
+    machine_product_property::<8>(product, INSTALLPROPERTY_PRODUCTSTATE)
+}
+
+fn machine_product_property<const N: usize>(
+    product: &str,
+    property: windows_sys::core::PCWSTR,
+) -> Result<Option<String>, Error> {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::*;
+    let mut value = [0u16; N];
+    let mut length = value.len() as u32;
+    // SAFETY: query only the protected inventory ProductCode in machine context.
+    let code = unsafe {
+        MsiGetProductInfoExW(
+            wide(product).as_ptr(),
+            ptr::null(),
+            MSIINSTALLCONTEXT_MACHINE,
+            property,
+            value.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    match code {
+        ERROR_UNKNOWN_PRODUCT => Ok(None),
+        ERROR_SUCCESS if (length as usize) < value.len() => String::from_utf16(&value[..length as usize])
+            .map(Some)
+            .map_err(|_| Error::Metadata),
+        _ => {
+            tracing::error!(%product, code, "cannot verify machine MSI product registration");
+            Err(Error::Transaction)
+        }
+    }
+}
+
+fn can_resume_previous(stage: Stage, verify: impl FnOnce() -> Result<(), Error>) -> bool {
+    // The shared transaction driver persists Recovering before requesting a
+    // second drain. Verify the old product before that drain: a relaunched old
+    // UI is safe to leave running if no MSI replacement is necessary.
+    stage == Stage::Recovering && verify().is_ok()
+}
+
+fn installed_outcome(code: u32, candidate_verified: impl FnOnce() -> bool) -> Result<InstallOutcome, Error> {
+    match outcome(code)? {
+        // On Win10 22H2, MSI can rename an in-use mapped DLL, install its
+        // replacement at the original path, and return 3010 for the deferred
+        // deletion of the renamed file. The usable new payload can pass health
+        // immediately. If a live path still needs replacement, its hash or
+        // existence check fails and the journal waits for reboot as usual.
+        InstallOutcome::RebootRequired if candidate_verified() => Ok(InstallOutcome::Installed),
+        result => Ok(result),
+    }
+}
+
 fn outcome(code: u32) -> Result<InstallOutcome, Error> {
     match code {
         0 => Ok(InstallOutcome::Installed),
         3010 => Ok(InstallOutcome::RebootRequired),
         1618 => Ok(InstallOutcome::Busy),
-        _ => Err(Error::Transaction),
+        _ => {
+            tracing::error!(code, "msiexec returned an unexpected exit code");
+            Err(Error::Transaction)
+        }
     }
 }
 impl Platform for Worker {
     fn verify_and_lock(&mut self, journal: &Journal) -> Result<(), Error> {
-        if journal.transaction != self.plan.transaction
-            || journal.new_build != self.plan.candidate.build
-            || journal.old_build != self.plan.previous.build
-            || journal.package_sha256 != self.plan.candidate.package.sha256
-        {
-            return Err(Error::Transaction);
+        // run_verified already owns the lock and loaded both records under it.
+        if journal.stage == Stage::RepairRequired {
+            // The journal is already terminal. Retrying only task disarming
+            // needs neither another plan write nor the old SCM policy.
+            return Ok(());
         }
-        self.lock = Some(match inherited_lock(&self.plan)? {
-            Some(lock) => lock,
-            None => protected::lock()?,
-        });
         // Refresh the exact executing identity for boot recovery, after exclusive lock.
         // SAFETY: own process pseudo handle and PID are immutable for this lifetime.
         self.plan.worker_pid = unsafe { GetCurrentProcessId() };
         // SAFETY: query-only process pseudo handle.
-        self.plan.worker_created_filetime = format!("{:016x}", protected::created(unsafe { GetCurrentProcess() })?);
-        self.plan.lock_handle = format!("{:016x}", self.lock.as_ref().unwrap().0 as usize);
+        let process = unsafe { GetCurrentProcess() };
+        self.plan.worker_created_filetime = format!(
+            "{:016x}",
+            protected::created(process).step("record worker creation time in plan")?
+        );
+        self.plan.lock_handle = format!("{:016x}", self.lock.0 as usize);
         write_plan(&self.plan)?;
         if self.directory.join("failure-policy.json").exists() {
-            self.failure = Some(feed::strict_json(&protected::read(
-                &self.directory.join("failure-policy.json"),
-                65536,
-            )?)?);
+            let bytes = protected::read(&self.directory.join("failure-policy.json"), 65536)
+                .step("read previous service recovery settings")?;
+            self.failure = Some(feed::strict_json(&bytes)?);
         }
         self.canceled = journal.stage == Stage::Prepared && self.directory.join("abort.json").exists();
         // The service verified and inspected each package once before persisting
@@ -934,13 +1490,19 @@ impl Platform for Worker {
         Ok(())
     }
     fn persist(&mut self, journal: &Journal) -> Result<(), Error> {
-        self.save(journal)
+        self.save(journal).step("publish pending.json transition")?;
+        self.stage = journal.stage;
+        tracing::info!(transaction = %journal.transaction, stage = ?journal.stage, failure = ?journal.failure, "update journal persisted");
+        Ok(())
     }
     fn arm_recovery(&mut self) -> Result<(), Error> {
         if self.canceled {
             return Ok(());
         }
-        arm_task(&self.plan, &self.directory)?;
+        if self.plan.local {
+            self.verified_previous_package().map_err(rollback_error)?;
+        }
+        arm_task(&self.plan, &self.directory).step("register task for worker and boot recovery")?;
         if !self.plan.reboot_marker_armed {
             mark_boot(&self.plan.transaction)?;
             self.plan.reboot_marker_armed = true;
@@ -952,7 +1514,8 @@ impl Platform for Worker {
         if self.canceled || self.directory.join("abort.json").exists() {
             return Err(Error::Busy);
         }
-        protected::write(&self.directory.join("worker-ready.json"), &json(&self.plan.worker_pid)?)?;
+        protected::write(&self.directory.join("worker-ready.json"), &json(&self.plan.worker_pid)?)
+            .step("publish worker-ready handover")?;
         let deadline = Instant::now() + Duration::from_secs(25);
         while !self.directory.join("drained.json").exists() {
             if self.directory.join("abort.json").exists() || Instant::now() >= deadline {
@@ -960,7 +1523,10 @@ impl Platform for Worker {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let sessions: Vec<Session> = feed::strict_json(&protected::read(&self.directory.join("drained.json"), 65536)?)?;
+        let sessions: Vec<Session> = feed::strict_json(
+            &protected::read(&self.directory.join("drained.json"), 65536)
+                .step("read original session drain acknowledgement")?,
+        )?;
         if json(&sessions)? != json(&self.plan.sessions)? {
             return Err(Error::Policy);
         }
@@ -972,6 +1538,19 @@ impl Platform for Worker {
         Ok(())
     }
     fn stop_owned_processes(&mut self) -> Result<(), Error> {
+        if self.startup_gate.is_none() {
+            self.startup_gate = Some(
+                super::super::startup_gate::block().map_err(storage_error("block UI startup during replacement"))?,
+            );
+        }
+        self.previous_verified = can_resume_previous(self.stage, || self.verify_previous_installation());
+        if self.previous_verified {
+            tracing::info!(
+                build = self.plan.previous.build,
+                "previous installation intact; restoring service and sessions"
+            );
+            return Ok(());
+        }
         // Original users already accepted shutdown through their live drain token.
         // Wait for real process exit; never kill by executable name or force a busy backend.
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -992,12 +1571,24 @@ impl Platform for Worker {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        if self.failure.is_none() {
-            let policy = scm_failure_policy()?;
-            protected::write(&self.directory.join("failure-policy.json"), &json(&policy)?)?;
+        // An interrupted major upgrade can remove the old registration before
+        // creating the new one. With the maintenance lock and startup fence
+        // held, an absent SCM entry has nothing to suspend or stop.
+        let stop_service = self.stage != Stage::Recovering || scm_service_present()?;
+        if stop_service && self.failure.is_none() {
+            let policy = scm_failure_policy().step("read protected machine policy")?;
+            protected::write(&self.directory.join("failure-policy.json"), &json(&policy)?)
+                .step("save original service recovery settings")?;
             self.failure = Some(policy);
         }
-        set_failure_policy(&FailurePolicy::default())?;
+        if stop_service {
+            set_failure_policy(&FailurePolicy::default())?;
+            // The saved policy is already durable. Persist its temporary suspension
+            // before stopping OinkInput so SCM cannot revive the old policy at boot.
+            super::flush_machine_hive("SYSTEM")?;
+        } else {
+            tracing::info!(transaction = %self.plan.transaction, "OinkInput registration absent during recovery");
+        }
         // A failed candidate's newly restarted backend must also ACK the local
         // drain and actually exit before its helper/service may be stopped.
         for process in product_processes(false)? {
@@ -1007,7 +1598,9 @@ impl Platform for Worker {
             }
         }
         let processes = product_processes(true)?;
-        scm_stop()?;
+        if stop_service {
+            scm_stop()?;
+        }
         for process in processes {
             // SAFETY: pinned product-process handle, bounded wait; no termination privilege.
             if unsafe { WaitForSingleObject(process.0, 15000) } != WAIT_OBJECT_0 {
@@ -1019,11 +1612,31 @@ impl Platform for Worker {
     fn replace_components_and_metadata(&mut self) -> Result<InstallOutcome, Error> {
         self.install(false)
     }
+    fn can_finish_interrupted_replacement(&mut self) -> Result<bool, Error> {
+        // A fresh MSI installation can lack a full old package. Require a
+        // confirmed new boot, and prefer restoring the original installation.
+        if !self.plan.reboot_marker_armed || !boot_changed(&self.plan).unwrap_or(false) {
+            return Ok(false);
+        }
+        if self.verify_previous_installation().is_ok()
+            || self.plan.rollback_package && self.verified_previous_package().is_ok()
+        {
+            return Ok(false);
+        }
+        tracing::info!(transaction = %self.plan.transaction, "will verify the candidate to finish interrupted update");
+        Ok(true)
+    }
+    fn finish_interrupted_replacement(&mut self) -> Result<InstallOutcome, Error> {
+        let _candidate = self.verify_interrupted_candidate()?;
+        self.stop_owned_processes()?;
+        self.install(false)
+    }
     fn reboot_observed(&mut self) -> Result<bool, Error> {
         boot_changed(&self.plan)
     }
     fn start_service_under_maintenance(&mut self) -> Result<(), Error> {
-        protected::write(&self.directory.join("health-authorized.json"), b"{\"schema\":1}")?;
+        protected::write(&self.directory.join("health-authorized.json"), b"{\"schema\":1}")
+            .step("authorize backend health startup")?;
         scm_start()
     }
     fn health_check_original_sessions(&mut self) -> Result<(), Error> {
@@ -1031,44 +1644,37 @@ impl Platform for Worker {
     }
     fn commit_receipt(&mut self) -> Result<(), Error> {
         let destination = cache(self.plan.candidate.build)?;
-        protected::directory(&destination).map_err(|_| Error::Storage)?;
-        cache_verified_package(
+        protected::directory(&destination).map_err(storage_error("open build cache directory"))?;
+        let path = cached_msi(&self.plan.candidate)?;
+        let _pin = protected::pin(&path).map_err(storage_error("pin installed source"))?;
+        if protected::hash(&path)? != self.plan.candidate.package.sha256 {
+            return Err(Error::Signature);
+        }
+        cache_verified_metadata(
             &destination,
             &self.plan.candidate,
             &self.plan.candidate_inventory,
-            &protected::read(&self.directory.join("candidate.msi"), feed::MAX_PACKAGE)?,
             protected::write,
         )?;
-        let mut machine = policy()?;
+        let mut machine = policy().step("read protected machine policy")?;
         machine.record_success(self.plan.candidate.build);
-        save_policy(&machine)
+        save_policy(&machine).step("persist machine policy after health validation")
     }
     fn restore_previous_components_and_metadata(&mut self) -> Result<InstallOutcome, Error> {
-        // A prior /i may have committed before a crash or 3010. Verify health
-        // instead of reinstalling it on every boot (which may request reboot again).
-        let same_product = self.plan.previous_inventory.product_code == self.plan.candidate_inventory.product_code;
-        let previous_intact = same_product && installed()?.build == self.plan.previous_inventory.build && {
-            let root = protected::root().map_err(|_| Error::Storage)?;
-            self.plan
-                .previous_inventory
-                .hashes
-                .iter()
-                .all(|(name, hash)| protected::hash(&root.join(name)).is_ok_and(|actual| actual == *hash))
-        };
-        if product_installed(&self.plan.previous_inventory.product_code)
-            && (!product_installed(&self.plan.candidate_inventory.product_code) || previous_intact)
-        {
+        if self.previous_verified {
             return Ok(InstallOutcome::Installed);
         }
         // Older manual/in-house installations may have no complete prior MSI.
         // Never uninstall a working candidate without an authenticated restore
         // package: that would destroy user data. Preserve it for explicit repair.
-        if restore_package(
+        let strategy = restore_package(
             &self.plan.previous_inventory.product_code,
             &self.plan.candidate_inventory.product_code,
             self.plan.rollback_package,
-        )? == RestorePackage::RepairInPlace
-        {
+        )
+        .step("select authenticated previous package for recovery")?;
+        let _package = self.verified_previous_package()?;
+        if strategy == RestorePackage::RepairInPlace {
             return self.install(true);
         }
         // Authorize cached /x and verified prior /i separately under one lock.
@@ -1078,29 +1684,47 @@ impl Platform for Worker {
         }
     }
     fn resume_before_replacement(&mut self) -> Result<(), Error> {
-        protected::write(&self.directory.join("abort.json"), b"{\"schema\":1}")?;
+        protected::write(&self.directory.join("abort.json"), b"{\"schema\":1}")
+            .step("publish abort before replacement")?;
         self.health(true)
     }
     fn health_check_previous(&mut self) -> Result<(), Error> {
         self.health(true)
     }
     fn quarantine_candidate(&mut self) -> Result<(), Error> {
-        let mut machine = policy()?;
+        let mut machine = policy().step("read protected machine policy")?;
         machine.quarantine.insert(self.plan.candidate.build);
-        save_policy(&machine)
+        save_policy(&machine).step("persist machine policy after health validation")
     }
     fn restore_failure_policy_and_cleanup(&mut self) -> Result<(), Error> {
-        if let Some(policy) = &self.failure {
+        if self.stage == Stage::RolledBack
+            && let Some(policy) = &self.failure
+        {
             set_failure_policy(policy)?;
+            // Keep the task and saved policy available until the restored SCM
+            // configuration survives reboot, including a retry after flush failure.
+            super::flush_machine_hive("SYSTEM")?;
         }
-        super::task::remove(&self.plan.transaction)?;
-        let maintenance = protected::maintenance().map_err(|_| Error::Storage)?;
-        let journal = protected::read(&maintenance.join("pending.json"), 65536)?;
-        protected::write(&maintenance.join("last-result.json"), &journal)?;
+        super::task::remove(&self.plan.transaction).step("remove worker recovery task")?;
+        let maintenance = protected::maintenance().map_err(storage_error("resolve maintenance directory"))?;
+        let journal =
+            protected::read(&maintenance.join("pending.json"), 65536).step("read protected pending journal")?;
+        protected::write(&maintenance.join("last-result.json"), &journal)
+            .step("publish terminal transaction result")?;
         clear_boot_markers(HKEY_LOCAL_MACHINE, r"Software\Oink")?;
         remove_completed_files(&maintenance, protected::open)?;
+        drop(self.startup_gate.take());
         reopen_completed(&self.directory, &self.plan);
         Ok(())
+    }
+    fn finish_repair_required(&mut self, journal: &Journal) -> Result<(), Error> {
+        let maintenance = protected::maintenance().map_err(storage_error("resolve maintenance directory"))?;
+        protected::write(&maintenance.join("last-result.json"), &json(journal)?)
+            .step("publish repair-required transaction result")?;
+        // Keep pending and the transaction assets for explicit repair. A
+        // scheduled retry has no useful installation work after this terminal.
+        super::task::remove(&journal.transaction).step("disarm terminal recovery task")?;
+        super::flush_machine_hive("SOFTWARE")
     }
 }
 fn reopen_completed(directory: &Path, plan: &Plan) {
@@ -1108,7 +1732,7 @@ fn reopen_completed(directory: &Path, plan: &Plan) {
     // activation follows the same entry as the installer's Launch Oink.
     if directory.join("drained.json").exists() {
         let reopen = || -> Result<(), Error> {
-            let live = super::pipe::sessions().map_err(|_| Error::Transaction)?;
+            let live = super::pipe::sessions().map_err(transaction_error("enumerate logged-on sessions"))?;
             for original in &plan.sessions {
                 if live.contains(&original.id)
                     && STANDARD.encode(security::user_sid(original.id).map_err(|_| Error::Policy)?) == original.sid
@@ -1117,7 +1741,7 @@ fn reopen_completed(directory: &Path, plan: &Plan) {
                         original.id,
                         &STANDARD.decode(&original.sid).map_err(|_| Error::Metadata)?,
                     )
-                    .map_err(|_| Error::Transaction)?;
+                    .map_err(transaction_error("reopen UI for original session"))?;
                 }
             }
             Ok(())
@@ -1130,7 +1754,7 @@ fn reopen_completed(directory: &Path, plan: &Plan) {
     }
 }
 /// The stored catalog bytes still verify and still route the installed build
-/// to exactly this candidate, which must not be a manual-only update.
+/// to exactly this candidate, which must not require release-page installation.
 fn catalog_admits(
     bytes: &[u8],
     trust: &feed::Trust<'_>,
@@ -1160,7 +1784,13 @@ fn catalog_admits(
             os: os_version(windows_build),
             // The user chose this candidate; skipping only hides offers.
             skipped_build: None,
-            check: Check::Manual,
+            // A manual check may see a higher marked build. Replay automatic
+            // selection for ordinary candidates even when the user approved one.
+            check: if catalog::manual_check_only(plan.candidate.minimum_updater_schema) {
+                Check::Manual
+            } else {
+                Check::Automatic
+            },
         })
         .map_err(|_| Error::Policy)?;
     if selected.kind == Kind::Manual
@@ -1173,16 +1803,14 @@ fn catalog_admits(
     }
     Ok(())
 }
-fn cache_verified_package(
+fn cache_verified_metadata(
     directory: &Path,
     release: &feed::Release,
     inventory: &msi::Inventory,
-    bytes: &[u8],
     mut write: impl FnMut(&Path, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    write(&directory.join("package.msi"), bytes)?;
-    write(&directory.join("release.json"), &json(release)?)?;
-    write(&directory.join("inventory.json"), &json(inventory)?)
+    write(&directory.join("release.json"), &json(release)?).step("cache verified release metadata")?;
+    write(&directory.join("inventory.json"), &json(inventory)?).step("cache verified installed inventory")
 }
 fn remove_completed_files(
     maintenance: &Path,
@@ -1198,21 +1826,82 @@ fn remove_completed_files(
     ] {
         let path = maintenance.join(name);
         if path.exists() {
-            let verified = open(&path).map_err(|_| Error::Storage)?;
+            let verified = open(&path).map_err(|error| {
+                tracing::error!(record = name, %error, "cannot verify completed maintenance record");
+                Error::Storage
+            })?;
             drop(verified);
-            std::fs::remove_file(path).map_err(|_| Error::Storage)?;
+            std::fs::remove_file(path).map_err(|error| {
+                tracing::error!(record = name, %error, "cannot remove completed maintenance record");
+                Error::Storage
+            })?;
         }
     }
     Ok(())
 }
-pub(super) fn cleanup_completed() -> Result<(), Error> {
-    let _lock = protected::lock()?;
-    if pending() {
+fn source_commit(journal: &Journal, build: u64, hash: &str) -> bool {
+    super::committed_build(journal, build) && journal.package_sha256 == hash
+}
+
+// A pre-fix worker runs from its transaction through commit, even when the
+// service has already been replaced. Only the new service can fix that hop.
+// Caller holds maintenance.lock, no pending transaction, and cached_inventory
+// has matched the installed ProductCode and build to the protected inventory.
+fn migrate_legacy_source(receipt: &msi::Receipt, inventory: &msi::Inventory) -> Result<(), Error> {
+    let directory = cache(receipt.build)?;
+    let legacy = directory.join("package.msi");
+    let metadata = directory.join("release.json");
+    let result = protected::maintenance()
+        .map_err(storage_error("resolve update result"))?
+        .join("last-result.json");
+    if !metadata.try_exists().map_err(storage_error("check source metadata"))?
+        || !result.try_exists().map_err(storage_error("check update result"))?
+    {
         return Ok(());
     }
-    let receipt = installed()?;
-    let _inventory = cached_inventory(&receipt)?;
-    if protected::prune_completed(receipt.build)? {
+    let rename = legacy.try_exists().map_err(storage_error("check legacy MSI"))?;
+    // Also handle interruption between the durable rename and PackageName.
+    if !rename && !registered_package_name(&inventory.product_code)?.eq_ignore_ascii_case("candidate.msi") {
+        return Ok(());
+    }
+    let journal = Journal::parse(&protected::read(&result, 65536)?)?;
+    let release: feed::Release = feed::strict_json(&protected::read(&metadata, 65536)?)?;
+    if !source_commit(&journal, receipt.build, &release.package.sha256) {
+        return Ok(());
+    }
+    if release.version != receipt.version || release.build != receipt.build {
+        return Err(Error::Metadata);
+    }
+    let path = cached_msi(&release)?;
+    if rename {
+        let _directory = protected::open_one(&directory, true).map_err(storage_error("pin legacy cache directory"))?;
+        if protected::hash(&legacy)? != release.package.sha256 {
+            return Err(Error::Signature);
+        }
+        protected::rename_durable(&legacy, &path)?;
+    }
+    let _pin = protected::pin(&path).map_err(storage_error("pin migrated MSI"))?;
+    if protected::hash(&path)? != release.package.sha256 {
+        return Err(Error::Signature);
+    }
+    bind_source(&inventory.product_code, &path)
+}
+
+pub(super) fn cleanup_completed() -> Result<(), Error> {
+    let _lock = protected::lock().step("acquire exclusive maintenance lock")?;
+    if super::read_journal()?.is_some() {
+        return Ok(());
+    }
+    if super::installation_issue().is_some() {
+        // There is no installed baseline to capture. The broker and update
+        // status report the registration failure, without retrying writes.
+        return Ok(());
+    }
+    let receipt = installed().step("read installed.json receipt")?;
+    reconcile_legacy_failure_policy(receipt.build)?;
+    let inventory = cached_inventory(&receipt)?;
+    migrate_legacy_source(&receipt, &inventory).step("migrate committed MSI source")?;
+    if protected::prune_completed(receipt.build).step("prune completed transaction files")? {
         clear_boot_markers(HKEY_LOCAL_MACHINE, r"Software\Oink")?;
     }
     Ok(())
@@ -1234,6 +1923,7 @@ fn clear_boot_markers(hive: HKEY, parent: &str) -> Result<(), Error> {
         return Ok(());
     }
     if code != 0 {
+        tracing::error!(code, "open product registry key to remove boot markers failed");
         return Err(Error::Storage);
     }
     // SAFETY: owned handle with the delete/enumerate/query rights required by
@@ -1244,6 +1934,7 @@ fn clear_boot_markers(hive: HKEY, parent: &str) -> Result<(), Error> {
         code
     };
     if code != 0 && code != ERROR_FILE_NOT_FOUND {
+        tracing::error!(code, "delete volatile boot marker tree failed");
         return Err(Error::Storage);
     }
     Ok(())
@@ -1262,7 +1953,7 @@ pub(super) fn process_current(session: &Session) -> Result<bool, Error> {
     let process = Handle::new(raw).map_err(|_| Error::Policy)?;
     // SAFETY: owned process handle, nonblocking state query.
     if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0
-        || protected::created(process.0)? != session.created
+        || protected::created(process.0).step("query creation time of worker or session process")? != session.created
     {
         return Ok(false);
     }
@@ -1281,13 +1972,13 @@ pub(super) fn process_current(session: &Session) -> Result<bool, Error> {
 }
 fn product_processes(include_service: bool) -> Result<Vec<Handle>, Error> {
     // SAFETY: read-only system process snapshot.
-    let snapshot =
-        Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }).map_err(|_| Error::Storage)?;
+    let snapshot = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
+        .map_err(storage_error("take product process snapshot"))?;
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let root = protected::root().map_err(|_| Error::Storage)?;
+    let root = protected::root().map_err(storage_error("resolve installed Oink directory"))?;
     let mut handles = Vec::new();
     // SAFETY: live snapshot and correctly sized writable entry.
     let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) };
@@ -1310,16 +2001,24 @@ fn product_processes(include_service: bool) -> Result<Vec<Handle>, Error> {
         {
             // SAFETY: pin only candidate product processes; actual image path is checked next.
             let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, entry.th32ProcessID) };
-            if raw.is_null() {
-                return Err(Error::Busy);
-            }
-            let process = Handle::new(raw).map_err(|_| Error::Busy)?;
-            let image = security::image(process.0).map_err(|_| Error::Policy)?;
-            if image
-                .parent()
-                .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
-            {
-                handles.push(process);
+            match Handle::new(raw) {
+                Ok(process) => {
+                    let image = security::image(process.0).map_err(|_| Error::Policy)?;
+                    if image
+                        .parent()
+                        .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+                    {
+                        handles.push(process);
+                    }
+                }
+                // Toolhelp captures a point-in-time list. If Oink exits before
+                // OpenProcess on Win10 22H2, Windows reports a missing PID as
+                // ERROR_INVALID_PARAMETER. Other errors still block the update.
+                Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {}
+                Err(error) => {
+                    tracing::warn!(pid = entry.th32ProcessID, %error, "could not open product process from snapshot");
+                    return Err(Error::Busy);
+                }
             }
         }
         // SAFETY: same live snapshot and output entry.
@@ -1332,7 +2031,13 @@ fn inherited_lock(plan: &Plan) -> Result<Option<Handle>, Error> {
     // the original executing PID+creation identity and its exact protected file.
     // SAFETY: own PID and process pseudo-handle are valid.
     let (pid, process) = unsafe { (GetCurrentProcessId(), GetCurrentProcess()) };
-    if plan.worker_pid != pid || plan.worker_created_filetime != format!("{:016x}", protected::created(process)?) {
+    if plan.worker_pid != pid
+        || plan.worker_created_filetime
+            != format!(
+                "{:016x}",
+                protected::created(process).step("query creation time of copied worker")?
+            )
+    {
         return Ok(None);
     }
     let raw = usize::from_str_radix(&plan.lock_handle, 16).map_err(|_| Error::Metadata)? as HANDLE;
@@ -1347,7 +2052,7 @@ fn inherited_lock(plan: &Plan) -> Result<Option<Handle>, Error> {
     let expected = format!(
         r"\\?\{}",
         protected::maintenance()
-            .map_err(|_| Error::Storage)?
+            .map_err(storage_error("resolve maintenance directory"))?
             .join("maintenance.lock")
             .display()
     );
@@ -1356,9 +2061,21 @@ fn inherited_lock(plan: &Plan) -> Result<Option<Handle>, Error> {
     }
     Handle::new(raw).map(Some).map_err(|_| Error::Policy)
 }
+fn worker_lock(directory: &Path) -> Result<Handle, Error> {
+    match protected::lock() {
+        Err(Error::Busy) => {
+            // The service may have duplicated the already held lock into this
+            // process. Use the pre-lock plan only to identify that handle.
+            let (_, bootstrap) = read_worker_plan(directory)?;
+            inherited_lock(&bootstrap)?.ok_or(Error::Busy)
+        }
+        result => result,
+    }
+}
 fn mark_boot(transaction: &str) -> Result<(), Error> {
     let mut key = ptr::null_mut();
-    let descriptor = security::system_security().map_err(|_| Error::Storage)?;
+    let descriptor =
+        security::system_security().map_err(storage_error("construct SYSTEM security descriptor for boot marker"))?;
     let attrs = descriptor.attrs();
     // SAFETY: fixed validated transaction child of HKLM; volatile keys disappear
     // at reboot without relying on wall-clock changes to identify a new boot.
@@ -1376,6 +2093,7 @@ fn mark_boot(transaction: &str) -> Result<(), Error> {
         )
     };
     if code != 0 {
+        tracing::error!(code, "create volatile transaction boot marker failed");
         return Err(Error::Storage);
     }
     // SAFETY: RegCreateKeyEx returned an owned registry handle.
@@ -1386,6 +2104,7 @@ fn mark_boot(transaction: &str) -> Result<(), Error> {
 }
 fn boot_changed(plan: &Plan) -> Result<bool, Error> {
     if !plan.reboot_marker_armed {
+        tracing::error!("no boot marker was armed for pending reboot");
         return Err(Error::Transaction);
     }
     let mut key = ptr::null_mut();
@@ -1403,6 +2122,7 @@ fn boot_changed(plan: &Plan) -> Result<bool, Error> {
         return Ok(true);
     }
     if code != 0 {
+        tracing::error!(code, "query volatile transaction boot marker failed");
         return Err(Error::Storage);
     }
     // SAFETY: valid query-only registry handle.
@@ -1411,7 +2131,7 @@ fn boot_changed(plan: &Plan) -> Result<bool, Error> {
     }
     Ok(false)
 }
-fn recovery_task_xml(transaction: &str, directory: &Path) -> Result<String, Error> {
+pub(super) fn recovery_task_xml(transaction: &str, directory: &Path) -> Result<String, Error> {
     let escape = |s: String| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -1434,7 +2154,7 @@ fn recovery_task_xml(transaction: &str, directory: &Path) -> Result<String, Erro
 fn arm_task(plan: &Plan, directory: &Path) -> Result<(), Error> {
     let task = recovery_task_xml(&plan.transaction, directory)?;
     let path = directory.join("task.xml");
-    protected::write(&path, task.as_bytes())?;
+    protected::write(&path, task.as_bytes()).step("write worker recovery task definition")?;
     super::task::register(&plan.transaction, &task)
 }
 struct ScHandle(SC_HANDLE);
@@ -1447,16 +2167,61 @@ impl Drop for ScHandle {
     }
 }
 fn service(access: u32) -> Result<ScHandle, Error> {
+    service_with_config(access, false)
+}
+fn service_manager() -> Result<ScHandle, Error> {
     // SAFETY: local SCM, minimum connect rights.
     let raw = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
     if raw.is_null() {
+        tracing::error!(error = %std::io::Error::last_os_error(), "connect to local service control manager failed");
         return Err(Error::Storage);
     }
-    let manager = ScHandle(raw);
+    Ok(ScHandle(raw))
+}
+fn scm_service_present() -> Result<bool, Error> {
+    let manager = service_manager()?;
+    // SAFETY: query-only open of the fixed updater service name.
+    let service = unsafe { OpenServiceW(manager.0, wide("OinkInput").as_ptr(), SERVICE_QUERY_STATUS) };
+    if service.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+            Ok(false)
+        } else {
+            Err(storage_error("check OinkInput registration for recovery")(error))
+        };
+    }
+    let _service = ScHandle(service);
+    Ok(true)
+}
+// A running service can outlive its configuration. Refuse the handoff
+// before publishing pending state: only the standalone MSI can repair SCM.
+fn config_error(error: std::io::Error) -> Error {
+    tracing::error!(%error, "cannot read installed OinkInput configuration");
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(
+            ERROR_FILE_NOT_FOUND
+            | ERROR_PATH_NOT_FOUND
+            | ERROR_INVALID_DATA
+            | ERROR_SERVICE_MARKED_FOR_DELETE
+            | ERROR_SERVICE_DOES_NOT_EXIST,
+        ) => Error::RepairRequired,
+        _ => Error::Policy,
+    }
+}
+
+fn service_with_config(access: u32, require_auto_start: bool) -> Result<ScHandle, Error> {
+    let manager = service_manager()?;
     // SAFETY: fixed installed service name, access chosen by trusted worker code only.
     let raw = unsafe { OpenServiceW(manager.0, wide("OinkInput").as_ptr(), access | SERVICE_QUERY_CONFIG) };
     if raw.is_null() {
-        return Err(Error::Storage);
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_SERVICE_MARKED_FOR_DELETE | ERROR_SERVICE_DOES_NOT_EXIST)
+        ) {
+            return Err(config_error(error));
+        }
+        return Err(storage_error("open installed OinkInput service failed")(error));
     }
     let service = ScHandle(raw);
     let mut storage = [0usize; 8192 / size_of::<usize>()];
@@ -1470,7 +2235,7 @@ fn service(access: u32) -> Result<ScHandle, Error> {
             size_of_val(&storage) as u32,
             &mut needed,
         ))
-        .map_err(|_| Error::Policy)?;
+        .map_err(config_error)?;
         let equals = |raw: *const u16, expected: &[u16]| -> bool {
             !raw.is_null()
                 && expected
@@ -1481,11 +2246,12 @@ fn service(access: u32) -> Result<ScHandle, Error> {
         let expected = wide(&format!(
             "\"{}\"",
             protected::root()
-                .map_err(|_| Error::Storage)?
+                .map_err(storage_error("resolve installed Oink directory"))?
                 .join("oink-service.exe")
                 .display()
         ));
         if (*config).dwServiceType != SERVICE_WIN32_OWN_PROCESS
+            || (require_auto_start && (*config).dwStartType != SERVICE_AUTO_START)
             || !equals((*config).lpServiceStartName, &wide("LocalSystem"))
             || !equals((*config).lpBinaryPathName, &expected)
         {
@@ -1509,7 +2275,7 @@ fn wait_service(service: &ScHandle, expected: u32) -> Result<(), Error> {
                 &mut length,
             )
         })
-        .map_err(|_| Error::Transaction)?;
+        .map_err(transaction_error("query OinkInput service status"))?;
         if status.dwCurrentState == expected {
             return Ok(());
         }
@@ -1525,7 +2291,9 @@ fn scm_stop() -> Result<(), Error> {
     // SAFETY: fixed service normal STOP, SCM owns helper cleanup; no process kill.
     if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
         // SAFETY: immediate last error from ControlService.
-        if unsafe { GetLastError() } != ERROR_SERVICE_NOT_ACTIVE {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_NOT_ACTIVE {
+            tracing::error!(code, "stop OinkInput service failed");
             return Err(Error::Transaction);
         }
     }
@@ -1536,7 +2304,9 @@ fn scm_start() -> Result<(), Error> {
     // SAFETY: fixed service starts with no arbitrary arguments.
     if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {
         // SAFETY: immediate last error from StartServiceW.
-        if unsafe { GetLastError() } != ERROR_SERVICE_ALREADY_RUNNING {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_ALREADY_RUNNING {
+            tracing::error!(code, "start the verified OinkInput service failed");
             return Err(Error::Transaction);
         }
     }
@@ -1564,7 +2334,7 @@ fn scm_failure_policy() -> Result<FailurePolicy, Error> {
             &mut needed,
         )
     })
-    .map_err(|_| Error::Storage)?;
+    .map_err(storage_error("read OinkInput recovery settings"))?;
     // SAFETY: successful config query owns all interior pointers until buffer drops.
     unsafe {
         let policy = &*buffer.as_ptr().cast::<SERVICE_FAILURE_ACTIONSW>();
@@ -1603,7 +2373,9 @@ fn set_failure_policy(policy: &FailurePolicy) -> Result<(), Error> {
     if policy.actions.len() > 32 {
         return Err(Error::Metadata);
     }
-    let service = service(SERVICE_CHANGE_CONFIG)?;
+    // SCM requires SERVICE_START for a configuration containing RESTART.
+    let restart = policy.actions.iter().any(|(kind, _)| *kind == SC_ACTION_RESTART);
+    let service = service(SERVICE_CHANGE_CONFIG | if restart { SERVICE_START } else { 0 })?;
     let mut actions: Vec<_> = policy
         .actions
         .iter()
@@ -1628,7 +2400,111 @@ fn set_failure_policy(policy: &FailurePolicy) -> Result<(), Error> {
             ptr::addr_of_mut!(native).cast(),
         )
     })
-    .map_err(|_| Error::Storage)
+    .map_err(storage_error("set OinkInput recovery settings"))
+}
+
+fn legacy_commit_for_038(journal: &Journal, build: u64) -> bool {
+    // Public 0.3.2 through 0.3.5 used the original monotonic build counter.
+    (matches!(journal.old_build, 93 | 100 | 108 | 113) || (306000..308000).contains(&journal.old_build))
+        && (308000..309000).contains(&build)
+        && super::committed_build(journal, build)
+}
+
+fn reconcile_legacy_failure_policy(build: u64) -> Result<(), Error> {
+    // Caller holds maintenance.lock. The old worker writes the saved actions
+    // before removing pending.json and releases the lock only when finished.
+    if !(308000..309000).contains(&build) {
+        return Ok(());
+    }
+    let dir = protected::maintenance().map_err(storage_error("resolve legacy update result directory"))?;
+    for name in ["pending.json", "msi-authorization.json"] {
+        if dir
+            .join(name)
+            .try_exists()
+            .map_err(storage_error("check legacy maintenance completion"))?
+        {
+            return Ok(());
+        }
+    }
+    let result = dir.join("last-result.json");
+    if !result
+        .try_exists()
+        .map_err(storage_error("check for terminal legacy update result"))?
+    {
+        return Ok(());
+    }
+    let bytes = protected::read(&result, 65536).step("read terminal legacy update result")?;
+    let journal = Journal::parse(&bytes).step("validate terminal legacy update result")?;
+    if !legacy_commit_for_038(&journal, build) {
+        return Ok(());
+    }
+    // Existing completed-transaction pruning consumes this snapshot. Reconcile
+    // once so future starts respect administrator changes to the SCM policy.
+    let transaction = transaction_dir(&journal.transaction).step("resolve legacy update transaction")?;
+    let saved = transaction.join("failure-policy.json");
+    if !saved
+        .try_exists()
+        .map_err(storage_error("check legacy service recovery snapshot"))?
+    {
+        return Ok(());
+    }
+    let _: FailurePolicy = feed::strict_json(
+        &protected::read(&saved, 65536).step("validate protected legacy service recovery snapshot")?,
+    )?;
+
+    // packaging/windows InstallerCA::ConfigureServiceRecovery applies this
+    // policy for 0.3.8. Published workers from 0.3.2 through 0.3.7 overwrite the actions.
+    const ACTIONS: [(i32, u32); 3] = [
+        (SC_ACTION_RESTART, 5000),
+        (SC_ACTION_RESTART, 5000),
+        (SC_ACTION_NONE, 0),
+    ];
+    const RESET_SECONDS: u32 = 86400;
+    let mut policy = scm_failure_policy()?;
+    let actions_changed = policy.actions != ACTIONS || policy.reset != RESET_SECONDS;
+    if actions_changed {
+        policy.actions = ACTIONS.to_vec();
+        policy.reset = RESET_SECONDS;
+        set_failure_policy(&policy)?;
+    }
+
+    let query = service(SERVICE_QUERY_CONFIG)?;
+    let mut flag = SERVICE_FAILURE_ACTIONS_FLAG::default();
+    let mut needed = 0;
+    // SAFETY: query-only handle and fixed writable buffer.
+    check(unsafe {
+        QueryServiceConfig2W(
+            query.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            ptr::addr_of_mut!(flag).cast(),
+            size_of_val(&flag) as u32,
+            &mut needed,
+        )
+    })
+    .map_err(storage_error("query OinkInput non-crash failure flag"))?;
+    let flag_changed = flag.fFailureActionsOnNonCrashFailures != 0;
+    if flag_changed {
+        // A changed non-crash flag becomes active at the next system start.
+        // Record the MSI setting without rebooting the machine.
+        let service = service(SERVICE_CHANGE_CONFIG)?;
+        flag.fFailureActionsOnNonCrashFailures = 0;
+        // SAFETY: verified service and initialized policy flag.
+        check(unsafe {
+            ChangeServiceConfig2W(
+                service.0,
+                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                ptr::addr_of!(flag).cast(),
+            )
+        })
+        .map_err(storage_error("restore OinkInput crash-only recovery flag"))?;
+    }
+    // The caller may now prune the legacy snapshot. Also flush when readback
+    // already matches, since a previous attempt could have failed at this boundary.
+    super::flush_machine_hive("SYSTEM")?;
+    if actions_changed || flag_changed {
+        tracing::info!(%journal.transaction, build, actions_changed, flag_changed, "reestablished MSI service recovery after legacy worker commit");
+    }
+    Ok(())
 }
 
 fn cached_package_hash(product: &str) -> Result<String, Error> {
@@ -1648,10 +2524,14 @@ fn cached_package_hash(product: &str) -> Result<String, Error> {
         return Err(Error::Metadata);
     }
     let path = PathBuf::from(String::from_utf16(&buffer[..length as usize]).map_err(|_| Error::Metadata)?);
-    let installer = system_dir()?.parent().ok_or(Error::Storage)?.join("Installer");
+    let installer = system_dir()?
+        .parent()
+        .ok_or(Error::Storage)
+        .step("system directory has no parent for MSI cache lookup")?
+        .join("Installer");
     let mut file = protected::cached_msi(&path, &installer).map_err(|_| Error::Policy)?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(|_| Error::Storage)?;
+    std::io::copy(&mut file, &mut hasher).map_err(storage_error("hash cached Windows Installer package"))?;
     Ok(feed::hex(&hasher.finalize()))
 }
 
@@ -1674,23 +2554,20 @@ fn relaunch_plan(original: &[u8], plan: &Plan) -> Result<Vec<u8>, Error> {
 /// A committed journal is authority for cleanup only when the installed build
 /// agrees. The exclusive lock keeps a still-running old worker in charge.
 pub(super) fn finish_committed() -> Result<bool, Error> {
-    let maintenance = protected::maintenance().map_err(|_| Error::Storage)?;
-    let _lock = protected::lock()?;
-    let bytes = protected::read(&maintenance.join("pending.json"), 65536)?;
+    let maintenance = protected::maintenance().map_err(storage_error("resolve maintenance directory"))?;
+    let _lock = protected::lock().step("acquire exclusive maintenance lock")?;
+    let bytes = protected::read(&maintenance.join("pending.json"), 65536).step("read protected pending journal")?;
     let journal = Journal::parse(&bytes)?;
-    if !super::committed_build(&journal, installed()?.build) {
+    let build = installed().step("read installed.json receipt")?.build;
+    if !super::committed_build(&journal, build) {
         return Ok(false);
     }
-    let directory = transaction_dir(&journal.transaction)?;
-    let failure = directory.join("failure-policy.json");
-    if failure.exists() {
-        set_failure_policy(&feed::strict_json(&protected::read(&failure, 65536)?)?)?;
-    }
+    let directory = transaction_dir(&journal.transaction).step("resolve transaction directory from pending journal")?;
     let plan = protected::read(&directory.join("plan.json"), feed::MAX_FEED as u64)
         .and_then(|bytes| feed::strict_json::<Plan>(&bytes))
         .ok();
-    super::task::remove(&journal.transaction)?;
-    protected::write(&maintenance.join("last-result.json"), &bytes)?;
+    super::task::remove(&journal.transaction).step("remove committed recovery task")?;
+    protected::write(&maintenance.join("last-result.json"), &bytes).step("publish terminal transaction result")?;
     clear_boot_markers(HKEY_LOCAL_MACHINE, r"Software\Oink")?;
     remove_completed_files(&maintenance, protected::open)?;
     super::invalidate_observation();
@@ -1699,36 +2576,35 @@ pub(super) fn finish_committed() -> Result<bool, Error> {
     }
     // Removal of the transaction tree uses the existing no-reparse walker in
     // prune_completed, after pending is gone; do not recurse via std::fs.
-    protected::prune_completed(journal.new_build)?;
+    reconcile_legacy_failure_policy(build)?;
+    protected::prune_completed(build).step("prune committed transaction files")?;
     tracing::info!(transaction = %journal.transaction, "service completed committed update cleanup");
     Ok(true)
 }
 
 /// Recovery entry while SCM is still alive handles a crash before task arming.
 /// Once the task exists it independently covers service death and reboot.
-pub(super) fn resume_pending() -> Result<Handle, Error> {
-    let maintenance = protected::maintenance().map_err(|_| Error::Storage)?;
-    let journal = Journal::parse(&protected::read(&maintenance.join("pending.json"), 65536)?)?;
-    let directory = transaction_dir(&journal.transaction)?;
-    let original = protected::read(&directory.join("plan.json"), feed::MAX_FEED as u64)?;
-    let mut plan: Plan = feed::strict_json(&original)?;
-    if plan.worker_pid != 0 {
-        // SAFETY: query-only pinned process, no terminate/start capability.
-        let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, plan.worker_pid) };
-        if let Ok(process) = Handle::new(opened) {
-            // SAFETY: owned process, nonblocking liveness query.
-            if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_TIMEOUT
-                && plan.worker_created_filetime == format!("{:016x}", protected::created(process.0)?)
-            {
-                return Ok(process);
-            }
-        }
+pub(super) fn resume_pending() -> Result<Option<Handle>, Error> {
+    let (lock, journal) = match locked_pending(
+        || protected::lock().step("acquire exclusive maintenance lock"),
+        super::read_journal,
+        None,
+    ) {
+        Ok(Some(locked)) => locked,
+        Ok(None) => return Ok(None),
+        Err(Error::Busy) => return observe_worker(),
+        Err(error) => return Err(error),
+    };
+    if journal.stage == Stage::RepairRequired {
+        return Err(Error::RepairRequired);
     }
+    let directory = transaction_dir(&journal.transaction).step("resolve transaction directory from pending journal")?;
+    let (original, mut plan) = read_worker_plan(&directory)?;
+    validate_worker_plan(&plan, &journal)?;
     let roots = PackageTrust::compiled(plan.local)?;
-    let lock = protected::lock()?;
     let worker = directory.join("worker.exe");
     signature::verify(&worker, roots.pins())?;
-    if protected::hash(&worker)? != plan.worker_sha256 {
+    if protected::hash(&worker).step("verify copied worker before relaunch")? != plan.worker_sha256 {
         return Err(Error::Signature);
     }
     let tx = plan.transaction.clone();
@@ -1738,7 +2614,40 @@ pub(super) fn resume_pending() -> Result<Handle, Error> {
         plan.worker_created_filetime = created;
         // Preserve the schema understood by the signed worker being relaunched.
         protected::write(&directory.join("plan.json"), &relaunch_plan(&original, &plan)?)
+            .step("update relaunched worker identity in existing plan")
     })
+    .map(Some)
+}
+
+fn observe_worker() -> Result<Option<Handle>, Error> {
+    // With no lock, only watch a live, already recorded process. In particular
+    // a stale observation cannot be used to publish a plan or start a worker.
+    let Some(journal) = super::read_journal()? else {
+        return Ok(None);
+    };
+    if journal.stage == Stage::RepairRequired {
+        return Err(Error::RepairRequired);
+    }
+    let directory = transaction_dir(&journal.transaction).step("resolve transaction directory from pending journal")?;
+    let (_, plan) = read_worker_plan(&directory)?;
+    validate_worker_plan(&plan, &journal)?;
+    if plan.worker_pid != 0 {
+        // SAFETY: query-only pinned process, no terminate/start capability.
+        let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, plan.worker_pid) };
+        if let Ok(process) = Handle::new(opened) {
+            // SAFETY: owned process, nonblocking liveness query.
+            if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_TIMEOUT
+                && plan.worker_created_filetime
+                    == format!(
+                        "{:016x}",
+                        protected::created(process.0).step("query creation time of worker or session process")?
+                    )
+            {
+                return Ok(Some(process));
+            }
+        }
+    }
+    Err(Error::Busy)
 }
 
 #[cfg(test)]
@@ -1748,6 +2657,295 @@ mod environment_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_upgrade_rejects_missing_or_changed_media_before_inspection() {
+        for (size, digest) in [(None, "a"), (Some(3), "b"), (Some(2), "a"), (Some(0), "a")] {
+            assert_eq!(match_media(size, digest, 3, "a"), Err(Error::RollbackUnavailable));
+        }
+        assert_eq!(match_media(Some(3), "a", 3, "a"), Ok(()));
+    }
+
+    #[test]
+    fn local_upgrade_requires_exact_previous_inventory() {
+        let old = msi::Inventory {
+            build: 307005,
+            product_code: "old".into(),
+            hashes: [("oink.exe".into(), "hash".into())].into(),
+        };
+        assert_eq!(match_rollback(&old, &old), Ok(()));
+        let mut wrong = old.clone();
+        wrong.product_code = "other".into();
+        assert_eq!(match_rollback(&old, &wrong), Err(Error::RollbackUnavailable));
+        wrong = old.clone();
+        wrong.hashes.clear();
+        assert_eq!(match_rollback(&old, &wrong), Err(Error::RollbackUnavailable));
+        wrong = old.clone();
+        wrong.build += 1;
+        assert_eq!(match_rollback(&old, &wrong), Err(Error::RollbackUnavailable));
+    }
+
+    #[test]
+    fn rollback_baseline_requires_receipt_build_to_match_registered_version() {
+        assert_eq!(check_baseline_version(308930, Some("0.4.46786")), Ok(()));
+        assert_eq!(
+            check_baseline_version(308930, Some("0.4.44861")),
+            Err(Error::InstallationRegistration)
+        );
+        assert_eq!(
+            check_baseline_version(308930, None),
+            Err(Error::InstallationRegistration)
+        );
+    }
+
+    #[test]
+    fn rollback_baseline_replaces_only_a_stale_capture() {
+        let prior = "{8DCCA1F5-A7D1-5DE0-958A-6B0AA237AFA4}";
+        let current = "{1559B03D-7837-57CA-A706-5FA0B1C81F4F}";
+        let inventory = msi::Inventory {
+            product_code: prior.to_owned(),
+            build: 308930,
+            hashes: Default::default(),
+        };
+        assert_eq!(
+            reusable_baseline(&inventory, 308930, prior, || unreachable!()),
+            Ok(true)
+        );
+        assert_eq!(reusable_baseline(&inventory, 308930, current, || Ok(false)), Ok(false));
+        assert_eq!(
+            reusable_baseline(&inventory, 308930, current, || Ok(true)),
+            Err(Error::Metadata)
+        );
+        assert_eq!(
+            reusable_baseline(&inventory, 308931, current, || unreachable!()),
+            Err(Error::Metadata)
+        );
+    }
+
+    #[test]
+    fn missing_machine_registration_is_not_update_storage_failure() {
+        let code = || "{A2902E75-F948-438A-982B-8DA770FC303D}".to_owned();
+        let missing = Err(Error::InstallationRegistration);
+        for error in [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_UNSUPPORTED_TYPE] {
+            assert_eq!(
+                require_machine_registration(Err(error), None, |_| unreachable!()),
+                missing
+            );
+        }
+        assert_eq!(
+            require_machine_registration(Ok(String::new()), None, |_| unreachable!()),
+            missing
+        );
+        assert_eq!(require_machine_registration(Ok(code()), None, |_| Ok(None)), missing);
+        assert_eq!(
+            require_machine_registration(Ok(code()), None, |_| Ok(Some("1".into()))),
+            missing
+        );
+        assert_eq!(
+            require_machine_registration(Ok(code()), None, |_| Ok(Some("5".into()))),
+            Ok(())
+        );
+        assert_eq!(
+            require_machine_registration(Ok(code()), None, |_| Err(Error::Transaction)),
+            Err(Error::Transaction)
+        );
+        assert_eq!(
+            require_machine_registration(Err(ERROR_ACCESS_DENIED), None, |_| unreachable!()),
+            Err(Error::Storage)
+        );
+        assert_eq!(
+            require_machine_registration(Ok(code()), None, |_| Err(Error::InstallationRegistration)),
+            missing
+        );
+    }
+
+    #[test]
+    fn missing_service_configuration_calls_for_a_standalone_repair() {
+        for code in [
+            ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND,
+            ERROR_INVALID_DATA,
+            ERROR_SERVICE_MARKED_FOR_DELETE,
+        ] {
+            assert_eq!(
+                config_error(std::io::Error::from_raw_os_error(code as i32)),
+                Error::RepairRequired
+            );
+        }
+        assert_eq!(
+            config_error(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)),
+            Error::Policy
+        );
+    }
+
+    #[test]
+    fn matching_uninstall_intent_blocks_an_otherwise_registered_msi() {
+        let product = "{A2902E75-F948-438A-982B-8DA770FC303D}";
+        let marker = product.to_ascii_lowercase();
+        assert_eq!(
+            require_machine_registration(Ok(product.into()), Some(&marker), |_| unreachable!()),
+            Err(Error::UninstallInterrupted)
+        );
+        assert_eq!(
+            require_machine_registration(
+                Ok(product.into()),
+                Some("{8DCCA1F5-A7D1-5DE0-958A-6B0AA237AFA4}"),
+                |_| Ok(Some("5".into()))
+            ),
+            Ok(())
+        );
+    }
+
+    fn handoff_pending(
+        before: &Journal,
+        after: Option<&Journal>,
+        scheduled_transaction: Option<&str>,
+    ) -> Option<Journal> {
+        use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let lock_path = temporary.path().join("maintenance.lock");
+        let pending_path = temporary.path().join("pending.json");
+        let open = || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+                .map_err(|error| match error.raw_os_error() {
+                    Some(code) if code == ERROR_SHARING_VIOLATION as i32 => Error::Busy,
+                    _ => Error::Storage,
+                })?;
+            Handle::new(file.into_raw_handle()).map_err(|_| Error::Storage)
+        };
+        let predecessor = open().unwrap();
+        std::fs::write(&pending_path, json(before).unwrap()).unwrap();
+        let read = || match std::fs::read(&pending_path) {
+            Ok(bytes) => Journal::parse(&bytes).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Error::Storage),
+        };
+
+        locked_pending(
+            || {
+                assert!(matches!(open(), Err(Error::Busy)));
+                // Complete the previous owner's write before its exact handle
+                // closes. The next open is the contender's acquisition.
+                if let Some(after) = after {
+                    std::fs::write(&pending_path, json(after).unwrap()).unwrap();
+                } else {
+                    std::fs::remove_file(&pending_path).unwrap();
+                }
+                drop(predecessor);
+                open()
+            },
+            read,
+            scheduled_transaction,
+        )
+        .unwrap()
+        .map(|(_, journal)| journal)
+    }
+
+    #[test]
+    fn scheduled_recovery_uses_only_its_live_transaction_after_lock_handoff() {
+        let original = Journal::new("a".repeat(32), 308965, 308966, "b".repeat(64)).unwrap();
+        let mut replacing = original.clone();
+        replacing.stage = Stage::Replacing;
+        let mut rolled_back = replacing.clone();
+        rolled_back.stage = Stage::RolledBack;
+        let mut next = original.clone();
+        next.transaction = "c".repeat(32);
+
+        let tx = Some(replacing.transaction.as_str());
+        assert_eq!(handoff_pending(&replacing, None, tx), None);
+        assert_eq!(handoff_pending(&replacing, Some(&next), tx), None);
+        assert_eq!(handoff_pending(&replacing, Some(&rolled_back), tx), Some(rolled_back));
+    }
+
+    #[test]
+    fn service_recovery_selects_the_current_journal_after_lock_handoff() {
+        let mut replacing = Journal::new("a".repeat(32), 308965, 308966, "b".repeat(64)).unwrap();
+        replacing.stage = Stage::Replacing;
+        let mut waiting = replacing.clone();
+        waiting.stage = Stage::RollbackAwaitingReboot;
+        waiting.rollback_attempted = true;
+        let next = Journal::new("c".repeat(32), 308965, 308967, "d".repeat(64)).unwrap();
+
+        assert_eq!(handoff_pending(&replacing, Some(&waiting), None), Some(waiting));
+        assert_eq!(handoff_pending(&replacing, None, None), None);
+        assert_eq!(handoff_pending(&replacing, Some(&next), None), Some(next));
+        assert!(matches!(
+            locked_pending(|| Err(Error::Busy), || panic!("read before acquiring lock"), None),
+            Err(Error::Busy)
+        ));
+    }
+
+    #[test]
+    fn interrupted_candidate_requires_the_original_authorized_product_and_hash() {
+        let product = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
+        let package = b"the verified candidate MSI";
+        let digest = feed::hex(&Sha256::digest(package));
+        let original = format!(
+            r#"{{"schema":1,"product_code":"{product}","package_sha256":"{digest}","remove_product_code":"","remove_package_sha256":""}}"#
+        );
+        let auth: MsiAuthorization = feed::strict_json(original.as_bytes()).unwrap();
+        assert_eq!(json(&auth).unwrap(), original.as_bytes());
+        assert!(auth.matches_candidate(product, &digest));
+        assert!(!auth.matches_candidate("{01234567-89AB-CDEF-0123-456789ABCDE0}", &digest));
+        assert!(!auth.matches_candidate(product, &feed::hex(&Sha256::digest(&package[..10]))));
+        assert!(feed::strict_json::<MsiAuthorization>(&original.as_bytes()[..50]).is_err());
+    }
+    #[test]
+    fn service_policy_reconciliation_requires_a_legacy_commit_into_this_installation() {
+        let mut journal = Journal::new("a".repeat(32), 307005, 308981, "b".repeat(64)).unwrap();
+        assert!(!legacy_commit_for_038(&journal, 308981));
+        journal.stage = Stage::Committed;
+        assert!(legacy_commit_for_038(&journal, 308981));
+        assert!(!legacy_commit_for_038(&journal, 308982));
+        for old in [93, 100, 108, 113] {
+            journal.old_build = old;
+            assert!(legacy_commit_for_038(&journal, 308981));
+            journal.stage = Stage::RolledBack;
+            assert!(!legacy_commit_for_038(&journal, 308981));
+            journal.stage = Stage::Committed;
+        }
+        for other in [92, 94, 107, 114, 302093, 305113] {
+            journal.old_build = other;
+            assert!(!legacy_commit_for_038(&journal, 308981));
+        }
+        journal.old_build = 308001;
+        assert!(!legacy_commit_for_038(&journal, 308981));
+        journal.old_build = 305001;
+        assert!(!legacy_commit_for_038(&journal, 308981));
+        journal.old_build = 306001;
+        journal.new_build = 309001;
+        assert!(!legacy_commit_for_038(&journal, 309001));
+    }
+
+    #[test]
+    fn only_recovery_can_keep_the_verified_previous_installation_running() {
+        assert!(!can_resume_previous(Stage::Stopping, || panic!(
+            "normal update must drain"
+        )));
+        assert!(can_resume_previous(Stage::Recovering, || Ok(())));
+        for error in [Error::Signature, Error::Storage, Error::Transaction, Error::Policy] {
+            assert!(!can_resume_previous(Stage::Recovering, || Err(error)));
+        }
+    }
+
+    #[test]
+    fn reboot_required_resumes_immediately_only_when_candidate_is_verified() {
+        assert_eq!(installed_outcome(3010, || true), Ok(InstallOutcome::Installed));
+        assert_eq!(installed_outcome(3010, || false), Ok(InstallOutcome::RebootRequired));
+        assert_eq!(
+            installed_outcome(0, || panic!("not 3010")),
+            Ok(InstallOutcome::Installed)
+        );
+        assert_eq!(installed_outcome(1618, || panic!("not 3010")), Ok(InstallOutcome::Busy));
+        assert_eq!(installed_outcome(1603, || panic!("not 3010")), Err(Error::Transaction));
+    }
+
     #[test]
     fn worker_launch_failure_reaps_child_and_releases_transferred_lock() {
         use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
@@ -1966,6 +3164,16 @@ mod tests {
         assert_eq!(admits(&bytes, &plan(307001), &machine), Ok(()));
         // The catalog routes this installation to another build.
         assert_eq!(admits(&bytes, &plan(306002), &machine), Err(Error::Policy));
+        // Recheck the same selection mode: a marked higher build must
+        // neither block automatic installation nor lose its own admission.
+        let mut marked = fixture::payload();
+        marked["releases"][2]["minimumUpdaterSchema"] = serde_json::json!(1003);
+        let marked_bytes = fixture::envelope(&marked);
+        assert_eq!(admits(&marked_bytes, &plan(306002), &machine), Ok(()));
+        let mut requested = plan(307001);
+        requested.candidate.minimum_updater_schema = 1003;
+        assert_eq!(admits(&marked_bytes, &requested, &machine), Ok(()));
+        assert_eq!(admits(&marked_bytes, &plan(307001), &machine), Err(Error::Policy));
         let mut stable = plan(307001);
         stable.channel = Channel::Stable;
         assert_eq!(admits(&bytes, &stable, &machine), Err(Error::Policy));
@@ -2001,13 +3209,9 @@ mod tests {
             build: release.build,
             hashes: BTreeMap::from([("oink.exe".into(), "a".repeat(64))]),
         };
-        cache_verified_package(
-            fixture.path(),
-            release,
-            &inventory,
-            b"fixture MSI, never installed",
-            |path, bytes| std::fs::write(path, bytes).map_err(|_| Error::Storage),
-        )
+        cache_verified_metadata(fixture.path(), release, &inventory, |path, bytes| {
+            std::fs::write(path, bytes).map_err(|_| Error::Storage)
+        })
         .unwrap();
         let saved: msi::Inventory =
             serde_json::from_slice(&std::fs::read(fixture.path().join("inventory.json")).unwrap()).unwrap();
@@ -2139,37 +3343,70 @@ mod tests {
         assert_eq!(restore_package("old", "new", false), Err(Error::RepairRequired));
     }
     #[test]
-    fn same_product_repair_preserves_the_registered_source_filename() {
-        let directory = Path::new(r"C:\Program Files\Oink\maintenance\transactions\test");
-        for name in ["baseline.msi", "Oink installer.msi", "Oink-更新.MSI"] {
+    fn release_source_is_a_fixed_leaf_even_for_legacy_inhouse_versions() {
+        for version in ["0.3.7", "0.3.8-inhouse.13", "0.3.8-inhouse.00001234"] {
             assert_eq!(
-                repair_source_path(directory, name).unwrap(),
-                directory.join("repair-source").join(name)
+                release_name(version).unwrap(),
+                format!("Oink-{version}-windows-x64.msi")
             );
         }
-        for name in [
+        for version in [
             "",
-            "../baseline.msi",
-            r"..\baseline.msi",
-            r"C:\baseline.msi",
-            "file.msi:stream",
-            "file.msi.",
-            "file.msi ",
-            "file?.msi",
-            "NUL.msi",
-            "COM1.msi",
-            "NUL .msi",
-            "COM¹.msi",
-            "file.exe",
-            "a\0.msi",
+            "../x",
+            r"..\x",
+            r"C:\x",
+            "x:stream",
+            "x?y",
+            "a\0b",
+            &"1".repeat(256),
         ] {
-            assert_eq!(repair_source_path(directory, name), Err(Error::Metadata), "{name:?}");
+            assert_eq!(release_name(version), Err(Error::Metadata));
         }
     }
     #[test]
+    fn source_migration_requires_the_installed_committed_package() {
+        let hash = "b".repeat(64);
+        for old in [307005, 308010, 308013] {
+            let mut journal = Journal::new("a".repeat(32), old, 308014, hash.clone()).unwrap();
+            assert!(!source_commit(&journal, 308014, &hash));
+            journal.stage = Stage::Committed;
+            assert!(source_commit(&journal, 308014, &hash));
+            assert!(!source_commit(&journal, 308015, &hash));
+            assert!(!source_commit(&journal, 308014, &"c".repeat(64)));
+        }
+    }
+    #[test]
+    fn repair_registers_the_directory_before_switching_the_name() {
+        let path = Path::new(r"C:\Oink\cache\308014\Oink-0.3.8-inhouse.14-windows-x64.msi");
+        let mut calls = Vec::new();
+        register_source(path, |key, value| {
+            calls.push((key.to_string(), value.to_string()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                ("LastUsedSource".to_string(), r"C:\Oink\cache\308014\".to_string()),
+                (
+                    "PackageName".to_string(),
+                    "Oink-0.3.8-inhouse.14-windows-x64.msi".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            register_source(path, |key, _| {
+                assert_eq!(key, "LastUsedSource");
+                Err(Error::Storage)
+            }),
+            Err(Error::Storage)
+        );
+    }
+    #[test]
     fn installer_has_only_quiet_no_restart_and_protected_verbose_log_arguments() {
-        let package = Path::new(r"C:\Program Files\Oink\maintenance\transactions\test\candidate.msi");
-        let log = package.with_file_name("install.log");
+        let package =
+            Path::new(r"C:\Program Files\Oink\maintenance\cache\308014\Oink-0.3.8-inhouse.14-windows-x64.msi");
+        let log = PathBuf::from(r"C:\Program Files\Oink\maintenance\transactions\test\install.log");
         let arguments = msi_arguments("/i", package.as_os_str(), &log);
         assert_eq!(
             arguments,

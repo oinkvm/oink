@@ -173,12 +173,16 @@ pub async fn shell_quit(app: AppHandle) -> Result<(), ShellError> {
         app.exit(0);
         return Ok(());
     }
-    let remote = app.state::<crate::app::Backend>().remote.clone();
-    if let Some(remote) = remote {
-        tauri::async_runtime::spawn_blocking(move || remote.request_stop())
-            .await
-            .map_err(|_| ShellError::QuitFailed)?
-            .map_err(|_| ShellError::QuitFailed)?;
+    let backend = app.state::<crate::app::Backend>();
+    if let Some(remote) = backend.remote.clone() {
+        #[cfg(windows)]
+        backend.quitting.store(true, std::sync::atomic::Ordering::Release);
+        let result = tauri::async_runtime::spawn_blocking(move || remote.request_stop()).await;
+        if !matches!(result, Ok(Ok(()))) {
+            #[cfg(windows)]
+            backend.quitting.store(false, std::sync::atomic::Ordering::Release);
+            return Err(ShellError::QuitFailed);
+        }
     }
     app.exit(0);
     Ok(())

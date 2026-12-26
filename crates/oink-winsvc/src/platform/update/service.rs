@@ -41,6 +41,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(2 * 3600);
 pub(super) struct State {
     status: UpdateStatus,
     policy: MachinePolicy,
+    policy_error: Option<Error>,
     queued: Option<Command>,
     local_approval: Option<oink_update::local::Package>,
     registrations: BTreeMap<u32, Registration>,
@@ -50,6 +51,8 @@ pub(super) struct State {
     verification_started: Option<Instant>,
     /// When the next automatic check is due; none until an Oink launch.
     next_check: Option<Instant>,
+    /// The current online candidate was discoverable only by request.
+    manual_offer: bool,
     /// The queued check is manual: it also offers a skipped build.
     manual_check: bool,
     /// The check the engine is running.
@@ -69,6 +72,18 @@ fn verification_current(state: &State, revision: u64) -> Result<(), Error> {
     Ok(())
 }
 impl State {
+    fn accept_local(&mut self, package: oink_update::local::Package, now: Instant) {
+        self.revision = self.revision.wrapping_add(1);
+        self.check_revision = self.check_revision.wrapping_add(1);
+        self.local_approval = Some(package);
+        self.verification_started = Some(now);
+        self.queued = None;
+        self.manual_check = false;
+        self.status.phase = Phase::Verifying;
+        self.status.candidate = None;
+        self.status.error = None;
+    }
+
     fn expire_verification(&mut self, now: Instant) {
         if self.status.phase == Phase::Verifying
             && self
@@ -88,8 +103,15 @@ impl State {
 
     /// Checks are asynchronous: callers share a queued or running check and its
     /// result. Only a manual check replaces an automatic one, because it also
-    /// offers a skipped build.
+    /// offers skipped and manual-check-only builds.
     fn request_check(&mut self, check: Check) {
+        if check == Check::Automatic && self.holds_manual_offer() {
+            return;
+        }
+        // A check must not take over the phase or queue of a live transfer.
+        if matches!(self.status.phase, Phase::Downloading | Phase::Verifying) {
+            return;
+        }
         let current = if self.queued == Some(Command::Check) {
             Some(if self.manual_check {
                 Check::Manual
@@ -121,6 +143,9 @@ impl State {
             self.next_check = Some(now);
         }
     }
+    fn holds_manual_offer(&self) -> bool {
+        self.manual_offer && self.status.candidate.as_ref().is_some_and(|c| !c.local_package)
+    }
     /// When the next automatic check may start, if one is scheduled.
     fn automatic_due(&self, feed_enabled: bool, pending: bool) -> Option<Instant> {
         // A check would replace a package that is downloading or ready.
@@ -129,7 +154,10 @@ impl State {
             Phase::Downloading | Phase::Verifying | Phase::Ready | Phase::Quiescing | Phase::Installing
         );
         (feed_enabled
+            && !self.holds_manual_offer()
+            && self.policy_error.is_none()
             && self.policy.policy.preferences.checks_enabled
+            && self.running_check.is_none()
             && self.transaction.is_none()
             && !pending
             && !busy)
@@ -138,6 +166,9 @@ impl State {
     }
     /// The next command for the engine, with the kind of check it starts.
     fn next_command(&mut self, now: Instant, feed_enabled: bool) -> Option<(Command, Check)> {
+        if self.queued == Some(Command::Check) && self.running_check.is_some() {
+            return None;
+        }
         if let Some(command) = self.queued.take() {
             let check = if std::mem::take(&mut self.manual_check) {
                 Check::Manual
@@ -155,12 +186,48 @@ impl State {
     fn checked(&mut self, ok: bool, now: Instant) {
         let after = if ok { CHECK_INTERVAL } else { RETRY_INTERVAL };
         self.next_check = Some(now + after);
-        self.status.next_check = self
-            .policy
-            .policy
-            .preferences
-            .checks_enabled
+        self.status.next_check = (self.policy.policy.preferences.checks_enabled && !self.holds_manual_offer())
             .then(|| super::now() + after.as_secs() as i64);
+    }
+    fn start_check(&mut self, kind: Check) -> FeedQuery {
+        self.running_check = Some(kind);
+        self.status.phase = Phase::Checking;
+        self.status.error = None;
+        let channel = self.policy.policy.preferences.channel();
+        FeedQuery {
+            kind,
+            revision: self.check_revision,
+            channel,
+            seen: self
+                .policy
+                .watermarks
+                .get(&catalog_watermark(channel))
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn finish_check(
+        &mut self,
+        query: &FeedQuery,
+        fetched: Result<FetchedCatalog, Error>,
+        now: Instant,
+    ) -> Option<Result<Option<Selected>, Error>> {
+        self.running_check = None;
+        if self.check_revision != query.revision || self.status.phase != Phase::Checking {
+            return None;
+        }
+        let result = fetched.and_then(|fetched| {
+            self.apply_catalog(
+                fetched.catalog,
+                fetched.envelope,
+                query.channel,
+                fetched.windows_build,
+                query.kind,
+            )
+        });
+        self.checked(result.is_ok(), now);
+        Some(result)
     }
     fn apply_catalog(
         &mut self,
@@ -227,15 +294,71 @@ impl State {
         } else {
             Phase::Idle
         };
+        self.manual_offer = selected
+            .as_ref()
+            .is_some_and(|s| catalog::manual_check_only(s.release.minimum_updater_schema));
         self.status.candidate = candidate;
         Ok(selected)
     }
-    /// Only an offered candidate that is not manual-only can be downloaded.
+    /// Release-page updates cannot be downloaded in the app.
     fn admit_download(&self) -> Result<(), Error> {
         match &self.status.candidate {
             Some(candidate) if candidate.kind != Kind::Manual => Ok(()),
             _ => Err(Error::Policy),
         }
+    }
+    fn queue_download(&mut self) -> Result<(), Error> {
+        self.admit_download()?;
+        if matches!(self.status.phase, Phase::Downloading | Phase::Verifying | Phase::Ready) {
+            return Ok(());
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.queued = Some(Command::Download);
+        self.status.phase = Phase::Downloading;
+        self.status.error = None;
+        self.status.progress = Some(0);
+        self.status.blockers.clear();
+        Ok(())
+    }
+    fn cancel(&mut self, preparing: bool) -> Result<(), Error> {
+        self.revision = self.revision.wrapping_add(1);
+        if preparing {
+            // Stop draining sessions, but keep the already verified package.
+            abort(self)?;
+            self.queued = None;
+            return Ok(());
+        }
+        // Publish cancellation here, not on the engine that is blocked in
+        // the transfer. Only disposal of its private selection is deferred.
+        self.queued = Some(Command::Cancel);
+        self.local_approval = None;
+        self.verification_started = None;
+        self.status.phase = Phase::Idle;
+        self.status.candidate = None;
+        self.status.error = None;
+        self.status.failed_build = None;
+        self.status.progress = None;
+        self.status.blockers.clear();
+        Ok(())
+    }
+    fn downloading(&self, revision: u64) -> bool {
+        self.revision == revision && self.status.phase == Phase::Downloading
+    }
+    fn download_progress(&mut self, revision: u64, percent: u8) -> bool {
+        if !self.downloading(revision) {
+            return false;
+        }
+        self.status.progress = Some(percent);
+        true
+    }
+    fn begin_verification(&mut self, revision: u64) -> Result<u64, Error> {
+        if !self.downloading(revision) {
+            return Err(Error::Busy);
+        }
+        self.status.phase = Phase::Verifying;
+        self.status.progress = None;
+        self.verification_started = Some(Instant::now());
+        Ok(self.status.current_build)
     }
     /// A failed download keeps its candidate (and the title-bar button) and
     /// remembers the build the failure belongs to.
@@ -245,12 +368,19 @@ impl State {
         self.status.progress = None;
         self.status.failed_build = Some(build);
     }
-    fn download_ready(&mut self, build: u64) {
+    fn download_ready(&mut self, revision: u64, build: u64) -> Result<(), Error> {
+        // A retry can reuse an already prepared, pinned package. Only a
+        // fresh transfer needs to pass through Verifying again.
+        if !self.downloading(revision) {
+            verification_current(self, revision)?;
+        }
+        self.verification_started = None;
         self.status.phase = Phase::Ready;
         self.status.progress = None;
         if self.status.failed_build == Some(build) {
             self.status.failed_build = None;
         }
+        Ok(())
     }
     /// Applies preferences that are already saved. Another channel's catalog
     /// decides what is offered (never an older build), so that checks again.
@@ -264,6 +394,8 @@ impl State {
             self.revision = self.revision.wrapping_add(1);
             self.status.candidate = None;
             self.status.failed_build = None;
+            self.status.progress = None;
+            self.verification_started = None;
             self.restart_check(Check::Automatic);
         } else if preferences.checks_enabled && !old.checks_enabled {
             self.request_check(Check::Automatic);
@@ -273,15 +405,30 @@ impl State {
         }
     }
     fn new() -> Result<Self, Error> {
+        let policy = policy_store::load(true);
         let receipt = installed()?;
-        let policy = policy()?;
-        let configured = oink_update::trust::compiled().is_ok();
-        Ok(Self::with(initial_status(receipt, &policy, configured), policy))
+        match policy {
+            Ok(policy) => {
+                let configured = oink_update::trust::compiled().is_ok();
+                Ok(Self::with(initial_status(receipt, &policy, configured), policy))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "machine update policy unavailable at service startup");
+                let policy = MachinePolicy::default();
+                let mut status = initial_status(receipt, &policy, false);
+                status.error = Some(error);
+                status.can_change_policy = false;
+                let mut state = Self::with(status, policy);
+                state.policy_error = Some(error);
+                Ok(state)
+            }
+        }
     }
     fn with(status: UpdateStatus, policy: MachinePolicy) -> Self {
         Self {
             status,
             policy,
+            policy_error: None,
             queued: None,
             local_approval: None,
             registrations: BTreeMap::new(),
@@ -290,6 +437,7 @@ impl State {
             prepared_at: None,
             verification_started: None,
             next_check: None,
+            manual_offer: false,
             manual_check: false,
             running_check: None,
             check_revision: 0,
@@ -369,6 +517,9 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
             .is_some_and(|r| r.session.pid == pid && r.session.created == created);
         match request {
             Request::ApproveLocal { path, sha256 } => {
+                if let Some(error) = state.policy_error {
+                    return Err(error);
+                }
                 // Kernel-authenticated process identity + elevated token are the
                 // authority. Medium callers cannot manufacture a consent record.
                 if !local_admitted(
@@ -379,6 +530,7 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
                 ) {
                     return Err(Error::Policy);
                 }
+                worker::require_registration()?;
                 oink_update::trust::local_packages()?;
                 if !oink_update::local::hex(&sha256) {
                     return Err(Error::Signature);
@@ -393,16 +545,23 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
                 let directory = protected::maintenance().map_err(|_| Error::Storage)?.join("downloads");
                 protected::directory(&directory).map_err(|_| Error::Storage)?;
                 protected::write(&directory.join("candidate.msi"), &bytes)?;
-                state.revision = state.revision.wrapping_add(1);
-                tracing::info!(build = package.build, "elevated local package accepted");
-                state.local_approval = Some(package);
-                state.verification_started = Some(Instant::now());
-                state.queued = None;
-                state.status.phase = Phase::Verifying;
-                state.status.candidate = None;
-                state.status.error = None;
+                let build = package.build;
+                state.accept_local(package, Instant::now());
+                tracing::info!(build, "elevated local package accepted");
             }
-            Request::Query => {}
+            Request::Query => {
+                if !pending()
+                    && let Some(error) = super::installation_issue()
+                {
+                    let mut status = state.status.clone();
+                    status.phase = Phase::RepairRequired;
+                    status.error = Some(error);
+                    status.candidate = None;
+                    return Ok(Reply::Status {
+                        status: Box::new(status),
+                    });
+                }
+            }
             Request::Startup => {
                 if pending() && !super::completed() {
                     if !super::input_allowed() {
@@ -419,8 +578,11 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
                 if !known || pending() {
                     return Err(Error::Busy);
                 }
-                state.policy.policy.next_quit = false;
-                save_policy(&state.policy)?;
+                // Quit remains available while policy repair is deferred.
+                if state.policy_error.is_none() {
+                    state.policy.policy.next_quit = false;
+                    save_policy(&state.policy)?;
+                }
             }
             Request::Register { build } => {
                 if build != state.status.current_build {
@@ -536,6 +698,12 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
                 return Ok(Reply::Registered);
             }
             Request::Command { command } => {
+                if matches!(command, Command::Check | Command::Download | Command::Install { .. }) && !pending() {
+                    worker::require_registration()?;
+                }
+                if let Some(error) = state.policy_error {
+                    return Err(error);
+                }
                 if !matches!(command, Command::Cancel) {
                     oink_update::trust::compiled()?;
                 }
@@ -547,14 +715,6 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
                     preparing || state.transaction.is_some() || pending(),
                 ) {
                     return Err(Error::Busy);
-                }
-                // Check, Prompted, Download and preference changes leave a
-                // download or preparation in progress alone (see their arms).
-                if !matches!(
-                    command,
-                    Command::Check | Command::Prompted { .. } | Command::SetPreferences { .. } | Command::Download
-                ) {
-                    state.revision = state.revision.wrapping_add(1);
                 }
                 match command {
                     Command::OpenLocal { .. } => return Err(Error::Policy),
@@ -573,6 +733,7 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
                         if preparing {
                             abort(&mut state)?;
                         }
+                        state.revision = state.revision.wrapping_add(1);
                         state.policy.policy.defer(choice, now());
                         save_policy(&state.policy)?;
                         state.status.deferred_until = state.policy.policy.deferred_until;
@@ -587,8 +748,10 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
                         if preparing {
                             abort(&mut state)?;
                         }
+                        state.revision = state.revision.wrapping_add(1);
                         state.policy.policy.skipped_build = Some(expected_build);
                         save_policy(&state.policy)?;
+                        state.manual_offer = false;
                     }
                     Command::Prompted { expected_build } => {
                         if state.status.candidate.as_ref().map(|c| c.build) != Some(expected_build) {
@@ -606,21 +769,15 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, id: u32, process: &Handle, req
                         }
                         // Explicit intent closes admission immediately; every live
                         // backend must still ACK its bounded correctness fence.
+                        state.revision = state.revision.wrapping_add(1);
                         state.status.phase = Phase::Quiescing;
                         state.status.blockers.clear();
                         state.status.error = None;
                         state.queued = Some(Command::Install { expected_build });
                     }
                     Command::Check => state.request_check(Check::Manual),
-                    Command::Download => {
-                        state.admit_download()?;
-                        state.revision = state.revision.wrapping_add(1);
-                        state.queued = Some(Command::Download);
-                    }
-                    Command::Cancel => {
-                        abort(&mut state)?;
-                        state.queued = Some(Command::Cancel);
-                    }
+                    Command::Download => state.queue_download()?,
+                    Command::Cancel => state.cancel(preparing)?,
                 }
             }
         }
@@ -830,52 +987,101 @@ fn fetch_catalog(
         |bytes| Ok((catalog::verify(bytes, trust, &expected, seen, now)?, bytes.to_vec())),
     )
 }
-fn check_feed(state: &Arc<Mutex<State>>, roots: &Roots, check: Check) -> Result<Option<Selected>, Error> {
-    let (channel, seen, revision) = {
-        let state = state.lock().unwrap();
-        let channel = state.policy.policy.preferences.channel();
-        let seen = state.policy.watermarks.get(&catalog_watermark(channel)).cloned();
-        (channel, seen.unwrap_or_default(), state.check_revision)
-    };
+#[derive(Clone)]
+struct FeedQuery {
+    kind: Check,
+    revision: u64,
+    channel: Channel,
+    seen: feed::Watermark,
+}
+struct FetchedCatalog {
+    catalog: VerifiedCatalog,
+    envelope: Vec<u8>,
+    windows_build: u32,
+}
+fn check_feed(query: FeedQuery, roots: Roots) -> Result<FetchedCatalog, Error> {
     let sources = oink_update::trust::sources()?;
-    let (catalog, envelope) = fetch_catalog(&roots.feed(), &sources, channel, &seen, now(), |url| {
+    let (catalog, envelope) = fetch_catalog(&roots.feed(), &sources, query.channel, &query.seen, now(), |url| {
         fetch::get(url, feed::MAX_FEED as u64, false, &mut |_, _| {})
     })?;
     let windows_build = worker::windows_build()?;
-    let mut state = state.lock().unwrap();
-    if state.check_revision != revision {
+    Ok(FetchedCatalog {
+        catalog,
+        envelope,
+        windows_build,
+    })
+}
+struct FeedCheck {
+    query: FeedQuery,
+    thread: std::thread::JoinHandle<Result<FetchedCatalog, Error>>,
+    _completion: super::super::wake::Object,
+}
+impl FeedCheck {
+    fn new(query: FeedQuery, roots: Roots, wake: Arc<super::super::wake::Event>) -> std::io::Result<Self> {
+        // The lifecycle engine must be able to stage a local update even while
+        // a catalog response is outstanding. This thread owns only a read-only
+        // request snapshot. A superseded response cannot write status or policy.
+        let input = query.clone();
+        let thread = std::thread::Builder::new()
+            .name("oink-update-catalog".into())
+            .spawn(move || check_feed(input, roots))?;
+        let completion = super::super::wake::Object::thread(&thread, wake)?;
+        Ok(Self {
+            query,
+            thread,
+            _completion: completion,
+        })
+    }
+}
+fn publish_check(
+    state: &Arc<Mutex<State>>,
+    selected: &mut Option<Selected>,
+    query: &FeedQuery,
+    fetched: Result<FetchedCatalog, Error>,
+) {
+    let mut current = state.lock().unwrap();
+    if let Some(result) = current.finish_check(query, fetched, Instant::now()) {
+        match result.and_then(|offer| {
+            save_policy(&current.policy)?;
+            Ok(offer)
+        }) {
+            Ok(offer) => *selected = offer,
+            Err(error) => {
+                current.status.phase = Phase::Failed;
+                current.status.error = Some(error);
+            }
+        }
+    }
+}
+fn fetch_download(state: &Mutex<State>, revision: u64, url: &str, length: u64) -> Result<Vec<u8>, Error> {
+    if !state.lock().unwrap().downloading(revision) {
         return Err(Error::Busy);
     }
-    let selected = state.apply_catalog(catalog, envelope, channel, windows_build, check)?;
-    save_policy(&state.policy)?;
-    Ok(selected)
+    fetch::get_until(url, length, true, &mut |received, _| {
+        // Check every chunk, even when the displayed percentage hasn't changed.
+        let percent = (received.min(length) * 100 / length) as u8;
+        state.lock().unwrap().download_progress(revision, percent)
+    })
 }
-fn download(selected: &mut Selected, roots: &Roots, state: &Arc<Mutex<State>>) -> Result<(), Error> {
+fn download(
+    selected: &Selected,
+    roots: &Roots,
+    state: &Mutex<State>,
+    revision: u64,
+) -> Result<worker::PreparedPackage, Error> {
+    worker::require_registration()?;
     let catalog = selected.catalog.as_ref().ok_or(Error::Policy)?;
     catalog.ensure_fresh(now())?;
     let package = &selected.release.package;
-    let mut shown = None;
-    let bytes = fetch::get(&package.url, package.length, true, &mut |received, _| {
-        let percent = (received.min(package.length) * 100 / package.length) as u8;
-        if shown != Some(percent) {
-            shown = Some(percent);
-            let mut state = state.lock().unwrap();
-            if state.status.phase == Phase::Downloading {
-                state.status.progress = Some(percent);
-            }
-        }
-    })?;
+    let bytes = fetch_download(state, revision, &package.url, package.length)?;
+    let installed = state.lock().unwrap().begin_verification(revision)?;
     feed::verify_package(&bytes, package, &roots.feed())?;
+    let current = || verification_current(&state.lock().unwrap(), revision);
+    current()?;
     let directory = protected::maintenance().map_err(|_| Error::Storage)?.join("downloads");
     protected::directory(&directory).map_err(|_| Error::Storage)?;
     protected::write(&directory.join("candidate.msi"), &bytes)?;
-    let installed = {
-        let mut current = state.lock().unwrap();
-        current.status.phase = Phase::Verifying;
-        current.status.progress = None;
-        current.verification_started = Some(Instant::now());
-        current.status.current_build
-    };
+    current()?;
     let previous = catalog
         .catalog()
         .releases
@@ -883,15 +1089,15 @@ fn download(selected: &mut Selected, roots: &Roots, state: &Arc<Mutex<State>>) -
         .find(|r| r.build == installed)
         .map(transaction_release)
         .transpose()?;
-    selected.prepared = Some(worker::prepare_package(
+    worker::prepare_package(
         selected.release.clone(),
         previous,
         &selected.envelope,
         selected.channel,
         &worker::PackageTrust::Feed(roots.clone()),
         false,
-    )?);
-    Ok(())
+        current,
+    )
 }
 fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
     let events = super::super::broker::events().unwrap();
@@ -906,9 +1112,11 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
     let roots = oink_update::trust::compiled();
     tracing::info!(feed_enabled = roots.is_ok(), "Windows local update engine running");
     let mut selected: Option<Selected> = None;
+    let mut feed_check: Option<FeedCheck> = None;
     let mut was_pending = pending();
     let mut housekeeping: Option<Cleanup> = None;
     let mut cleanup_retry = None;
+    let mut policy_retry = (state.lock().unwrap().policy_error == Some(Error::Metadata)).then(Instant::now);
     let mut worker_process: Option<super::super::wake::Process> = None;
     let mut recovery_attempted = false;
     let mut cleanup_needed = true;
@@ -937,8 +1145,11 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
         if is_pending && !completed && !recovery_attempted {
             recovery_attempted = true;
             let watched = (|| {
-                let process =
-                    worker::resume_pending().map_err(|_| std::io::Error::other("update worker unavailable"))?;
+                let Some(process) =
+                    worker::resume_pending().map_err(|_| std::io::Error::other("update worker unavailable"))?
+                else {
+                    return Ok(());
+                };
                 let identity = super::super::wake::Process::identity(&process)?;
                 if worker_process.as_ref().is_none_or(|old| !old.matches(identity)) {
                     worker_process = Some(super::super::wake::Process::new(process, wake.clone())?);
@@ -952,11 +1163,51 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
             worker_process = None;
             recovery_attempted = false;
         }
+        if !is_pending {
+            let mut state = state.lock().unwrap();
+            let retry_due = policy_retry.is_some_and(|at| Instant::now() >= at);
+            let first_attempt = policy_retry.is_none() && matches!(state.policy_error, Some(Error::Busy));
+            if was_pending || retry_due || first_attempt {
+                policy_retry = None;
+                match policy_store::load(true) {
+                    Ok(policy) => {
+                        state.status.checks_enabled = roots.is_ok() && policy.policy.preferences.checks_enabled;
+                        state.status.channel = policy.policy.preferences.channel();
+                        state.status.update_channel = policy.policy.preferences.update_channel;
+                        state.status.install_after_download = policy.policy.preferences.install_after_download;
+                        state.status.deferred_until = policy.policy.deferred_until;
+                        state.status.critical_prompted_build = policy.policy.critical_prompted_build;
+                        state.status.can_change_policy = true;
+                        state.policy = policy;
+                        if state.policy_error.take().is_some() && !was_pending {
+                            state.status.phase = if roots.is_ok() { Phase::Idle } else { Phase::Disabled };
+                            state.status.error = roots.as_ref().err().copied();
+                        }
+                    }
+                    Err(error) => {
+                        if error == Error::Busy {
+                            // As with maintenance cleanup, the lock owner can
+                            // close its exclusive handle without a name-change
+                            // notification. Retry on the existing lock cadence.
+                            policy_retry = Some(Instant::now() + Duration::from_secs(1));
+                        } else {
+                            tracing::error!(%error, "machine update policy unavailable after maintenance");
+                        }
+                        state.policy_error = Some(error);
+                        state.status.checks_enabled = false;
+                        state.status.can_change_policy = false;
+                        if !was_pending {
+                            state.status.phase = Phase::Disabled;
+                            state.status.error = Some(error);
+                        }
+                    }
+                }
+            }
+        } else {
+            policy_retry = None;
+        }
         if was_pending && !is_pending {
             let mut state = state.lock().unwrap();
-            if let Ok(policy) = policy() {
-                state.policy = policy;
-            }
             state.transaction = None;
             state.shutdown = false;
             let (phase, error) =
@@ -971,6 +1222,11 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
             selected = None;
         }
         was_pending = is_pending;
+        if feed_check.as_ref().is_some_and(|check| check.thread.is_finished()) {
+            let check = feed_check.take().unwrap();
+            let result = check.thread.join().unwrap_or(Err(Error::Network));
+            publish_check(&state, &mut selected, &check.query, result);
+        }
         // Consume consent before scheduling another feed check. Copy untrusted
         // input only after elevation, then bind the exact displayed hash in the
         // protected staging directory before inspecting any installation plan.
@@ -988,8 +1244,15 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
                 }
                 let release = package.release();
                 let local_trust = worker::PackageTrust::Local(oink_update::trust::local_packages()?);
-                let prepared =
-                    worker::prepare_package(release.clone(), None, &[], Channel::default(), &local_trust, true)?;
+                let prepared = worker::prepare_package(
+                    release.clone(),
+                    None,
+                    &[],
+                    Channel::default(),
+                    &local_trust,
+                    true,
+                    || Ok(()),
+                )?;
                 let mut current = state.lock().unwrap();
                 current.expire_verification(Instant::now());
                 verification_current(&current, revision)?;
@@ -1014,6 +1277,7 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
                 // A timeout/cancel invalidates this preparation. A newer
                 // approval must keep its own status when the old I/O returns.
                 if state.revision == revision {
+                    tracing::warn!(build = package.build, %error, "local package preparation failed");
                     state.status.phase = Phase::Failed;
                     state.status.error = Some(error);
                 }
@@ -1027,43 +1291,36 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
                 state
                     .next_command(Instant::now(), roots.is_ok())
                     .map(|(command, check)| {
-                        if command == Command::Check {
-                            // Publish background admission under the same lock, so a
-                            // manual check arriving before HTTP starts joins it too.
-                            state.running_check = Some(check);
-                            state.status.phase = Phase::Checking;
-                            state.status.error = None;
-                        }
-                        (command, check, state.revision, state.check_revision)
+                        let query = (command == Command::Check).then(|| state.start_check(check));
+                        (command, query, state.revision)
                     })
             }
         };
         // A result only counts while nothing replaced its command: checks by a
         // newer check, everything else by the command revision.
-        let gate = command
-            .as_ref()
-            .map(|(command, _, revision, check_revision)| (*command == Command::Check, *revision, *check_revision));
+        let gate = command.as_ref().map(|(_, _, revision)| *revision);
         let mut failed_download = None;
         let result = (|| {
-            if let Some((command, check, revision, check_revision)) = command {
+            if let Some((command, query, revision)) = command {
                 match command {
                     Command::Check => {
                         // A failed check keeps an offered candidate downloadable.
-                        if state.lock().unwrap().status.candidate.is_none() {
-                            selected = None;
+                        if state.lock().unwrap().status.candidate.is_none() && selected.take().is_some() {
+                            // An immediate recheck can replace queued Cancel.
+                            cleanup_needed = true;
                         }
-                        let checked = roots
-                            .as_ref()
-                            .map_err(|e| *e)
-                            .and_then(|roots| check_feed(&state, roots, check));
-                        {
-                            let mut state = state.lock().unwrap();
-                            state.running_check = None;
-                            if state.check_revision == check_revision {
-                                state.checked(checked.is_ok(), Instant::now());
-                            }
+                        let query = query.unwrap();
+                        let task = match &roots {
+                            Ok(roots) => FeedCheck::new(query.clone(), roots.clone(), wake.clone()).map_err(|error| {
+                                tracing::warn!(%error, "cannot start catalog check");
+                                Error::Network
+                            }),
+                            Err(error) => Err(*error),
+                        };
+                        match task {
+                            Ok(task) => feed_check = Some(task),
+                            Err(error) => publish_check(&state, &mut selected, &query, Err(error)),
                         }
-                        selected = checked?;
                     }
                     Command::Download => {
                         let offered = state.lock().unwrap().status.candidate.as_ref().map(|c| c.build);
@@ -1072,28 +1329,23 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
                             .filter(|s| Some(s.release.build) == offered && s.kind != Kind::Manual)
                             .ok_or(Error::Policy)?;
                         let build = candidate.release.build;
-                        if candidate.prepared.is_none() {
+                        let prepared = if candidate.prepared.is_none() {
                             failed_download = Some(build);
-                            // Only this engine starts staging. Join any background
-                            // collection before touching a new artifact, without
-                            // holding State or delaying UI/status requests.
+                            // Join collection before touching a new artifact. Cancellation
+                            // can arrive here too, before the first network read.
                             let _ = finish_housekeeping(&mut housekeeping);
-                            {
-                                // A new attempt replaces the previous failure;
-                                // otherwise Ready would still carry its error.
-                                let mut state = state.lock().unwrap();
-                                state.status.phase = Phase::Downloading;
-                                state.status.error = None;
-                                state.status.progress = Some(0);
-                            }
-                            download(candidate, roots.as_ref().map_err(|e| *e)?, &state)?;
-                            let current = state.lock().unwrap();
-                            verification_current(&current, revision)?;
+                            Some(download(candidate, roots.as_ref().map_err(|e| *e)?, &state, revision)?)
+                        } else {
+                            None
+                        };
+                        // Check and publish under one lock. A late result must
+                        // never become the package of a new request for this build.
+                        let mut current = state.lock().unwrap();
+                        current.download_ready(revision, build)?;
+                        if let Some(prepared) = prepared {
+                            candidate.prepared = Some(prepared);
                         }
                         failed_download = None;
-                        let mut state = state.lock().unwrap();
-                        state.verification_started = None;
-                        state.download_ready(build);
                     }
                     Command::Install { expected_build } => {
                         let candidate = selected.as_ref().ok_or(Error::Policy)?;
@@ -1105,12 +1357,6 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
                     Command::Cancel => {
                         cleanup_needed = true;
                         selected = None;
-                        let mut state = state.lock().unwrap();
-                        state.status.phase = Phase::Idle;
-                        state.status.candidate = None;
-                        state.status.error = None;
-                        state.status.progress = None;
-                        state.status.blockers.clear();
                     }
                     _ => {}
                 }
@@ -1119,13 +1365,7 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
         })();
         if let Err(error) = result {
             let mut state = state.lock().unwrap();
-            let current = gate.is_none_or(|(check, revision, check_revision)| {
-                if check {
-                    state.check_revision == check_revision
-                } else {
-                    state.revision == revision
-                }
-            });
+            let current = gate.is_none_or(|revision| state.revision == revision);
             if current {
                 if let Some(build) = failed_download {
                     state.download_failed(build, error);
@@ -1163,7 +1403,7 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
                 && !pending()
                 && selected.as_ref().is_none_or(|candidate| candidate.prepared.is_none())
         });
-        let deadline = deadline.into_iter().chain(retry).min();
+        let deadline = deadline.into_iter().chain(retry).chain(policy_retry).min();
         match super::super::wake::wait(&[events.stop.raw(), wake.raw(), files.raw()], deadline) {
             Ok(super::super::wake::Woke::Signal(0)) => break,
             Ok(super::super::wake::Woke::Signal(2)) => {
@@ -1348,6 +1588,19 @@ mod tests {
         policy.policy.preferences = preferences(true, BETA, true);
         State::with(initial_status(receipt(), &policy, true), policy)
     }
+    fn local_package() -> oink_update::local::Package {
+        oink_update::local::Package {
+            product: oink_update::PRODUCT.into(),
+            version: "0.3.8".into(),
+            build: 308001,
+            architecture: "x64".into(),
+            source_tree_sha256: "a".repeat(64),
+            minimum_windows_build: 17763,
+            length: 10,
+            sha256: "b".repeat(64),
+            notes: None,
+        }
+    }
     fn offer(state: &mut State, payload: &serde_json::Value, check: Check) -> Option<Selected> {
         let catalog = fixture::verified(payload, BETA).unwrap();
         state
@@ -1400,6 +1653,26 @@ mod tests {
         assert_eq!(fetch(BETA, &seen, &good), Ok(()));
         let offline = fetch_catalog(&trust, &sources, BETA, &seen, fixture::NOW, |_| Err(Error::Network));
         assert_eq!(offline.map(|_| ()), Err(Error::Network));
+    }
+    #[test]
+    fn manual_offer_survives_launch_timer_and_reenabling_checks() {
+        let mut state = check_state();
+        let mut p = fixture::payload();
+        p["releases"][2]["minimumUpdaterSchema"] = json!(1003);
+        assert_eq!(offer(&mut state, &p, Check::Automatic).unwrap().release.build, 306002);
+        assert_eq!(offer(&mut state, &p, Check::Manual).unwrap().release.build, 307001);
+        let now = Instant::now();
+        state.launched(now);
+        assert_eq!(state.next_command(now, true), None);
+        state.apply_preferences(preferences(false, BETA, true));
+        state.apply_preferences(preferences(true, BETA, true));
+        assert_eq!(state.next_command(now, true), None);
+        assert_eq!(state.status.phase, Phase::Available);
+        assert_eq!(state.status.candidate.as_ref().unwrap().build, 307001);
+        assert_eq!(state.admit_download(), Ok(()));
+        state.apply_preferences(preferences(true, Channel::Stable, true));
+        assert_eq!(state.next_command(now, true), Some((Command::Check, Check::Automatic)));
+        assert!(state.status.candidate.is_none());
     }
     #[test]
     fn catalog_plans_become_candidates_with_their_kind_and_notice() {
@@ -1458,6 +1731,120 @@ mod tests {
         );
     }
     #[test]
+    fn cancel_download_withdraws_the_offer_before_the_engine_can_reply() {
+        for check in [Check::Automatic, Check::Manual] {
+            for auto_install in [false, true] {
+                for phase in [Phase::Downloading, Phase::Verifying] {
+                    let mut state = check_state();
+                    state.apply_preferences(preferences(true, BETA, auto_install));
+                    offer(&mut state, &fixture::payload(), check).unwrap();
+                    state.queue_download().unwrap();
+                    let revision = state.revision;
+                    assert!(state.download_progress(revision, 10));
+                    if phase == Phase::Verifying {
+                        state.begin_verification(revision).unwrap();
+                    }
+                    state.cancel(false).unwrap();
+                    assert_ne!(state.revision, revision);
+                    assert_eq!(state.status.phase, Phase::Idle);
+                    assert!(state.status.candidate.is_none());
+                    assert!(state.status.progress.is_none());
+                    assert!(state.status.error.is_none());
+                    assert_eq!(state.status.install_after_download, auto_install);
+                    assert!(state.verification_started.is_none());
+                    assert!(!state.download_progress(revision, 10));
+                    assert_eq!(state.begin_verification(revision), Err(Error::Busy));
+                    assert_eq!(state.download_ready(revision, 307001), Err(Error::Busy));
+                    assert_eq!(state.status.phase, Phase::Idle);
+                }
+            }
+        }
+    }
+    #[test]
+    fn recheck_and_download_the_same_build_before_canceled_work_returns() {
+        let mut state = check_state();
+        let now = Instant::now();
+        offer(&mut state, &fixture::payload(), Check::Automatic).unwrap();
+        state.queue_download().unwrap();
+        let old = state.revision;
+        assert_eq!(state.next_command(now, true).unwrap().0, Command::Download);
+        state.cancel(false).unwrap();
+
+        // Recheck can replace queued cleanup before the engine wakes up.
+        state.request_check(Check::Manual);
+        assert_eq!(state.next_command(now, true), Some((Command::Check, Check::Manual)));
+        offer(&mut state, &fixture::payload(), Check::Manual).unwrap();
+        state.queue_download().unwrap();
+        let new = state.revision;
+        assert_ne!(new, old);
+        state.request_check(Check::Manual);
+        assert_eq!(state.next_command(now, true).unwrap().0, Command::Download);
+        assert!(state.download_progress(new, 10));
+        assert!(!state.download_progress(old, 90));
+        assert_eq!(state.status.progress, Some(10));
+        assert_eq!(state.begin_verification(old), Err(Error::Busy));
+        state.begin_verification(new).unwrap();
+        assert_eq!(state.download_ready(old, 307001), Err(Error::Busy));
+        assert_eq!(state.status.phase, Phase::Verifying);
+        state.download_ready(new, 307001).unwrap();
+        assert_eq!(state.status.phase, Phase::Ready);
+        assert!(state.status.error.is_none());
+    }
+    #[cfg(feature = "test-feed")]
+    #[test]
+    fn canceled_transfer_closes_loopback_connection_before_the_remaining_body() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut state = check_state();
+        offer(&mut state, &fixture::payload(), Check::Manual).unwrap();
+        state.queue_download().unwrap();
+        let revision = state.revision;
+        let state = Arc::new(Mutex::new(state));
+        let service = state.clone();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/candidate.msi", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = BufReader::new(&stream);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            }
+            // Hold the first progress callback until cancellation. The server
+            // never sends the remaining 90% and must see the client disconnect.
+            let mut current = service.lock().unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789")
+                .unwrap();
+            current.cancel(false).unwrap();
+            drop(current);
+            match stream.read(&mut [0]) {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                other => panic!("client did not abandon the response: {other:?}"),
+            }
+        });
+        assert_eq!(fetch_download(&state, revision, &url, 100), Err(Error::Network));
+        server.join().unwrap();
+        assert_eq!(state.lock().unwrap().status.phase, Phase::Idle);
+    }
+    #[test]
+    fn cancel_install_preparation_keeps_the_ready_package() {
+        let mut state = check_state();
+        offer(&mut state, &fixture::payload(), Check::Manual).unwrap();
+        state.status.phase = Phase::Quiescing;
+        state.queued = Some(Command::Install { expected_build: 307001 });
+        state.cancel(true).unwrap();
+        assert_eq!(state.status.phase, Phase::Ready);
+        assert_eq!(state.status.candidate.as_ref().unwrap().build, 307001);
+        assert!(state.queued.is_none());
+    }
+    #[test]
     fn a_failed_download_stays_attached_to_its_build() {
         let mut state = check_state();
         offer(&mut state, &fixture::payload(), Check::Automatic).unwrap();
@@ -1474,7 +1861,9 @@ mod tests {
             (state.status.phase, state.status.failed_build),
             (Phase::Available, Some(307001))
         );
-        state.download_ready(307001);
+        state.queue_download().unwrap();
+        state.begin_verification(state.revision).unwrap();
+        state.download_ready(state.revision, 307001).unwrap();
         assert_eq!((state.status.phase, state.status.failed_build), (Phase::Ready, None));
         state.download_failed(307001, Error::Signature);
         // Another build replaces the failure.
@@ -1569,6 +1958,47 @@ mod tests {
         assert_eq!(state.queued, Some(Command::Check));
         // Checks never invalidate a download or preparation.
         assert_eq!(state.revision, 0);
+    }
+    #[test]
+    fn approval_keeps_verification_when_an_older_catalog_check_returns() {
+        for fetched in [
+            Err(Error::Network),
+            Ok(FetchedCatalog {
+                catalog: fixture::verified(&fixture::payload(), BETA).unwrap(),
+                envelope: fixture::envelope(&fixture::payload()),
+                windows_build: 26200,
+            }),
+        ] {
+            let mut state = check_state();
+            let now = Instant::now();
+            let query = state.start_check(Check::Automatic);
+            state.accept_local(local_package(), now);
+
+            assert!(state.finish_check(&query, fetched, now).is_none());
+            assert_eq!(verification_current(&state, state.revision), Ok(()));
+            assert_eq!(state.local_approval.as_ref().unwrap().build, 308001);
+            assert!(state.status.error.is_none());
+            assert!(state.status.checked_at.is_none());
+            assert!(state.policy.watermarks.is_empty());
+        }
+    }
+    #[test]
+    fn install_command_can_run_before_a_superseded_catalog_request_finishes() {
+        let mut state = check_state();
+        let now = Instant::now();
+        let _outstanding = state.start_check(Check::Automatic);
+        state.request_check(Check::Manual);
+        assert_eq!(state.next_command(now, true), None);
+
+        let package = local_package();
+        let install = Command::Install {
+            expected_build: package.build,
+        };
+        state.accept_local(package, now);
+        state.queued = Some(install.clone());
+        assert_eq!(state.next_command(now, true), Some((install, Check::Automatic)));
+        assert_eq!(state.running_check, Some(Check::Automatic));
+        assert_eq!(state.next_command(now, true), None);
     }
     #[test]
     fn the_user_changes_preferences_and_a_new_channel_checks_again() {

@@ -27,8 +27,10 @@ static atomic_flag report_gate = ATOMIC_FLAG_INIT;
 extern unsigned int __cxa_uncaught_exceptions(void);
 static _Atomic(objc_exception_preprocessor) previous;
 static int output = -1, report_output = -1;
-static uint64_t report_epoch, local_count, report_count;
-static __thread uint64_t last_report_epoch, last_report_count;
+static uint64_t local_count, report_count;
+// The thread of each record, under report_gate. Not thread-local: the first use
+// of a thread-local allocates, which the signal handler must never do.
+static uint64_t report_threads[RECORD_COUNT];
 static uint64_t sequence;
 static __thread bool observing;
 
@@ -150,8 +152,7 @@ static id observe(id exception) {
                 memset(record + safe_at, ' ', sizeof(record) - safe_at);
                 record[sizeof(record) - 1] = '\n';
                 while (atomic_flag_test_and_set_explicit(&report_gate, memory_order_acquire)) sched_yield();
-                last_report_epoch = report_epoch;
-                last_report_count = ++report_count;
+                report_threads[report_count++ % RECORD_COUNT] = thread;
                 (void)pwrite(report_output, record, sizeof(record), (off_t)(((report_count - 1) % RECORD_COUNT) * RECORD_SIZE));
                 atomic_flag_clear_explicit(&report_gate, memory_order_release);
             }
@@ -167,16 +168,20 @@ static id observe(id exception) {
 // abort while an ObjC/C++ exception is still escaping Rust must be observed
 // before Apple's post-unwind .ips is produced. A normally caught exception has
 // zero uncaught exceptions, so even a subsequent unrelated abort cannot arm it.
-// libc++abi's getter only reads already-initialized thread-local EH state.
+// libc++abi's getter only reads thread-local EH state, which this thread's own
+// throw has already initialized.
 static void abort_signal(int signal, siginfo_t *info, void *context) {
     int saved_errno = errno;
-    if (!observing && last_report_count && __cxa_uncaught_exceptions() > 0 &&
-        !atomic_flag_test_and_set_explicit(&report_gate, memory_order_acquire)) {
-        if (report_output >= 0 && last_report_epoch == report_epoch && last_report_count &&
-            report_count - last_report_count < RECORD_COUNT) {
+    if (!atomic_flag_test_and_set_explicit(&report_gate, memory_order_acquire)) {
+        uint64_t thread = 0;
+        pthread_threadid_np(NULL, &thread);
+        for (uint64_t age = 1; report_output >= 0 && age <= report_count && age <= RECORD_COUNT; ++age) {
+            uint64_t slot = (report_count - age) % RECORD_COUNT;
+            if (report_threads[slot] != thread) continue;
             const char fatal = '1';
-            (void)pwrite(report_output, &fatal, 1,
-                (off_t)(((last_report_count - 1) % RECORD_COUNT) * RECORD_SIZE + 9));
+            if (__cxa_uncaught_exceptions() > 0)
+                (void)pwrite(report_output, &fatal, 1, (off_t)(slot * RECORD_SIZE + 9));
+            break;
         }
         atomic_flag_clear_explicit(&report_gate, memory_order_release);
     }
@@ -213,7 +218,7 @@ void oink_objc_exception_report_output(int fd) {
     while (atomic_flag_test_and_set_explicit(&report_gate, memory_order_acquire)) sched_yield();
     if (report_output >= 0) close(report_output);
     report_output = fd;
-    report_count = 0; ++report_epoch;
+    report_count = 0;
     atomic_flag_clear_explicit(&report_gate, memory_order_release);
     pthread_once(&once, install);
     pthread_mutex_unlock(&gate);

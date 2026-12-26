@@ -178,3 +178,87 @@ async fn file_fetch_scenario(after_publish: bool, mixed: bool) {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+#[test]
+fn publication_projects_only_on_file_provider_failure() {
+    use oink_clipboard::{FileProviderReason, NativeSpec, Sensitivity, model::RepresentationId};
+    use std::sync::atomic::AtomicUsize;
+    struct Counted(Inventory, AtomicUsize);
+    impl Provider for Counted {
+        fn inventory(&self) -> Inventory {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.clone()
+        }
+        fn open(&self, _: RepresentationId) -> std::io::Result<oink_clipboard::FileReader> {
+            unreachable!()
+        }
+        fn translator(&self) -> Arc<dyn content::Translator> {
+            unreachable!()
+        }
+    }
+    let valid = AtomicBool::new(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, b"abc").unwrap();
+    let entry = oink_clipboard::FileEntry {
+        path: "a.txt".into(),
+        local_path: Some(path),
+        size: 3,
+        is_dir: false,
+        modified_ms: None,
+    };
+    let text = ClipData::Text("keep me".into());
+    for items in [
+        vec![text.clone()],
+        vec![ClipData::Png(vec![1, 2, 3])],
+        vec![text, ClipData::Files(vec![entry.clone()])],
+    ] {
+        let clipboard = FakeClipboard::new();
+        clipboard.copy(items, Sensitivity::Transient);
+        let inventory = clipboard.capture(dir.path()).unwrap().content.unwrap().inventory();
+        let counted = Arc::new(Counted(inventory.clone(), AtomicUsize::new(0)));
+        let spec = NativeSpec {
+            files: if inventory.roots.is_empty() {
+                Vec::new()
+            } else {
+                vec![entry.clone()]
+            },
+            inventory: inventory.clone(),
+            contents: counted.clone(),
+            sensitivity: Sensitivity::Transient,
+            file_contents: None,
+        };
+        let published = Publication::write(spec.clone(), &valid, |_| Ok(7));
+        assert_eq!(published.result.unwrap(), 7);
+        assert_eq!(published.inventory, inventory);
+        assert_eq!(counted.1.load(Ordering::SeqCst), 0);
+        if spec.files.is_empty() {
+            continue;
+        }
+        let expected = spec.clone().without_files().unwrap().unwrap();
+        for (error, enable) in [
+            (ClipboardError::FileProviderUnavailable, true),
+            (
+                ClipboardError::FileProvider(FileProviderReason::DomainDisconnected),
+                false,
+            ),
+        ] {
+            counted.1.store(0, Ordering::SeqCst);
+            let mut first = Some(error);
+            let published = Publication::write(spec.clone(), &valid, |attempt| {
+                if let Some(error) = first.take() {
+                    assert_eq!(counted.1.load(Ordering::SeqCst), 0);
+                    return Err(error);
+                }
+                assert!(attempt.files.is_empty() && attempt.file_contents.is_none());
+                assert_eq!(attempt.inventory, expected.inventory);
+                assert_eq!(attempt.sensitivity, expected.sensitivity);
+                Ok(8)
+            });
+            assert_eq!(published.result.unwrap(), 8);
+            assert!(published.provider_unavailable && !published.files);
+            assert_eq!(published.requires_enable, enable);
+            assert_eq!(counted.1.load(Ordering::SeqCst), 1);
+        }
+    }
+}

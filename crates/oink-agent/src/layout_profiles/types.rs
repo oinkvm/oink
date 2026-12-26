@@ -21,6 +21,12 @@ pub struct DeviceSharing {
     pub device: DeviceKey,
     pub shared: bool,
 }
+/// Same meaning as [`oink_display::layout::CornerBlock`]; zero is left out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceCornerBlock {
+    pub device: DeviceKey,
+    pub percent: u8,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NativeScreen {
     pub screen: ScreenKey,
@@ -40,6 +46,8 @@ pub struct ArrangementSnapshot {
     pub disabled: Vec<Disabled>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screen_shared: Vec<DeviceSharing>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corner_blocks: Vec<DeviceCornerBlock>,
     pub native: Vec<NativeState>,
     pub topology: LayoutSettings,
     pub active_profile_id: String,

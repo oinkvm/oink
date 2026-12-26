@@ -35,18 +35,13 @@ pub(crate) fn refresh(app: &AppHandle) {
     let mut delivery = demand.delivery.lock().unwrap();
     let mut transitions = Vec::new();
     for (label, views) in requested.iter() {
-        let visible = if label == "panel" {
-            crate::shell::panel_visible(app)
-        } else {
-            let visible = app
-                .get_webview_window(label)
-                .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true));
-            #[cfg(target_os = "macos")]
-            let visible = visible
-                && objc2::MainThreadMarker::new()
-                    .is_some_and(|m| !objc2_app_kit::NSApplication::sharedApplication(m).isHidden());
-            visible
-        };
+        let visible = app
+            .get_webview_window(label)
+            .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true));
+        #[cfg(target_os = "macos")]
+        let visible = visible
+            && objc2::MainThreadMarker::new()
+                .is_some_and(|m| !objc2_app_kit::NSApplication::sharedApplication(m).isHidden());
         if visible {
             effective = union(effective, *views);
         }
@@ -58,26 +53,24 @@ pub(crate) fn refresh(app: &AppHandle) {
     // Native visibility can synchronously produce another window notification.
     // Release state locks before entering either platform's window system.
     for (label, native, replay) in transitions {
-        if label != "panel" {
-            // Hide the WebView itself, not its parent window. Wry maps this to
-            // WebView2 SetIsVisible / WKWebView setHidden, enabling the engine's
-            // visibility throttling and frontend visibilitychange listeners.
-            // Parent minimization alone left WebView2's document visible in the
-            // native replay on Windows 11 (26200); this was also checked with
-            // WKWebView on macOS 26.6.2. Panel lifetime is owned by the shell.
-            if let Some(visible) = native
-                && let Some(window) = app.get_webview_window(&label)
-            {
-                #[cfg(target_os = "macos")]
-                let result = crate::window_paint_macos::visibility(app, &window, visible);
-                #[cfg(windows)]
-                let result = {
-                    let webview: &tauri::Webview = window.as_ref();
-                    if visible { webview.show() } else { webview.hide() }
-                };
-                if let Err(error) = result {
-                    tracing::debug!(%error, label, "could not update webview visibility");
-                }
+        // Hide the WebView itself, not its parent window. Wry maps this to
+        // WebView2 SetIsVisible / WKWebView setHidden, enabling the engine's
+        // visibility throttling and frontend visibilitychange listeners.
+        // Parent minimization alone left WebView2's document visible in the
+        // native replay on Windows 11 (26200); this was also checked with
+        // WKWebView on macOS 26.6.2.
+        if let Some(visible) = native
+            && let Some(window) = app.get_webview_window(&label)
+        {
+            #[cfg(target_os = "macos")]
+            let result = crate::window_paint_macos::visibility(app, &window, visible);
+            #[cfg(windows)]
+            let result = {
+                let webview: &tauri::Webview = window.as_ref();
+                if visible { webview.show() } else { webview.hide() }
+            };
+            if let Err(error) = result {
+                tracing::debug!(%error, label, "could not update webview visibility");
             }
         }
         if let Some(event) = replay {
@@ -195,8 +188,8 @@ pub(crate) fn watch_application(
 mod tests {
     use super::*;
     #[test]
-    fn panel_and_main_demands_are_combined_without_losing_either() {
-        let panel = LiveViews {
+    fn other_and_main_demands_are_combined_without_losing_either() {
+        let other = LiveViews {
             group_quality: true,
             card_signals: true,
             ..Default::default()
@@ -207,7 +200,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            union(panel, main),
+            union(other, main),
             LiveViews {
                 stats: true,
                 group_quality: true,
@@ -216,6 +209,6 @@ mod tests {
                 card_signals: true
             }
         );
-        assert_eq!(union(panel, LiveViews::default()), panel);
+        assert_eq!(union(other, LiveViews::default()), other);
     }
 }

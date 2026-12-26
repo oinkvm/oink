@@ -10,7 +10,7 @@
       <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
       <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
       <DialogRef Id="ErrorDlg" />
-      <DialogRef Id="FatalError" />
+
       <DialogRef Id="FilesInUse" />
       <DialogRef Id="MsiRMFilesInUse" />
       <DialogRef Id="PrepareDlg" />
@@ -78,6 +78,22 @@
           <Publish Event="SpawnDialog" Value="CancelDlg" />
         </Control>
       </Dialog>
+      <Dialog Id="OinkFailureDlg" Width="370" Height="270" Title="Oink Setup">
+        <Control Id="Artwork" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
+        <Control Id="Heading" Type="Text" X="135" Y="20" Width="220" Height="45" Transparent="yes"
+                 Text="!(loc.FatalErrorTitle)" />
+        <Control Id="Description" Type="Text" X="135" Y="70" Width="220" Height="80" Transparent="yes"
+                 Text="!(loc.FatalErrorDescription1) !(loc.FatalErrorDescription2)" />
+        <Control Id="CleanupAddress" Type="Text" X="135" Y="155" Width="220" Height="24" Transparent="yes"
+                 Text="$(var.CleanupUrl)" />
+        <Control Id="Cleanup" Type="PushButton" X="135" Y="182" Width="160" Height="20" Text="Download Oink Cleanup">
+          <Publish Event="DoAction" Value="OpenCleanup" />
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
       <Dialog Id="OinkExitDlg" Width="370" Height="270" Title="Oink Setup">
         <Control Id="Artwork" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
         <Control Id="Heading" Type="Text" X="135" Y="20" Width="220" Height="45" Transparent="yes"
@@ -87,11 +103,12 @@
         <Control Id="LaunchChoice" Type="CheckBox" X="135" Y="135" Width="220" Height="18" Hidden="yes"
                  Property="OinkLaunch" CheckBoxValue="1" Text="Launch Oink"
                  ShowCondition="UILevel = 5 AND NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED" />
-        <!-- Upgrade/repair: notification only. The new OinkInput already reopens
-             Oink where it was running; nothing here needs a click. -->
+        <!-- Upgrade/repair: notification only. On Windows 10 22H2, wizard
+             removal sets REMOVE only on the server. Check the client's
+             maintenance choice too, without changing launch behavior. -->
         <Control Id="RestartNote" Type="Text" X="135" Y="115" Width="220" Height="30" Hidden="yes" Transparent="yes"
                  Text="If Oink was running before Setup, it starts again automatically."
-                 ShowCondition="UILevel = 5 AND NOT REMOVE AND (Installed OR WIX_UPGRADE_DETECTED)" />
+                 ShowCondition="UILevel = 5 AND NOT REMOVE AND WixUI_InstallMode &lt;&gt; &quot;Remove&quot; AND (Installed OR WIX_UPGRADE_DETECTED)" />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
           <Publish Event="EndDialog" Value="Return" Order="999" />
@@ -115,6 +132,7 @@
       </Dialog>
       <InstallUISequence>
         <Show Dialog="OinkWelcomeDlg" Before="CostFinalize" Condition="NOT Installed" />
+        <Show Dialog="OinkFailureDlg" OnExit="error" />
         <Show Dialog="OinkExitDlg" OnExit="success" />
       </InstallUISequence>
     </UI>

@@ -7,6 +7,10 @@ pub(super) struct Staged {
     pub _directory: tempfile::TempDir,
 }
 pub(super) fn open(node: &Node, path: &str) -> ApiResult<UpdateStatus> {
+    #[cfg(windows)]
+    if let Some(issue) = oink_winsvc::update::installation_issue() {
+        return Err(api_error(issue));
+    }
     {
         let mut state = lock(&node.inner.update);
         if matches!(

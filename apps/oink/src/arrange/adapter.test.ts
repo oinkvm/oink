@@ -182,3 +182,9 @@ describe('screen tile resolution', () => {
         expect(labels(renderLayout(layout([retina({ w: 3024, h: 0 })]), {}))).toEqual([[1512, 982]]);
     });
 });
+
+it('gives every screen of a computer that computer\'s corner block', () => {
+    const value = layout(['a', 'b'].map((key, i) => ({ ...screen(key, { x: i * 1000, y: 0, w: 1000, h: 600 }), corner_block: 20 })));
+    expect(renderLayout(value, {}).map(s => s.cornerBlock)).toEqual([20, 20]);
+    expect(renderLayout(layout([screen('a', { x: 0, y: 0, w: 1000, h: 600 })]), {})[0].cornerBlock).toBe(0);
+});

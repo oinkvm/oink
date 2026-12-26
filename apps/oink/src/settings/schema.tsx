@@ -48,6 +48,7 @@ export const SECTIONS: SectionMeta[] = [
         },
         icon: <Icon name="settings"/>,
         items: [
+            { id: 'deviceName', get label() { return tr('settings|设备名称'); }, get desc() { return tr('本机在设备列表中显示的名称'); }, get keywords() { return tr('电脑名 计算机名 主机名 改名 重命名 本机'); } },
             { id: 'launchAtLogin', get label() {
                     return tr('开机自动启动');
                 }, get desc() {
@@ -70,6 +71,9 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'syncUnlock', get label() { return tr('同步解锁其它设备'); },
               get desc() { return tr('本机解锁后，同时解锁已开启“自动解锁本机”的其它设备。'); },
               get keywords() { return tr('解锁 同步解锁 锁屏 一起解锁 全部解锁'); } },
+            { id: 'syncLock', get label() { return tr('同步锁定其它设备'); },
+              get desc() { return tr('手动锁定本机时，同步锁定其它已连接的设备'); },
+              get keywords() { return tr('锁屏 同步锁定 一起锁定'); } },
             { id: 'confirmQuit', get label() {
                     return tr('退出前确认');
                 }, get desc() {
@@ -136,6 +140,9 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'manageLayouts', get label() { return tr('保存的布局'); }, get desc() { return tr('调整排列会自动保存到当前布局；切换布局会恢复它保存的排列'); }, get keywords() { return tr('布局 保存 切换 新建 重命名 删除 方案 预设 profile'); } },
             { id: 'syncSystemArrangement', get label() { return tr('允许修改本机系统屏幕排列'); }, get desc() { return tr('本机有多个屏幕时，在布局页进行的调整同步到系统屏幕排列'); }, get keywords() { return tr('显示器 屏幕 排列 系统设置 多屏 主屏 副屏 拼接 位置 允许 权限 同步调整系统屏幕排列 display arrangement'); } },
             { id: 'disableHiddenDisplays', only: 'win', parent: 'syncSystemArrangement', get label() { return tr('在系统中禁用隐藏的屏幕'); }, get desc() { return tr('隐藏屏幕会同时在系统设置中禁用它，每台设备最后一块屏幕不会被禁用'); } },
+            { id: 'cornerBlock', get label() { return tr('角落屏蔽'); }, get desc() { return tr('指针不会从屏幕角落离开当前设备'); }, get keywords() { return tr('角落 边缘 屏蔽 防误触 跨屏 穿屏 离开'); } },
+            // The page adds the current escape key to this description while one is set.
+            { id: 'crossingResistance', get label() { return tr('跨屏阻力'); }, get desc() { return tr('指针需要在边界多推一段距离，或连续撞击边界才会跨越屏幕'); }, get keywords() { return tr('鼠标 光标 边缘 误触 误切 逃脱键 撞击 两次 切换'); } },
             // Remote pointer speed: how fast other devices' pointers cross this computer's screens.
             { id: 'pointerGain', get label() {
                     return tr('被控时指针速度增益');
@@ -160,6 +167,7 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'takeForegroundOnLeave', only: 'win', get label() { return tr('指针离开时接管前台'); }, get desc() { return tr('指针离开本机时，接管前台应用，避免本机运行读取物理按键的应用时，按键同时在两边生效。若部分应用在指针离开后行为异常，可关闭此开关。'); }, get keywords() { return tr('前台 窗口 游戏 捕获 点击 按键 全屏'); } },
             { id: 'forwardInjectedInput', only: 'win', get label() { return tr('转发程序注入的输入'); }, get desc() { return tr('关闭时，用本机控制其它设备时，本机其它程序注入的输入不转发至被控设备'); }, get keywords() { return tr('程序 注入 输入 转发 模拟 自动化 宏 辅助功能 SendInput computer use'); } },
             { id: 'quickerCompat', only: 'win', get label() { return tr('Quicker 兼容模式'); }, get desc() { return tr('使本机被控制时 Quicker 能正常使用'); }, get keywords() { return tr('Quicker 轮盘 手势 兼容'); } },
+            { id: 'lowLatencyNetwork', only: 'mac', get label() { return tr('使用低延迟网络'); }, get desc() { return tr('在 Oink 转发键鼠或音频时，请求使用低延迟网络，网络带宽可能下降'); } },
             { id: 'pollLimit', get label() {
                     return tr('指针事件频率上限');
                 }, get desc() {
@@ -179,10 +187,10 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'nativeMultifinger', parent: 'touchpadInject', get label() { return tr('注入原生多指手势'); }, get desc() { return tr('关闭后，缩放和多指手势改用快捷键映射；不影响双指滚动'); }, get keywords() { return tr('触控板 多指 手势 缩放 捏合 快捷键 原生 precision touchpad'); }, only: 'win' },
             { id: 'macScrollFeel', parent: 'touchpadInject', get label() { return tr('模拟 Mac 触摸板滚动'); }, get desc() { return tr('被 Mac 的触摸板操控时，还原其双指滚动手感'); }, get keywords() { return tr('触控板 滚动 Mac macOS 双指 手感 惯性'); }, only: 'win' },
             { id: 'pointerTrail', get label() {
-                    return tr('快速画圈显示指针尾迹');
+                    return tr('显示鼠标尾迹');
                 }, get desc() {
-                    return tr('找不到指针时，快速画圈晃动鼠标，指针会拖出尾迹');
-                }, get keywords() { return tr('指针 光标 找不到 晃动'); } },
+                    return tr('使用本机的鼠标或触摸板时生效，包括控制其他设备时');
+                }, get keywords() { return tr('指针 光标 找不到 晃动 画圈 拖尾'); } },
         ],
     },
     {
@@ -305,7 +313,7 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'crashReports', get label() {
                     return tr('上报崩溃记录和性能数据');
                 }, get desc() {
-                    return tr('发生崩溃或卡顿时发送技术信息，帮助改进 Oink；不包含屏幕内容、输入的文字和文件');
+                    return tr('崩溃报告可能包含准确的系统版本号和构建号、出错线程的内部名称、操作系统模块名和代码位置，以及系统异常名。报告不包含屏幕内容、按键、文件内容、文件名、路径、设备名、用户名或异常文字。');
                 }, get keywords() { return tr('崩溃 隐私 上报 统计'); } },
             { id: 'latency', get label() {
                     return tr('连接质量');
@@ -318,7 +326,9 @@ export const SECTIONS: SectionMeta[] = [
 ];
 export const sectionsFor = (p: Platform, shortcuts = SHORTCUTS): SectionMeta[] => SECTIONS.filter((s) => !s.only || s.only === p)
     .map((s) => ({ ...s, items: (s.id === 'shortcuts' ? shortcuts.filter(row=>!row.only || row.only===p).map(row=>({id:`sc-${row.id}`,label:row.label,desc:row.desc,keywords:`${tr('快捷键 热键')} ${row.keywords}`})) : s.items).filter((i: ItemMeta) => !i.only || i.only === p) }));
-const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '');
+/** Ignore case and Latin accents, so "area" finds "Área". Kana and Hangul are recomposed unchanged. */
+export const foldText = (s: string) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC');
+const norm = (s: string) => foldText(s).replace(/\s+/g, '');
 export function searchSections(p: Platform, query: string, shortcuts = SHORTCUTS): Map<SectionId, Set<string> | 'all'> {
     const q = norm(query);
     const out = new Map<SectionId, Set<string> | 'all'>();

@@ -81693,6 +81693,222 @@
       "file": "dto-DeviceOrderEntry.hex",
       "kind": "dto",
       "schema": "DeviceOrderEntry"
+    },
+    {
+      "capabilities": [
+        "oink.input/1",
+        "oink.sync-lock/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          }
+        }
+      },
+      "file": "1306.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 3,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": "ControlLockFence",
+      "type_id": 4870
+    },
+    {
+      "capabilities": [
+        "oink.input/1",
+        "oink.sync-lock/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1306-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 3,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": "ControlLockFence",
+      "type_id": 4870
+    },
+    {
+      "capabilities": [
+        "oink.input/1",
+        "oink.sync-lock/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          }
+        }
+      },
+      "file": "1307.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 3,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": "ControlLockAck",
+      "type_id": 4871
+    },
+    {
+      "capabilities": [
+        "oink.input/1",
+        "oink.sync-lock/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1307-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 3,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": "ControlLockAck",
+      "type_id": 4871
+    },
+    {
+      "capabilities": [
+        "oink.input/1",
+        "oink.sync-lock/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          }
+        }
+      },
+      "file": "1308.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 3,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": "ControlSyncLock",
+      "type_id": 4872
+    },
+    {
+      "capabilities": [
+        "oink.input/1",
+        "oink.sync-lock/1"
+      ],
+      "expected": {
+        "map": {
+          "1": {
+            "uint": "1"
+          },
+          "900": {
+            "map": {
+              "1": {
+                "uint": "18446744073709551615"
+              },
+              "2": {
+                "f32_bits": "3fa00000"
+              },
+              "3": {
+                "f64_bits": "c004000000000000"
+              },
+              "4": {
+                "list": [
+                  null,
+                  {
+                    "bytes": "00ff"
+                  },
+                  {
+                    "negative_argument": "18446744073709551615"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "file": "1308-future.hex",
+      "kind": "frame",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 3,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": "ControlSyncLock",
+      "type_id": 4872
     }
   ],
   "frozen": false,
@@ -81705,5 +81921,5 @@
     "reliable_frame": 16384
   },
   "revision": "2026-10-15-ui-freeze",
-  "schema_sha256": "0faed4990c3284491febce65a1038e43b2405f371fc2f56fcd2785c9a22d815d"
+  "schema_sha256": "26159afaf5584301fb7bdac11281fdd389d929267ba312125643502df8576c77"
 }

@@ -160,7 +160,8 @@ fn publish(path: &Path, board: &NSPasteboard) -> (Writers, Vec<Arc<Proxy>>, Arc<
     (writers, proxies, reads, image_reads)
 }
 
-pub(in crate::macos) fn run() {
+/// Returns true when this process was only the independent reader child.
+pub(in crate::macos) fn run() -> bool {
     let mtm = MainThreadMarker::new().expect("native promise harness must own the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
@@ -170,7 +171,7 @@ pub(in crate::macos) fn run() {
             &PathBuf::from(std::env::var_os(DESTINATION).unwrap()),
             &std::env::var(MODE).unwrap(),
         );
-        return;
+        return true;
     }
     objc2::rc::autoreleasepool(|_| {
         let dir = tempfile::tempdir().unwrap();
@@ -203,6 +204,7 @@ pub(in crate::macos) fn run() {
             board.clearContents();
         }
     });
+    false
 }
 
 fn run_reader(board: &NSPasteboard, destination: &Path, mode: &str) {
@@ -299,4 +301,71 @@ fn read_published_link(name: &str, destination: &Path, mode: &str) {
             "linked drags replace modern controls rather than advertise two promise protocols"
         );
     });
+}
+
+/// Late promises for the drag/clipboard proxy providers: the same private-board
+/// round as content's DataProvider check, with Legacy and the Modern companion
+/// item as the registered items, each relaying a counted lazy item.
+pub(in crate::macos) fn run_late_promise() {
+    use crate::macos::content::tests::{counted_lazy_item, late_promise_round};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.bin");
+    fs::write(&path, b"file").unwrap();
+    let files: Arc<dyn Namespace> = content::namespace::Local::new(vec![(NodeId(1), path)]).unwrap();
+    let proxy = Arc::new(Proxy::new(files, NodeId(1)).unwrap());
+    let types_board = crate::macos::test_pasteboard::new();
+    for keep_old_item in [true, false] {
+        let opens = Arc::new(AtomicUsize::new(0));
+        late_promise_round("legacy", keep_old_item, || {
+            let extra = counted_lazy_item(&opens);
+            let types = extra.writableTypesForPasteboard(&types_board);
+            let item = NSPasteboardItem::new();
+            let provider = Legacy::new(LegacyIvars {
+                extra: ProtocolObject::from_retained(extra),
+                proxy: proxy.clone(),
+                values: Vec::new(),
+                item: Weak::new(&item),
+            });
+            assert!(item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types));
+            item
+        });
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "legacy late promise read the old source"
+        );
+        let opens = Arc::new(AtomicUsize::new(0));
+        late_promise_round("modern", keep_old_item, || {
+            let delegate = Delegate::alloc().set_ivars(DelegateIvars {
+                proxy: proxy.clone(),
+                queue: NSOperationQueue::new(),
+            });
+            // SAFETY: initialize the NSObject subclass and its valid Rust ivars.
+            let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
+            let writer = Modern::provider(
+                ModernIvars {
+                    extra: ProtocolObject::from_retained(counted_lazy_item(&opens)),
+                    controls: Vec::new(),
+                    extra_types: None,
+                    link_drag: false,
+                    _delegate: delegate,
+                    item: OnceLock::new(),
+                },
+                "public.data",
+            )
+            .unwrap();
+            Modern::companion_item(writer, &types_board).unwrap().into_super()
+        });
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "modern late promise read the old source"
+        );
+    }
+    // SAFETY: releaseGlobally is a public NSPasteboard selector; this check
+    // owns only its private board.
+    unsafe {
+        let _: () = msg_send![&*types_board, releaseGlobally];
+    }
+    eprintln!("LATE_PROMISE proxy providers passed");
 }

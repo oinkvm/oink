@@ -103,9 +103,14 @@ pub fn encode_map(map: &RawMap, maximum: usize) -> Result<Vec<u8>> {
     if len > maximum {
         return Err(ErrorCode::LimitExceeded.into());
     }
-    let mut encoder = Encoder::new(OwnedWriter(Vec::with_capacity(len)));
+    Ok(append_map(map, Vec::with_capacity(len)))
+}
+
+/// Both callers validate the map with map_len before reserving the output.
+pub(super) fn append_map(map: &RawMap, bytes: Vec<u8>) -> Vec<u8> {
+    let mut encoder = Encoder::new(OwnedWriter(bytes));
     encode_map_to(map, &mut encoder);
-    Ok(encoder.into_writer().0)
+    encoder.into_writer().0
 }
 fn encode_map_to(map: &RawMap, encoder: &mut Encoder<OwnedWriter>) {
     encoder.map(map.len() as u64).unwrap();

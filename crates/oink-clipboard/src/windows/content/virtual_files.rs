@@ -31,6 +31,8 @@ pub(crate) struct Virtual {
     descriptors: Vec<Descriptor>,
     native: content::native_metadata::NativeFileMetadata,
     nodes: Vec<FileNode>,
+    // Capture updates metadata in place, preserving both order and parentage.
+    children: HashMap<Option<NodeId>, Vec<usize>>,
     indices: Vec<(NodeId, usize)>,
     progress: Mutex<std::time::Instant>,
     capture_lock: Mutex<()>,
@@ -146,6 +148,7 @@ impl Virtual {
         let value = Arc::new(Self {
             native,
             descriptors,
+            children: Self::child_indices(&nodes),
             nodes,
             indices,
             progress: Mutex::new(std::time::Instant::now()),
@@ -386,13 +389,33 @@ impl Virtual {
     }
 }
 impl Virtual {
-    fn available_nodes(&self) -> Vec<FileNode> {
+    fn child_indices(nodes: &[FileNode]) -> HashMap<Option<NodeId>, Vec<usize>> {
+        let mut children: HashMap<_, Vec<usize>> = HashMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            children.entry(node.parent).or_default().push(index);
+        }
+        children
+    }
+
+    fn archived_nodes(&self) -> Option<Arc<Vec<FileNode>>> {
         self.state
             .lock()
             .unwrap()
             .as_ref()
             .and_then(|state| state.as_ref().ok())
-            .map_or_else(|| self.nodes.clone(), |(_, nodes)| nodes.as_ref().clone())
+            .map(|(_, nodes)| nodes.clone())
+    }
+
+    fn children_of<'a>(
+        &'a self,
+        nodes: &'a [FileNode],
+        parent: Option<NodeId>,
+    ) -> impl ExactSizeIterator<Item = &'a FileNode> {
+        self.children
+            .get(&parent)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(move |&index| &nodes[index])
     }
 }
 impl Namespace for Virtual {
@@ -416,27 +439,24 @@ impl Namespace for Virtual {
         self.roots().into_iter().map(|node| node.id).collect()
     }
     fn roots(&self) -> Vec<FileNode> {
-        self.available_nodes()
-            .into_iter()
-            .filter(|n| n.parent.is_none())
-            .collect()
+        let archived = self.archived_nodes();
+        let nodes = archived.as_deref().unwrap_or(&self.nodes);
+        self.children_of(nodes, None).cloned().collect()
     }
     fn list(&self, id: NodeId, cursor: Option<DirectoryCursor>) -> io::Result<DirectoryPage> {
         self.live()?;
-        if self
-            .nodes
-            .iter()
-            .find(|n| n.id == id)
+        if id
+            .0
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.nodes.get(index))
             .is_none_or(|n| n.kind != NodeKind::Directory)
         {
             return Err(content::unavailable(Unavailable::NoSuchItem));
         }
-        let entries = self
-            .available_nodes()
-            .into_iter()
-            .filter(|n| n.parent == Some(id))
-            .collect::<Vec<_>>();
-        namespace::page(id, 1, &entries, cursor)
+        let archived = self.archived_nodes();
+        let nodes = archived.as_deref().unwrap_or(&self.nodes);
+        namespace::page_from(id, 1, self.children_of(nodes, Some(id)), cursor)
     }
     fn select(&self, id: NodeId) -> io::Result<FileNode> {
         let (_, nodes) = self.stored()?;
@@ -822,6 +842,67 @@ mod tests {
         (data, contents)
     }
     #[test]
+    fn indexed_pages_match_descriptor_order_before_and_after_capture() {
+        let mut nodes = Vec::new();
+        for n in 1..=2 * crate::model::DIRECTORY_PAGE_ENTRIES + 7 {
+            let root = n <= 2;
+            nodes.push(FileNode {
+                id: NodeId(n as u64),
+                parent: (!root).then_some(NodeId(1 + n as u64 % 2)),
+                name: format!("item-{n}"),
+                kind: if root { NodeKind::Directory } else { NodeKind::File },
+                version: 0,
+                size: if root {
+                    ContentSize::Known(0)
+                } else {
+                    ContentSize::Unknown
+                },
+                modified_ms: None,
+                exec_bits: None,
+            });
+        }
+        let files = Virtual {
+            descriptors: Vec::new(),
+            native: Default::default(),
+            children: Virtual::child_indices(&nodes),
+            nodes: nodes.clone(),
+            indices: Vec::new(),
+            progress: Mutex::new(std::time::Instant::now()),
+            capture_lock: Mutex::new(()),
+            ready: Condvar::new(),
+            state: Mutex::new(None),
+            adopted: Mutex::new(Default::default()),
+        };
+        for captured in [false, true] {
+            if captured {
+                for node in &mut nodes {
+                    node.version = 1;
+                    if node.kind == NodeKind::File {
+                        node.size = ContentSize::Known(node.id.0);
+                    }
+                }
+                *files.state.lock().unwrap() = Some(Ok((None, Arc::new(nodes.clone()))));
+            }
+            assert_eq!(files.roots(), nodes[..2]);
+            for id in [NodeId(1), NodeId(2)] {
+                let expected: Vec<_> = nodes.iter().filter(|node| node.parent == Some(id)).cloned().collect();
+                let mut cursor = None;
+                loop {
+                    let page = files.list(id, cursor).unwrap();
+                    assert_eq!(page, namespace::page(id, 1, &expected, cursor).unwrap());
+                    cursor = page.next;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        for invalid in [NodeId(0), NodeId(3), NodeId(u64::MAX)] {
+            assert!(files.list(invalid, None).is_err());
+        }
+    }
+
+    #[test]
     fn e2e_harness_descriptor_tree_refines_versions_through_a_real_source_grant() {
         std::thread::spawn(|| {
             use crate::content::grants::SourceGrants;
@@ -1201,6 +1282,7 @@ mod tests {
                 descriptors: Vec::new(),
                 native: Default::default(),
                 nodes: Vec::new(),
+                children: HashMap::new(),
                 indices: Vec::new(),
                 progress: Mutex::new(std::time::Instant::now()),
                 capture_lock: Mutex::new(()),

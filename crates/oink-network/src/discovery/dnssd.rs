@@ -121,6 +121,7 @@ unsafe extern "C" {
 }
 
 enum Cmd {
+    Update(Advert),
     Refresh,
     Stop,
 }
@@ -149,6 +150,11 @@ impl DnsSd {
             wake,
             thread: spawned.ok(),
         }
+    }
+
+    pub fn update(&self, advert: Advert) {
+        let _ = self.cmd.send(Cmd::Update(advert));
+        let _ = self.wake.send(&[1]);
     }
 
     pub fn refresh(&self) {
@@ -453,7 +459,7 @@ fn dealloc(sd: DNSServiceRef) {
     unsafe { DNSServiceRefDeallocate(sd) };
 }
 
-fn run(advert: Advert, out: mpsc::Sender<Sighting>, cmd: std_mpsc::Receiver<Cmd>, wake: UnixDatagram) {
+fn run(mut advert: Advert, out: mpsc::Sender<Sighting>, cmd: std_mpsc::Receiver<Cmd>, wake: UnixDatagram) {
     let mut conn: DNSServiceRef = std::ptr::null_mut();
     // SAFETY: 输出参数。
     let r = unsafe { DNSServiceCreateConnection(&mut conn) };
@@ -482,6 +488,14 @@ fn run(advert: Advert, out: mpsc::Sender<Sighting>, cmd: std_mpsc::Receiver<Cmd>
         // 命令
         loop {
             match cmd.try_recv() {
+                Ok(Cmd::Update(next)) => {
+                    // A registration's instance name is fixed, so replace it whole.
+                    advert = next;
+                    if let Some(r) = reg.take() {
+                        dealloc(r);
+                    }
+                    reg = register(conn, &advert);
+                }
                 Ok(Cmd::Refresh) => last_browse = Instant::now() - Duration::from_secs(3600),
                 Ok(Cmd::Stop) | Err(std_mpsc::TryRecvError::Disconnected) => {
                     for (s, _) in ctx.subs.drain(..) {

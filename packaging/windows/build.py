@@ -24,6 +24,7 @@ from versioning import release_version
 
 ROOT = Path(__file__).resolve().parents[2]
 I = json.loads((ROOT / 'packaging/identity.json').read_text())
+CLEANUP_URL = 'https://oink.hachiwii.com/cleanup'
 WIX_VERSION = '5.0.2'
 WIX_SHA256 = 'f30ef0c74e2a986126539c5780be93ac24e8136eaf723b1937b26272703ae173'
 UI_SHA256 = '5ef2c707614b9f70b6bbadd2d4abcb4124efee215e9b16bfbc80113079a604c7'
@@ -209,7 +210,7 @@ def main():
         package_notes.read(notes_file, a.build, a.source_commit, ROOT)
     else:
         package_notes.write(notes_file, package_notes.generate(ROOT, a.build, a.source_commit, a.output.parent.parent))
-    values = {'UpdateNotesFile': str(notes_file), 'LicenseRtf': str(license_rtf),
+    values = {'CleanupUrl': CLEANUP_URL, 'UpdateNotesFile': str(notes_file), 'LicenseRtf': str(license_rtf),
               'DialogBmp': str(ROOT / 'packaging/windows/installer-background.bmp'),
               'BannerBmp': str(ROOT / 'packaging/windows/installer-banner.bmp'), 'ProductName': I['name'], 'Manufacturer': I['publisher'], 'ProductVersion': msi_version,
               'SourceTreeSha256': a.source_tree_sha256, 'ProductCode': product_code, 'UpgradeCode': w['upgrade_code'],
@@ -224,13 +225,19 @@ def main():
               'MaintenanceGuid': str(uuid.uuid5(uuid.UUID(w['upgrade_code']), 'maintenance-directory-v1')),
               'Payload': str(payload), 'CustomAction': str(a.output / 'InstallerCA.dll')}
     header = '#pragma once\n' + '\n'.join(f'#define ID_{key} L{json.dumps(value)}' for key, value in {
-        'DATA_DIRECTORY': I['data_directory'], 'INSTALL_DIR': w['install_directory'], 'SERVICE': w['service_name'], 'UI': b['ui'] + '.exe',
+        'CLEANUP_URL': CLEANUP_URL, 'DATA_DIRECTORY': I['data_directory'], 'INSTALL_DIR': w['install_directory'], 'SERVICE': w['service_name'], 'UI': b['ui'] + '.exe',
         'AGENT': b['agent'] + '.exe', 'SERVICE_EXE': b['service'] + '.exe',
+        'SERVICE_DISPLAY': w['service_display_name'], 'REGISTRY_KEY': w['registry_key'],
         'UPDATE_WORKER': b['update_worker'] + '.exe',
         'CRASH_COLLECTOR': b['crash_collector'] + '.exe',
         'MAINTENANCE': w['maintenance_directory'], 'RUN_VALUE': w['run_value'], 'RECEIPT': w['receipt'],
         'MAINTENANCE_LOCK': w['maintenance_lock'], 'PRODUCT_CODE': product_code,
         'UPGRADE_CODE': '{' + w['upgrade_code'] + '}'}.items()) + '\n'
+    files = sorted(set(notice_files) | {b[role] + '.exe' for role in roles} |
+                   {'OinkPasteMenu.dll', 'OinkCredentialProvider.dll', 'report-manifest.json', I['metadata_file'], w['receipt']})
+    (a.output / 'installed-files.h').write_text(
+        '#pragma once\ninline constexpr const wchar_t* installed_files[] = {\n' +
+        ''.join('    L' + json.dumps(name.replace('/', '\\')) + ',\n' for name in files) + '};\n')
     (a.output / 'identity.h').write_text(header)
     (a.output / 'microphone-cleanup.h').write_text(cleanup_header((ROOT / 'packaging/windows/Microphone.ps1').read_text()))
     # Use existing MSVC build tools only. /MT avoids a VC runtime prerequisite.
@@ -259,6 +266,10 @@ def main():
         '/DEBUG:FULL', f'/PDB:{symbols}/OinkPasteMenu.pdb', '/PDBALTPATH:%_PDB%',
         f'/OUT:{payload}/OinkPasteMenu.dll', f'/IMPLIB:{a.output}/PasteMenu.lib',
         f'/DEF:{ROOT}/packaging/windows/PasteMenu.def', 'user32.lib', 'uuid.lib')
+    (a.output / 'installed-digests.h').write_text(
+        '#pragma once\ninline constexpr struct { const wchar_t* path; const char* sha256; } installed_digests[] = {\n' +
+        ''.join('    {L' + json.dumps(name.replace('/', '\\')) + ', "' + digest(payload / name) + '"},\n'
+                for name in files) + '};\n')
     symbol_records.append({'image': 'OinkPasteMenu.dll', **image_identity(payload / 'OinkPasteMenu.dll'),
         'pdb': 'OinkPasteMenu.pdb', 'pdb_sha256': digest(symbols / 'OinkPasteMenu.pdb')})
     if has_worker:
@@ -274,10 +285,26 @@ def main():
             if not dependencies or any(re.match(forbidden, name, re.IGNORECASE) for name in dependencies):
                 raise RuntimeError('Unexpected external CRT dependency in ' + b[role])
             (a.output / (b[role] + '-dependencies.txt')).write_text(imports)
-    run('cl.exe', '/nologo', '/LD', '/Z7', '/experimental:deterministic', f'/pathmap:{ROOT}=oink', f'/pathmap:{a.output}=oink/generated', '/EHsc', '/std:c++17', '/W4', '/WX', '/MT',
+    resume_image = a.output / 'UninstallResume.exe'
+    run('cl.exe', '/nologo', '/Z7', '/experimental:deterministic', f'/pathmap:{ROOT}=oink',
+        '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', '/DUNICODE', '/D_UNICODE',
+        ROOT / 'packaging/windows/UninstallResume.cpp', f'/Fo{a.output}/UninstallResume.obj', '/link',
+        f'/OUT:{resume_image}', 'advapi32.lib', 'shell32.lib', 'ole32.lib', 'uuid.lib')
+    manual_image = a.output / 'ManualRecovery.exe'
+    run('cl.exe', '/nologo', '/Z7', '/experimental:deterministic', f'/pathmap:{ROOT}=oink',
+        '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', '/DUNICODE', '/D_UNICODE', f'/I{a.output}',
+        ROOT / 'packaging/windows/ManualRecovery.cpp', f'/Fo{a.output}/ManualRecovery.obj', '/link',
+        f'/OUT:{manual_image}', 'advapi32.lib', 'shell32.lib', 'ole32.lib', 'uuid.lib', 'bcrypt.lib', 'msi.lib')
+    resume_resource = a.output / 'UninstallResume.rc'
+    resume_resource.write_text(f'381 RCDATA {json.dumps(str(resume_image.resolve()))}\n'
+                               f'382 RCDATA {json.dumps(str(manual_image.resolve()))}\n')
+    resume_res = a.output / 'UninstallResume.res'
+    run('rc.exe', '/nologo', f'/fo{resume_res}', resume_resource)
+    run('cl.exe', '/nologo', '/LD', '/Z7', '/experimental:deterministic', f'/pathmap:{ROOT}=oink', f'/pathmap:{a.output}=oink/generated', '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', '/utf-8',
         '/DUNICODE', '/D_UNICODE', f'/I{a.output}', f'/I{ROOT}/crates/oink-credential-provider', ROOT / 'packaging/windows/InstallerCA.cpp',
-        ROOT / 'crates/oink-winsvc/native/unlock.cpp', f'/Fo{a.output}/', '/link', '/DEBUG:FULL', f'/PDB:{symbols}/InstallerCA.pdb', '/PDBALTPATH:%_PDB%', f'/OUT:{a.output}/InstallerCA.dll', f'/IMPLIB:{a.output}/InstallerCA.lib',
-        'crypt32.lib', 'wtsapi32.lib', 'oleaut32.lib', 'msi.lib', 'advapi32.lib', 'shell32.lib', 'ole32.lib', 'bcrypt.lib', 'user32.lib', 'userenv.lib')
+        resume_res, f'/Fo{a.output}/', '/link', '/DEBUG:FULL', f'/PDB:{symbols}/InstallerCA.pdb', '/PDBALTPATH:%_PDB%',
+        f'/OUT:{a.output}/InstallerCA.dll', f'/IMPLIB:{a.output}/InstallerCA.lib',
+        'uuid.lib', 'crypt32.lib', 'wtsapi32.lib', 'oleaut32.lib', 'msi.lib', 'advapi32.lib', 'shell32.lib', 'ole32.lib', 'bcrypt.lib', 'user32.lib', 'userenv.lib', 'xmllite.lib')
     ca_identity = image_identity(a.output / 'InstallerCA.dll')
     if pdb_identity(symbols / 'InstallerCA.pdb') != {key: ca_identity[key] for key in ('debug_id', 'debug_age')}:
         raise RuntimeError('Installer custom action PDB identity mismatch')
@@ -286,9 +313,10 @@ def main():
     (symbols / 'manifest.json').write_text(json.dumps({'source_tree_sha256': a.source_tree_sha256,
                                                      'images': symbol_records}, indent=2) + '\n')
     if a.run_native_tests:
-        for test in ('RecoveryTests', 'AuthorizationTests', 'QuiescenceTests', 'MaintenanceCleanupTests', 'CloudFilesCleanupTests', 'FinishInstallTests', 'GracefulStopTests', 'RelaunchTests', 'UserDataCleanupTests', 'EmbeddedPowerShellTests', 'MicrophoneRestartTests'):
-            run('cl.exe', '/nologo', '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', ROOT / f'packaging/windows/{test}.cpp',
-                f'/Fo{a.output}/{test}.obj', f'/Fe{a.output}/{test}.exe', 'advapi32.lib', 'user32.lib')
+        for test in ('RecoveryTests', 'AuthorizationTests', 'QuiescenceTests', 'MaintenanceCleanupTests', 'CloudFilesCleanupTests', 'FinishInstallTests', 'GracefulStopTests', 'RelaunchTests', 'UserDataCleanupTests', 'EmbeddedPowerShellTests', 'MicrophoneRestartTests', 'ManualRecoveryTests'):
+            extra_libs = ('ole32.lib', 'oleaut32.lib', 'uuid.lib') if test == 'RecoveryTests' else ()
+            run('cl.exe', '/nologo', '/EHsc', '/std:c++17', '/W4', '/WX', '/MT', '/utf-8', ROOT / f'packaging/windows/{test}.cpp',
+                f'/Fo{a.output}/{test}.obj', f'/Fe{a.output}/{test}.exe', 'advapi32.lib', 'user32.lib', *extra_libs)
             run(a.output / f'{test}.exe')
         run('powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ROOT / 'packaging/windows/MicrophoneTests.ps1')
         run('powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ROOT / 'packaging/windows/VerifyPeTests.ps1')

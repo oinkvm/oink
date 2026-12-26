@@ -20,6 +20,10 @@ struct Displays {
     disabled: Mutex<Vec<String>>,
     #[cfg(windows)]
     returned: Mutex<Vec<String>>,
+    #[cfg(windows)]
+    fallback: Mutex<Vec<String>>,
+    #[cfg(windows)]
+    unplug_during_apply: std::sync::atomic::AtomicBool,
     state: Mutex<NativeConfiguration>,
     calls: AtomicUsize,
     reads: AtomicUsize,
@@ -36,6 +40,10 @@ impl Displays {
             disabled: Mutex::new(Vec::new()),
             #[cfg(windows)]
             returned: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            fallback: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            unplug_during_apply: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(NativeConfiguration {
                 displays: vec![
                     NativeDisplay {
@@ -88,7 +96,7 @@ impl DisplayBackend for Displays {
             .collect())
     }
     fn active_displays(&self) -> std::result::Result<Vec<DisplayInfo>, DisplayError> {
-        let disabled = lock(&self.disabled);
+        let disabled = lock(&self.disabled).clone();
         Ok(self
             .displays()?
             .into_iter()
@@ -144,6 +152,8 @@ impl DisplayBackend for Displays {
             self.calls.fetch_add(1, Ordering::SeqCst);
         }
         *state = next;
+        lock(&self.returned).retain(|key| !next_hidden.contains(key));
+        lock(&self.fallback).retain(|key| !next_hidden.contains(key));
         *hidden = next_hidden;
         Ok(state.clone())
     }
@@ -153,8 +163,17 @@ impl DisplayBackend for Displays {
         Ok(())
     }
     #[cfg(windows)]
-    fn reconnected_displays(&self) -> std::result::Result<Vec<String>, DisplayError> {
-        Ok(lock(&self.returned).clone())
+    fn observe_reconnections(&self) -> std::result::Result<oink_display::DisplayReconnections, DisplayError> {
+        let active = lock(&self.state)
+            .displays
+            .iter()
+            .map(|d| d.key.clone())
+            .collect::<Vec<_>>();
+        Ok(oink_display::DisplayReconnections::observe(
+            &active,
+            &lock(&self.returned),
+            &mut lock(&self.fallback),
+        ))
     }
     #[cfg(windows)]
     fn acknowledge_reconnected(&self, keys: &[String]) -> std::result::Result<(), DisplayError> {
@@ -168,6 +187,10 @@ impl DisplayBackend for Displays {
         origins: &[NativeOrigin],
     ) -> std::result::Result<NativeConfiguration, DisplayError> {
         let mut state = lock(&self.state);
+        #[cfg(windows)]
+        if self.unplug_during_apply.swap(false, Ordering::SeqCst) {
+            state.displays.retain(|d| d.primary);
+        }
         if &*state != expected {
             return Err(DisplayError::Arrangement(
                 oink_display::arrangement::ArrangementError::Changed,
@@ -840,6 +863,7 @@ fn native_owner_fences_mode_changes_and_status_queries_never_repeat_a_write() {
             .unwrap();
         assert_eq!(result, first);
         assert_eq!(displays.calls.load(Ordering::SeqCst), 1);
+        let target = query(&node).await.snapshot.unwrap().native[0].clone();
         let changed = node
             .make_arrangement_request("mode-race", node.id().into(), Some(&target), &[])
             .unwrap();
@@ -879,6 +903,75 @@ fn native_owner_fences_mode_changes_and_status_queries_never_repeat_a_write() {
         assert_eq!(rejected.outcome(), Ok(super::native::FAILED));
         assert_eq!(displays.calls.load(Ordering::SeqCst), 1);
         restarted.shutdown().await;
+    });
+}
+
+#[test]
+fn load_plan_cannot_borrow_a_newer_native_token_before_dispatch() {
+    crate::test_watchdog::run(module_path!(), "native change before dispatch", Some(6), async {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let displays = Displays::new();
+        let a = start(dirs[0].path(), Displays::new()).await;
+        let b = start(dirs[1].path(), displays.clone()).await;
+        let default = query(&b).await.active_profile_id.unwrap();
+        common::pair(&a, &b).await;
+        common::profile_handoff(&[&a, &b], &default).await;
+        let peer = b.id().into();
+        enable(&a, peer, "enable-owner").await;
+        common::converge(&[&a, &b], "owner ready for a native plan", || {
+            a.observe_profiles()
+                .is_ok_and(|o| o.devices.iter().any(|d| d.device == peer && d.can_edit_screens))
+        })
+        .await;
+        let state = query(&a).await;
+        let before = state.snapshot.unwrap();
+        let mut saved = before.clone();
+        let desktop = saved.native.iter_mut().find(|n| n.device == peer).unwrap();
+        desktop.token.clear();
+        desktop
+            .screens
+            .iter_mut()
+            .find(|s| s.screen.display == "second")
+            .unwrap()
+            .origin = Point::new(-100., 0.);
+        let plan = model::restore(&saved, &before, &state.devices).unwrap();
+        assert!(plan.native_devices.contains(&peer));
+        let target = plan.snapshot.native.iter().find(|n| n.device == peer).unwrap();
+        assert_eq!(target.token, model::hash(&*lock(&displays.state)));
+
+        // While the plan waits for dispatch, the owner moves its second
+        // screen below the primary and the requester receives the new Facts.
+        let below = Rect::new(0., 100., 100., 100.);
+        lock(&displays.state).displays[1].bounds = below;
+        let n = b.clone();
+        let observed = displays.displays().unwrap();
+        let latest = tokio::task::spawn_blocking(move || {
+            n.link_config().unwrap().initialize_displays(observed).unwrap();
+            n.refresh_native_arrangement().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_ne!(latest.token, target.token);
+        common::converge(&[&a, &b], "requester sees the new desktop", || {
+            a.device_facts(b.id())
+                .and_then(|f| f.native_arrangement_token().ok().flatten())
+                .is_some_and(|t| t.0 == latest.token)
+        })
+        .await;
+        let request = a
+            .make_arrangement_request("delayed-load", peer, Some(target), &[])
+            .unwrap();
+        let sender = a.clone();
+        let reply = tokio::task::spawn_blocking(move || sender.request_arrangement(peer, request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.outcome(), Ok(super::native::FAILED));
+        assert_eq!(reply.error().unwrap().unwrap().0, "native_changed");
+        assert_eq!(displays.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(lock(&displays.state).displays[1].bounds, below);
+        a.shutdown().await;
+        b.shutdown().await;
     });
 }
 
@@ -1022,6 +1115,111 @@ fn reset_and_visibility_patches_preserve_history_without_native_writes() {
         assert_eq!(displays.calls.load(Ordering::SeqCst), 0);
         assert_eq!(replayed.state.snapshot.unwrap().placements[0].origin.x, -50.0);
         node.shutdown().await;
+    });
+}
+
+#[test]
+fn pending_arrangement_waits_for_offline_member_but_finishes_after_removal() {
+    crate::test_watchdog::run(module_path!(), "pending owner removal", Some(4), async {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let a = start(dirs[0].path(), Displays::new()).await;
+        let b = start(dirs[1].path(), Displays::new()).await;
+        let default = query(&b).await.active_profile_id.unwrap();
+        common::pair(&a, &b).await;
+        common::profile_handoff(&[&a, &b], &default).await;
+        let group = a.group_id().unwrap();
+        let peer = b.id();
+        let before = query(&a).await.snapshot.unwrap();
+        let mut bit = before
+            .disabled
+            .iter()
+            .find(|bit| bit.screen.device.0 == peer)
+            .unwrap()
+            .clone();
+        bit.disabled = !bit.disabled;
+        let id = "lost-owner-reply";
+        let request = a.make_arrangement_request(id, peer.into(), None, &[bit]).unwrap();
+        // Deliver to the owner but lose the reply before the requester sees it.
+        let owner = b.clone();
+        let sender = a.id();
+        let sent = request.clone();
+        let reply = tokio::task::spawn_blocking(move || owner.owner_arrangement(sender.into(), sent))
+            .await
+            .unwrap();
+        assert_eq!(reply.outcome(), Ok(super::native::APPLIED));
+        b.shutdown().await;
+        common::until("arrangement owner disconnected", || {
+            a.link_config()
+                .unwrap()
+                .members()
+                .members
+                .iter()
+                .any(|m| m.device == peer && !m.online)
+        })
+        .await;
+        {
+            let mut data = lock(&a.inner.profiles.data);
+            data.operations.push_back(LayoutOperation {
+                id: id.into(),
+                kind: OperationKind::Load,
+                status: OperationStatus::OutcomeUnknown,
+                before,
+                after: None,
+                native_restore_devices: Vec::new(),
+                adjustments: Vec::new(),
+                owners: vec![OwnerProgress {
+                    device: peer.into(),
+                    phase: OwnerPhase::Unknown,
+                    error: None,
+                }],
+                history_required: false,
+                manual_save: None,
+                error: None,
+            });
+            data.unknown.insert(id.into(), vec![(peer.into(), request)]);
+        }
+        a.persist_profile_operations().unwrap();
+        let poll = || Request::LayoutProfileOperation(OperationRequest { request_id: id.into() });
+        let offline: OperationQuery = call(&a, poll()).await;
+        assert_eq!(offline.operation.status, OperationStatus::OutcomeUnknown);
+        assert!(!offline.state.create_enabled);
+        assert_eq!(
+            super::store::load_operations(dirs[0].path(), group.into())
+                .unwrap()
+                .unknown
+                .len(),
+            1
+        );
+
+        let config = a.link_config().unwrap();
+        tokio::task::spawn_blocking(move || config.remove_member(peer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.group_id(), Some(group));
+        assert!(!a.group_members().contains(&peer));
+        let _: OperationQuery = call(&a, poll()).await;
+        common::converge(&[&a], "removed owner no longer blocks edits", || {
+            a.profile_snapshot().is_ok_and(|s| s.create_enabled)
+        })
+        .await;
+        let resolved = query(&a).await.operation.unwrap();
+        assert_eq!(resolved.status, OperationStatus::Partial);
+        assert_eq!(resolved.owners[0].phase, OwnerPhase::Failed);
+        assert_eq!(resolved.owners[0].error.as_ref().unwrap().code, ErrorCode::NotMember);
+        assert!(resolved.history_required);
+        a.shutdown().await;
+        assert!(
+            super::store::load_operations(dirs[0].path(), group.into())
+                .unwrap()
+                .unknown
+                .is_empty()
+        );
+        let restarted = start(dirs[0].path(), Displays::new()).await;
+        let state = query(&restarted).await;
+        assert!(state.create_enabled);
+        assert_eq!(state.operation.unwrap(), resolved);
+        restarted.shutdown().await;
     });
 }
 
@@ -1225,6 +1423,62 @@ fn owner_screen_sharing_is_a_saveable_replayable_arrangement_edit() {
 }
 
 #[test]
+fn concurrent_layout_winner_satisfies_the_other_writers_catalog() {
+    use crate::config_module::group_store;
+    use oink_protocol::v1::{dto::LayoutSource, layout, retained, schema::WireValue};
+
+    crate::test_watchdog::run(module_path!(), "concurrent layout catalog", Some(4), async {
+        let dir = tempfile::tempdir().unwrap();
+        let node = start(dir.path(), Displays::new()).await;
+        let initial = query(&node).await;
+        let register = || {
+            group_store::load(&dir.path().join(group_store::STATE_FILE), node.id())
+                .unwrap()
+                .unwrap()
+                .layout_register()
+                .unwrap()
+        };
+        let base = register();
+        let peer = oink_network::wire_identity::device(oink_foundation::DeviceId([u8::MAX; 32]));
+        let remote = layout::edit_register(&base, &base.version().unwrap(), peer, |raw| {
+            raw.insert(2, LayoutSource::Manual.write());
+            Ok(())
+        })
+        .unwrap();
+        // Model the dependency left by an accepted catalog before either
+        // concurrent layout has reached the local projection.
+        lock(&node.inner.profiles.data).pending_layout = Some(remote.version().unwrap());
+        let waiting = query(&node).await;
+        assert_eq!(waiting.readiness, Readiness::Syncing);
+        assert!(!waiting.create_enabled);
+
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || {
+            n.link_config().unwrap().edit_layout(
+                Box::new(|layout| {
+                    for screen in &mut layout.screens {
+                        screen.rect.x += 300.0;
+                    }
+                }),
+                LayoutSource::Manual,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let local = register();
+        assert_eq!(local.version().unwrap().counter(), remote.version().unwrap().counter());
+        assert_eq!(retained::merge_register(&local, &remote).unwrap(), local);
+        assert_eq!(retained::merge_register(&remote, &local).unwrap(), local);
+        let ready = query(&node).await;
+        assert_eq!(ready.readiness, Readiness::Ready);
+        assert!(ready.create_enabled);
+        assert_eq!(ready.catalog_token, initial.catalog_token);
+        node.shutdown().await;
+    });
+}
+
+#[test]
 fn redo_020_manual_commit_autosaves_without_saving_automatic_geometry() {
     crate::test_watchdog::run(module_path!(), "manual autosave", Some(4), async {
         let dir = tempfile::tempdir().unwrap();
@@ -1385,10 +1639,33 @@ fn redo_020_crash_after_manual_layout_recovers_autosave_once() {
         let first = lock(&node.inner.profiles.data).catalog.clone().unwrap();
         assert_eq!(first.active().content.placements, intended.placements);
         node.shutdown().await;
+        let receipts = super::store::load_operations(dir.path(), first.group).unwrap();
+        assert!(
+            receipts
+                .operations
+                .back()
+                .unwrap()
+                .manual_save
+                .as_ref()
+                .unwrap()
+                .applied
+        );
+        // A harmless trailing newline distinguishes untouched bytes from an
+        // equivalent JSON envelope re-encoded on the next clean startup.
+        let path = std::fs::read_dir(dir.path().join("layout-profiles-v2"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
         let node = start(dir.path(), displays).await;
-        let _ = query(&node).await;
+        assert_eq!(query(&node).await.operation.as_ref(), receipts.operations.back());
         assert_eq!(lock(&node.inner.profiles.data).catalog.as_ref().unwrap(), &first);
         node.shutdown().await;
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     });
 }
 
@@ -1566,6 +1843,7 @@ fn empty_singleton_joins_three_device_group_without_losing_saved_default_over_lo
                 disabled: vec![],
                 native: vec![],
                 screen_shared: vec![],
+                corner_blocks: vec![],
                 topology: Default::default(),
                 active_profile_id: String::new(),
             };
@@ -1878,26 +2156,8 @@ async fn pairing_visibility_matrix(source_count: usize, target_count: usize) {
             &format!("visibility {source_count}+{target_count} selection {selection} merged layout"),
         )
         .await;
-        // The completed handoff may perform a later global edit while adding
-        // the second singleton. Use the final register writer to identify the
-        // authoritative visibility snapshot for this convergence assertion.
-        let writer = nodes[0]
-            .link_config()
-            .unwrap()
-            .applied()
-            .version
-            .writer()
-            .unwrap()
-            .ordering_key()
-            .unwrap();
-        let source_key = oink_network::wire_identity::device(nodes[0].id())
-            .ordering_key()
-            .unwrap();
-        let winner = if writer == source_key {
-            &before_source
-        } else {
-            &before_target
-        };
+        // Joining a group must retain the visibility of both sides, regardless
+        // of who wrote the resulting shared layout.
         for after in after_layouts {
             for before in before_source
                 .geometry
@@ -1906,16 +2166,7 @@ async fn pairing_visibility_matrix(source_count: usize, target_count: usize) {
                 .chain(&before_target.geometry.screens)
             {
                 let screen = after.geometry.screens.iter().find(|s| s.key == before.key).unwrap();
-                let expected_hidden = winner
-                    .geometry
-                    .screens
-                    .iter()
-                    .find(|candidate| candidate.key == before.key)
-                    .is_some_and(|candidate| candidate.hidden);
-                assert_eq!(
-                    screen.hidden, expected_hidden,
-                    "pairing did not apply the global visibility winner"
-                );
+                assert_eq!(screen.hidden, before.hidden, "pairing changed screen visibility");
                 assert_eq!(screen.device_disabled, before.device_disabled);
                 assert!(screen.online);
             }
@@ -2176,6 +2427,12 @@ async fn offline_acceptor_scenario(recover_projection: bool) {
     let result = super::store::load(dirs[1].path(), group).unwrap().unwrap();
     assert!(!result.profiles.iter().any(|p| p.id == source_default));
     assert_eq!(result.active_profile_id, target_default);
+    let binding = super::join::read(dirs[1].path(), &id).unwrap().unwrap();
+    assert_eq!(binding.projected_origins.len(), 2);
+    for p in &result.active().content.placements {
+        let origin = binding.projected_origins[&p.device];
+        assert!(model::close(p.origin.x, origin.x) && model::close(p.origin.y, origin.y));
+    }
     assert!(a.pending_profile_joins(b.id()).unwrap().is_empty());
     assert!(
         super::join::read(dirs[0].path(), &id)
@@ -2464,6 +2721,22 @@ fn catalog_publication_cannot_be_overwritten_by_snapshot_initialization() {
             let next = old
                 .rename(node.id().into(), &old.active_profile_id, "Arrived catalog")
                 .unwrap();
+            // Force a recovery write. A clean initialization no longer writes.
+            let before = query(&node).await.snapshot.unwrap();
+            lock(&node.inner.profiles.data).operations.push_back(LayoutOperation {
+                id: "interrupted-load".into(),
+                kind: OperationKind::Load,
+                status: OperationStatus::Running,
+                before,
+                after: None,
+                native_restore_devices: Vec::new(),
+                adjustments: Vec::new(),
+                owners: Vec::new(),
+                history_required: false,
+                manual_save: None,
+                error: None,
+            });
+            node.persist_profile_operations().unwrap();
             let loaded = Arc::new(std::sync::Barrier::new(2));
             let resume = Arc::new(std::sync::Barrier::new(2));
             *lock(&node.inner.profiles.pause_snapshot_init) = Some((loaded.clone(), resume.clone()));
@@ -2489,6 +2762,8 @@ fn catalog_publication_cannot_be_overwritten_by_snapshot_initialization() {
                 super::store::load(dir.path(), next.group).unwrap().as_ref(),
                 Some(&next)
             );
+            let receipts = super::store::load_operations(dir.path(), next.group).unwrap();
+            assert_eq!(receipts.operations.back().unwrap().status, OperationStatus::Failed);
             node.shutdown().await;
         },
     );
@@ -3261,6 +3536,350 @@ fn offline_device_hide_is_shared_layout_and_survives_reconnect() {
 
 #[cfg(windows)]
 #[test]
+fn incomplete_layout_does_not_reactivate_a_disabled_target() {
+    crate::test_watchdog::run(module_path!(), "partial Windows visibility", Some(4), async {
+        let dir = tempfile::tempdir().unwrap();
+        let displays = Displays::new();
+        displays.visibility.store(true, Ordering::SeqCst);
+        let node = start(dir.path(), displays.clone()).await;
+        enable(&node, node.id().into(), "sync").await;
+        enable_hidden_policy(&node, "policy").await;
+        let _: serde_json::Value = call(
+            &node,
+            Request::SetScreenHidden {
+                screen: crate::api::ScreenKey {
+                    device: node.id().into(),
+                    display: "second".into(),
+                },
+                hidden: true,
+            },
+        )
+        .await;
+        let mut partial = node.layout().0;
+        let second = partial.screens.iter_mut().find(|s| s.id.display == "second").unwrap();
+        second.screen_visibility_known = false;
+        second.screen_hidden = false;
+        second.device_visibility_known = false;
+        node.apply_global_layout_visibility(&partial).unwrap();
+        assert_eq!(*lock(&displays.disabled), vec!["second"]);
+        partial.screens.retain(|s| s.id.display != "second");
+        node.apply_global_layout_visibility(&partial).unwrap();
+        assert_eq!(*lock(&displays.disabled), vec!["second"]);
+        assert_eq!(displays.calls.load(Ordering::SeqCst), 1);
+        node.shutdown().await;
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_waits_for_native_size_after_both_screens_return() {
+    crate::test_watchdog::run(module_path!(), "Windows staged mode", Some(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let displays = Displays::new();
+        let mut original = lock(&displays.state).clone();
+        original.displays[0].bounds = Rect::new(0., 0., 3840., 2160.);
+        original.displays[1].bounds = Rect::new(3840., 1071., 3840., 2160.);
+        *lock(&displays.state) = original.clone();
+        let node = start(dir.path(), displays.clone()).await;
+        common::until("display observer ready", || {
+            node.inner.platform_ready.load(Ordering::Acquire)
+        })
+        .await;
+        enable(&node, node.id().into(), "allow-mode-wake").await;
+        let baseline = node.layout().0;
+        let mut aligned = original.clone();
+        aligned.displays[1].bounds.y = 0.;
+        let mut survivor = aligned.clone();
+        survivor.displays.remove(0);
+        survivor.displays[0].bounds.x = 0.;
+        survivor.displays[0].primary = true;
+
+        let n = node.clone();
+        let d = displays.clone();
+        tokio::task::spawn_blocking(move || {
+            let config = n.link_config().unwrap();
+            let observe = |native: &NativeConfiguration| {
+                let _gate = lock(&n.inner.profiles.native.observation_gate);
+                *lock(&d.state) = native.clone();
+                let actual = n.windows_wake_displays(d.displays().unwrap()).unwrap();
+                config.initialize_displays(actual).unwrap();
+                n.layout().0
+            };
+            let mut writes = d.calls.load(Ordering::SeqCst);
+            for (index, w, h) in [(0, 1920., 1080.), (1, 2560., 1440.), (0, 2160., 3840.)] {
+                observe(&survivor);
+                let mut low = aligned.clone();
+                low.displays[index].bounds.w = w;
+                low.displays[index].bounds.h = h;
+                low.displays[1].bounds.x = low.displays[0].bounds.w;
+                for _ in 0..2 {
+                    let temporary = observe(&low);
+                    for screen in &temporary.screens {
+                        assert_eq!(
+                            screen.local,
+                            low.displays.iter().find(|d| d.key == screen.id.display).unwrap().bounds
+                        );
+                    }
+                    assert_eq!(d.calls.load(Ordering::SeqCst), writes);
+                }
+                let restored = observe(&aligned);
+                writes += 1;
+                assert_eq!(*lock(&d.state), original);
+                assert_eq!(d.calls.load(Ordering::SeqCst), writes);
+                for screen in &baseline.screens {
+                    assert_eq!(restored.screen(&screen.id), Some(screen));
+                }
+                observe(&original);
+                assert_eq!(d.calls.load(Ordering::SeqCst), writes);
+            }
+
+            // A canvas edit after the temporary mode was published must
+            // invalidate the plan before the next OS write, not only on import.
+            observe(&survivor);
+            let mut low = aligned.clone();
+            low.displays[1].bounds.w = 1920.;
+            observe(&low);
+            let id = n.id();
+            config
+                .edit_layout(
+                    Box::new(move |l| {
+                        l.place_device(id, Point::new(3., 4.), 0.002, true);
+                    }),
+                    oink_protocol::v1::dto::LayoutSource::Manual,
+                )
+                .unwrap();
+            let edited = observe(&aligned);
+            assert_eq!(edited.device_transform(id).unwrap().0, Point::new(3., 4.));
+            assert_eq!(d.calls.load(Ordering::SeqCst), writes);
+        })
+        .await
+        .unwrap();
+        node.shutdown().await;
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_power_cycle_preserves_the_last_screen_move() {
+    crate::test_watchdog::run(module_path!(), "Windows native wake", Some(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let displays = Displays::new();
+        {
+            let mut state = lock(&displays.state);
+            state.displays[0].bounds = Rect::new(0., 0., 3840., 2160.);
+            state.displays[1].bounds = Rect::new(3840., 0., 3840., 2160.);
+        }
+        let node = start(dir.path(), displays.clone()).await;
+        common::until("display observer ready", || {
+            node.inner.platform_ready.load(Ordering::Acquire)
+        })
+        .await;
+        enable(&node, node.id().into(), "allow-arranging").await;
+        let aligned = lock(&displays.state).clone();
+        let mut moved = query(&node).await.snapshot.unwrap().native[0].clone();
+        moved
+            .screens
+            .iter_mut()
+            .find(|s| s.screen.display == "second")
+            .unwrap()
+            .origin
+            .y = 1071.;
+        let request = node
+            .make_arrangement_request("move-down", node.id().into(), Some(&moved), &[])
+            .unwrap();
+        let n = node.clone();
+        let reply = tokio::task::spawn_blocking(move || n.owner_arrangement(n.id().into(), request))
+            .await
+            .unwrap();
+        assert_eq!(reply.outcome(), Ok(super::native::APPLIED));
+        let before = node.layout().0;
+        let expected = lock(&displays.state).clone();
+        assert_eq!(expected.displays[1].bounds.y, 1071.);
+        let mut secondary = aligned.displays[1].clone();
+        secondary.bounds.x = 0.;
+        secondary.primary = true;
+        let main = aligned.displays[0].clone();
+        let mut other_primary = main.clone();
+        other_primary.primary = false;
+        other_primary.bounds.x = -3840.;
+        let mut writes = displays.calls.load(Ordering::SeqCst);
+        for steps in [
+            vec![vec![secondary.clone()]],
+            vec![vec![main.clone()]],
+            vec![vec![], vec![secondary.clone()]],
+            vec![vec![secondary.clone()], vec![], vec![main.clone()]],
+            vec![vec![main.clone()], vec![], vec![secondary.clone()]],
+            vec![vec![secondary.clone()], vec![other_primary, secondary.clone()]],
+        ] {
+            for screens in steps {
+                lock(&displays.state).displays = screens;
+                let n = node.clone();
+                let backend = displays.clone();
+                tokio::task::spawn_blocking(move || {
+                    n.link_config()
+                        .unwrap()
+                        .initialize_displays(backend.displays().unwrap())
+                        .unwrap();
+                })
+                .await
+                .unwrap();
+            }
+            *lock(&displays.state) = aligned.clone();
+            displays.changed();
+            common::until("original primary returned", || {
+                let layout = node.layout().0;
+                layout.screens.len() == 2 && layout.screens.iter().any(|s| s.id.display == "main" && s.primary)
+            })
+            .await;
+            writes += 1;
+            assert_eq!(displays.calls.load(Ordering::SeqCst), writes);
+            assert_eq!(*lock(&displays.state), expected);
+            let after = node.layout().0;
+            for s in &before.screens {
+                assert_eq!(after.screen(&s.id), Some(s));
+            }
+        }
+        // The target was validated while both screens existed. A path
+        // disappears before the OS can apply it. A failed receipt stays failed
+        // and no requested coordinates appear in the partial layout.
+        let mut moved = query(&node).await.snapshot.unwrap().native[0].clone();
+        moved
+            .screens
+            .iter_mut()
+            .find(|s| s.screen.display == "second")
+            .unwrap()
+            .origin
+            .y = -836.;
+        let request = node
+            .make_arrangement_request("interrupted-move", node.id().into(), Some(&moved), &[])
+            .unwrap();
+        displays.unplug_during_apply.store(true, Ordering::SeqCst);
+        let n = node.clone();
+        let reply = tokio::task::spawn_blocking(move || n.owner_arrangement(n.id().into(), request))
+            .await
+            .unwrap();
+        assert_eq!(reply.outcome(), Ok(super::native::FAILED));
+        assert_eq!(node.layout().0.screens.len(), 1);
+        *lock(&displays.state) = aligned.clone();
+        displays.changed();
+        common::until("interrupted move recovered", || node.layout().0.screens.len() == 2).await;
+        assert_eq!(lock(&displays.state).displays[1].bounds.y, -836.);
+        writes += 1;
+        assert_eq!(displays.calls.load(Ordering::SeqCst), writes);
+
+        // With permission off, the register must reflect the actual desktop.
+        let state = query(&node).await;
+        let owner = &state.devices[0];
+        let _: LayoutProfilesState = call(
+            &node,
+            Request::SetSyncSystemArrangement(SettingRequest {
+                request_id: "disallow-arranging".into(),
+                device: owner.device,
+                expected_preference_token: owner.preference_token.clone(),
+                enabled: false,
+            }),
+        )
+        .await;
+        lock(&displays.state).displays = vec![secondary];
+        displays.changed();
+        common::until("only secondary", || node.layout().0.screens.len() == 1).await;
+        *lock(&displays.state) = aligned;
+        displays.changed();
+        common::until("both back", || node.layout().0.screens.len() == 2).await;
+        let after = node.layout().0;
+        assert_eq!(after.device_transform(node.id()), before.device_transform(node.id()));
+        assert_eq!(
+            after.screens.iter().find(|s| s.id.display == "second").unwrap().local.y,
+            0.
+        );
+        assert_eq!(displays.calls.load(Ordering::SeqCst), writes);
+        node.shutdown().await;
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_sole_reactivation_keeps_the_hidden_preference_until_the_main_returns() {
+    crate::test_watchdog::run(module_path!(), "Windows fallback display", Some(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let displays = Displays::new();
+        displays.visibility.store(true, Ordering::SeqCst);
+        lock(&displays.state).displays[1].bounds.y = 30.;
+        let mut node = start(dir.path(), displays.clone()).await;
+        enable(&node, node.id().into(), "sync").await;
+        enable_hidden_policy(&node, "policy").await;
+        let screen = crate::api::ScreenKey {
+            device: node.id().into(),
+            display: "second".into(),
+        };
+        let _: serde_json::Value = call(&node, Request::SetScreenHidden { screen, hidden: true }).await;
+        let full = lock(&displays.state).clone();
+        for round in 0..4 {
+            let disable_in_windows = round < 3;
+            if disable_in_windows {
+                assert_eq!(*lock(&displays.disabled), vec!["second"]);
+            } else {
+                set_hidden_policy(&node, false, "layout-only").await;
+                assert!(lock(&displays.disabled).is_empty());
+            }
+            let mut partial = full.clone();
+            partial.displays.retain(|d| d.key == "second");
+            partial.displays[0].primary = true;
+            partial.displays[0].bounds.x = 0.;
+            partial.displays[0].bounds.y = 0.;
+            *lock(&displays.state) = partial;
+            lock(&displays.disabled).clear();
+            if disable_in_windows {
+                *lock(&displays.returned) = vec!["second".into()];
+            }
+            for awake in [false, true] {
+                if awake {
+                    let mut aligned = full.clone();
+                    aligned.displays[1].bounds.y = 0.;
+                    *lock(&displays.state) = aligned;
+                }
+                let n = node.clone();
+                let backend = displays.clone();
+                tokio::task::spawn_blocking(move || {
+                    n.refresh_native_arrangement().unwrap();
+                    let config = n.link_config().unwrap();
+                    let observed = n.windows_wake_displays(backend.displays().unwrap()).unwrap();
+                    config.initialize_displays(observed).unwrap();
+                    let state = config.applied();
+                    assert!(
+                        state
+                            .layout
+                            .screens
+                            .iter()
+                            .find(|s| s.id.display == "second")
+                            .unwrap()
+                            .screen_hidden
+                    );
+                })
+                .await
+                .unwrap();
+                if round == 1 && !awake {
+                    node.shutdown().await;
+                    node = start(dir.path(), displays.clone()).await;
+                }
+                if awake {
+                    assert_eq!(*lock(&displays.state), full);
+                }
+                let active = displays.active_displays().unwrap();
+                if awake && !disable_in_windows {
+                    assert_eq!(active.len(), 2);
+                } else {
+                    assert_eq!(active.len(), 1);
+                    assert_eq!(active[0].key, if awake { "main" } else { "second" });
+                }
+            }
+        }
+        node.shutdown().await;
+    });
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_visibility_startup_and_external_unhide_are_one_shot() {
     crate::test_watchdog::run(module_path!(), "Windows target visibility", Some(12), async {
         let dir = tempfile::tempdir().unwrap();
@@ -3702,5 +4321,210 @@ fn retained_disabled_catalog_never_replaces_active_input_geometry() {
         }
         assert_eq!(node.layout().0.screens.len(), 2, "retained target remains editable");
         node.shutdown().await;
+    });
+}
+
+#[test]
+fn primary_sleep_survives_restart_without_rewriting_the_saved_profile() {
+    crate::test_watchdog::run(module_path!(), "sleeping primary restart", Some(4), async {
+        let dir = tempfile::tempdir().unwrap();
+        let displays = Displays::new();
+        let full = lock(&displays.state).clone();
+        let node = start(dir.path(), displays.clone()).await;
+        query(&node).await;
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || {
+            n.commit_manual_layout(|layout| {
+                layout.place_device(n.id(), Point::new(0.1, 0.2), 0.01, true);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let saved = lock(&node.inner.profiles.data).catalog.clone().unwrap();
+        assert!(saved.active().saved_topology.is_some());
+        let original = node.layout().0;
+        let mut partial = full.clone();
+        partial.displays.remove(0);
+        partial.displays[0].primary = true;
+        partial.displays[0].bounds.x = 0.;
+        *lock(&displays.state) = partial.clone();
+        displays.changed();
+        common::converge(&[&node], "only secondary remains at original canvas position", || {
+            let layout = node.layout().0;
+            layout.screens.len() == 1
+                && layout.screens[0].primary
+                && original
+                    .screen(&layout.screens[0].id)
+                    .is_some_and(|s| s.rect == layout.screens[0].rect)
+        })
+        .await;
+        assert_eq!(lock(&node.inner.profiles.data).catalog.as_ref(), Some(&saved));
+        node.shutdown().await;
+
+        let monitor = Displays::new();
+        *lock(&monitor.state) = partial;
+        let restarted = start(dir.path(), monitor.clone()).await;
+        query(&restarted).await;
+        assert_eq!(restarted.layout().0.screens.len(), 1);
+        let prior = restarted.link_config().unwrap().applied().version.counter().unwrap();
+        *lock(&monitor.state) = full;
+        monitor.changed();
+        common::converge(&[&restarted], "restored full desktop after restart", || {
+            let layout = restarted.layout().0;
+            original.screens.iter().all(|s| layout.screen(&s.id) == Some(s))
+                && restarted
+                    .observe_profiles()
+                    .is_ok_and(|o| o.physical_topology == saved.active().saved_topology)
+        })
+        .await;
+        for _ in 0..3 {
+            let n = restarted.clone();
+            tokio::task::spawn_blocking(move || n.refresh_layout_profiles())
+                .await
+                .unwrap();
+        }
+        assert_eq!(lock(&restarted.inner.profiles.data).catalog.as_ref(), Some(&saved));
+        assert_eq!(
+            restarted.link_config().unwrap().applied().version.counter().unwrap(),
+            prior + 1
+        );
+        assert_eq!(monitor.calls.load(Ordering::SeqCst), 0);
+        restarted.shutdown().await;
+    });
+}
+
+#[test]
+fn corner_block_reaches_peers_survives_hotplug_and_follows_the_selected_layout() {
+    crate::test_watchdog::run(module_path!(), "corner block sync", Some(6), async {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let da = Displays::new();
+        let a = start(dirs[0].path(), da.clone()).await;
+        let b = start(dirs[1].path(), Displays::new()).await;
+        let expected_default = query(&b).await.active_profile_id.unwrap();
+        common::pair(&a, &b).await;
+        common::profile_handoff(&[&a, &b], &expected_default).await;
+        let id = a.id();
+        let _: serde_json::Value = call(&a, Request::SetCornerBlock { percent: 20 }).await;
+        common::converge(&[&a, &b], "corner block published", || {
+            [&a, &b]
+                .into_iter()
+                .all(|n| n.link_config().unwrap().applied().layout.corner_block(id) == 20)
+        })
+        .await;
+        assert_eq!(b.link_config().unwrap().applied().layout.corner_block(b.id()), 0);
+
+        let removed = lock(&da.state).displays.pop().unwrap();
+        da.changed();
+        common::converge(&[&a, &b], "screen removed", || {
+            b.link_config().unwrap().applied().layout.screens.len() == 3
+        })
+        .await;
+        lock(&da.state).displays.push(removed);
+        da.changed();
+        common::converge(&[&a, &b], "screen returned", || {
+            let applied = b.link_config().unwrap().applied();
+            applied.layout.screens.len() == 4 && applied.layout.corner_block(id) == 20
+        })
+        .await;
+
+        let first = query(&a).await;
+        let created: LayoutProfilesState = call(
+            &a,
+            Request::CreateLayoutProfile(Create {
+                request_id: "corner-second".into(),
+                expected_token: first.token,
+                name: "Second".into(),
+            }),
+        )
+        .await;
+        let _: serde_json::Value = call(&a, Request::SetCornerBlock { percent: 0 }).await;
+        common::converge(&[&a, &b], "corner block cleared", || {
+            b.link_config().unwrap().applied().layout.corner_block(id) == 0
+        })
+        .await;
+        assert_ne!(created.active_profile_id, first.active_profile_id);
+        let state = query(&a).await;
+        let _: OperationReply = call(
+            &a,
+            Request::LoadLayoutProfile(Load {
+                request_id: "corner-first".into(),
+                expected_token: state.token,
+                profile_id: first.active_profile_id.unwrap(),
+            }),
+        )
+        .await;
+        common::converge(&[&a, &b], "first layout restores its corner block", || {
+            [&a, &b]
+                .into_iter()
+                .all(|n| n.link_config().unwrap().applied().layout.corner_block(id) == 20)
+        })
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
+    });
+}
+
+#[test]
+fn crossing_resistance_is_shared_and_follows_the_selected_layout() {
+    use crate::api::AgentApi;
+    use oink_display::layout::CrossingResistance::{self, High, Medium, Off};
+    fn level(node: &Node) -> CrossingResistance {
+        AgentApi::layout(node).unwrap().crossing_resistance
+    }
+    crate::test_watchdog::run(module_path!(), "crossing resistance sync", Some(6), async {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let a = start(dirs[0].path(), Displays::new()).await;
+        let b = start(dirs[1].path(), Displays::new()).await;
+        let expected_default = query(&b).await.active_profile_id.unwrap();
+        query(&a).await;
+        let _: serde_json::Value = call(&a, Request::SetCrossingResistance { level: Medium }).await;
+        let _: serde_json::Value = call(&b, Request::SetCrossingResistance { level: High }).await;
+        common::pair(&a, &b).await;
+        common::profile_handoff(&[&a, &b], &expected_default).await;
+        common::converge(&[&a, &b], "the accepting group's level", || {
+            level(&a) == High && level(&b) == High
+        })
+        .await;
+
+        let first = query(&a).await;
+        let _: LayoutProfilesState = call(
+            &a,
+            Request::CreateLayoutProfile(Create {
+                request_id: "resistance-second".into(),
+                expected_token: first.token,
+                name: "Second".into(),
+            }),
+        )
+        .await;
+        let _: serde_json::Value = call(&a, Request::SetCrossingResistance { level: Off }).await;
+        common::converge(&[&a, &b], "off reaches the peer", || level(&b) == Off).await;
+        let state = query(&a).await;
+        let _: OperationReply = call(
+            &a,
+            Request::LoadLayoutProfile(Load {
+                request_id: "resistance-first".into(),
+                expected_token: state.token,
+                profile_id: first.active_profile_id.unwrap(),
+            }),
+        )
+        .await;
+        common::converge(&[&a, &b], "first layout restores its level", || {
+            level(&a) == High && level(&b) == High
+        })
+        .await;
+
+        let leaving = a.clone();
+        tokio::task::spawn_blocking(move || leaving.leave_group())
+            .await
+            .unwrap()
+            .unwrap();
+        common::converge(&[&a, &b], "the group keeps its level without the leaver", || {
+            level(&a) == Off && level(&b) == High
+        })
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
     });
 }

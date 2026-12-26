@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <SecurityDescriptor>O:SYG:SYD:P(A;;GA;;;SY)</SecurityDescriptor>
+    <URI>\OinkDurableDefinitionProbe-0123456789abcdef0123456789abcdef</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="System">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>true</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+  </Settings>
+  <Triggers>
+    <BootTrigger>
+      <Delay>PT30S</Delay>
+    </BootTrigger>
+    <TimeTrigger>
+      <StartBoundary>2030-01-02T15:00:30+08:00</StartBoundary>
+      <Repetition>
+        <Interval>PT1M</Interval>
+      </Repetition>
+    </TimeTrigger>
+  </Triggers>
+  <Actions Context="System">
+    <Exec>
+      <Command>C:\Program Files\Oink\maintenance\transactions\0123456789abcdef0123456789abcdef\worker.exe</Command>
+      <Arguments>0123456789abcdef0123456789abcdef</Arguments>
+      <WorkingDirectory>C:\Program Files\Oink\maintenance\transactions\0123456789abcdef0123456789abcdef</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>

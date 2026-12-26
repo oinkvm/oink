@@ -269,3 +269,62 @@ fn catalog_paths_name_platform_epoch_architecture_and_channel() {
         "mac/v2/mac-2026-01/arm64/beta/manifest.json"
     );
 }
+
+#[test]
+fn manual_check_marker_keeps_the_legacy_capability_gate_and_decodes_only_on_request() {
+    let mut p = payload();
+    p["releases"][2]["minimumUpdaterSchema"] = json!(1003);
+    let c = check(&p).unwrap();
+    let quarantine = BTreeSet::new();
+    let mut s = selection(&quarantine);
+    // 0.3.6/7 compare the wire value directly to 3 for normal and critical.
+    let legacy = |installed| {
+        c.catalog()
+            .releases
+            .iter()
+            .filter(|r| r.build > installed && r.minimum_updater_schema <= 3)
+            .map(|r| r.build)
+            .max()
+    };
+    assert_eq!(legacy(305001), Some(306002));
+    assert_eq!(legacy(306002), None);
+    assert_eq!(c.plan(&s).unwrap().release.build, 306002);
+    s.installed_build = 306002;
+    assert_eq!(c.plan(&s), Err(Outcome::UpToDate));
+    s.check = Check::Manual;
+    s.skipped_build = Some(307001);
+    assert_eq!(c.plan(&s).unwrap().release.build, 307001);
+    for unsupported in [1000, 1004, 2003] {
+        p["releases"][2]["minimumUpdaterSchema"] = json!(unsupported);
+        assert_eq!(check(&p).unwrap().plan(&s), Err(Outcome::UpToDate));
+    }
+    p["releases"][2]["minimumUpdaterSchema"] = json!(1002);
+    p["releases"][2]["minimumOs"] = json!("10.0.99999");
+    assert_eq!(check(&p).unwrap().plan(&s), Err(Outcome::OsUnsupported));
+    s.check = Check::Automatic;
+    assert_eq!(check(&p).unwrap().plan(&s), Err(Outcome::UpToDate));
+    s.installed_build = 307001;
+    p["releases"][2] = release(308001, "stable");
+    assert_eq!(check(&p).unwrap().plan(&s).unwrap().release.build, 308001);
+}
+
+#[test]
+fn manual_check_visibility_precedes_critical_and_release_page_rules() {
+    for (name, kind) in [("critical", Kind::Critical), ("manual", Kind::Manual)] {
+        let mut p = payload();
+        p["releases"][2]["minimumUpdaterSchema"] = json!(1003);
+        p["rules"][0]["kind"] = json!(name);
+        let c = check(&p).unwrap();
+        let quarantine = BTreeSet::new();
+        let mut s = selection(&quarantine);
+        assert_eq!(c.plan(&s).unwrap().release.build, 306002);
+        s.check = Check::Manual;
+        let plan = c.plan(&s).unwrap();
+        assert_eq!((plan.release.build, plan.kind), (307001, kind));
+        let blocked = BTreeSet::from([307001]);
+        s.quarantine = &blocked;
+        assert_eq!(c.plan(&s).unwrap().release.build, 306002);
+        p["rules"][0]["target"] = json!(307001);
+        assert_eq!(check(&p).unwrap().plan(&selection(&quarantine)), Err(Outcome::UpToDate));
+    }
+}

@@ -18,14 +18,19 @@ fn device_game_observation(
     preference: oink_routing::GameMode,
     status: &crate::threads::input::InputStatus,
 ) -> dto::GameObservation {
-    // The routing status follows the group focus holder, including on sources.
-    // Facts describe this publisher only. A nonfocus owner's saved On remains
-    // enabled; Auto uses only this owner's current capture evidence. Capture
-    // evidence itself is focus-scoped to exclude our source-side cursor freeze.
+    // Capture evidence belongs to the current holder. The effective setting
+    // belongs to the publisher even while another device holds the pointer.
     let own = status.game_status.as_ref().filter(|game| game.holder == local);
-    let active = !status.paused && own.map_or(preference == oink_routing::GameMode::On, |game| game.active);
+    let mode = status.owner_game_mode.unwrap_or(preference);
+    let active = !status.paused && own.map_or(mode == oink_routing::GameMode::On, |game| game.active);
     let detected = own.is_some_and(|game| game.detected);
-    dto::GameObservation::from_raw([(1, active.write()), (2, detected.write())].into()).expect("typed game observation")
+    let mode = match mode {
+        oink_routing::GameMode::Auto => dto::GameMode::Auto,
+        oink_routing::GameMode::On => dto::GameMode::On,
+        oink_routing::GameMode::Off => dto::GameMode::Off,
+    };
+    dto::GameObservation::from_raw([(1, active.write()), (2, detected.write()), (3, mode.write())].into())
+        .expect("typed game observation")
 }
 
 impl Node {
@@ -277,6 +282,11 @@ mod game_observation_tests {
         }
         status.game_status.as_mut().unwrap().active = false;
         assert!(device_game_observation(local, GameMode::On, &status).active().unwrap());
+        status.owner_game_mode = Some(GameMode::Off);
+        let overridden = device_game_observation(local, GameMode::On, &status);
+        assert_eq!(overridden.mode().unwrap(), Some(dto::GameMode::Off));
+        assert!(!overridden.active().unwrap());
+        status.owner_game_mode = Some(GameMode::On);
         status.paused = true;
         assert!(!device_game_observation(local, GameMode::On, &status).active().unwrap());
     }
@@ -302,12 +312,13 @@ mod game_observation_tests {
         current.detected = false;
         let game = device_game_observation(local, GameMode::Auto, &status);
         assert!(!game.active().unwrap() && !game.detected().unwrap());
-        // An epoch-local hotkey override remains visible without changing the preference.
-        status.game_status.as_mut().unwrap().active = true;
-        assert!(
-            device_game_observation(local, GameMode::Auto, &status)
-                .active()
-                .unwrap()
-        );
+        // The menu follows a shortcut override without changing the saved preference.
+        status.owner_game_mode = Some(GameMode::On);
+        let current = status.game_status.as_mut().unwrap();
+        current.mode = GameMode::On;
+        current.active = true;
+        let game = device_game_observation(local, GameMode::Auto, &status);
+        assert_eq!(game.mode().unwrap(), Some(dto::GameMode::On));
+        assert!(game.active().unwrap());
     }
 }

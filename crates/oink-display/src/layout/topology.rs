@@ -6,7 +6,7 @@
 //! [`Topology::plane_gain`]（按屏增益 × 速度模式系数；物理模式、增益 1 时就是 1）。
 //! 换屏后剩余的位移按新屏的系数继续走。
 
-use super::portal::{EdgeInfo, Seg, Segment, SegmentKind, compute_side, edge};
+use super::portal::{EdgeInfo, Seg, Segment, SegmentKind, block_corners, compute_side, edge};
 use super::{
     EffectiveLayout, EffectiveScreen, EffectiveSettings, Layout, OwnerLayoutPreferences, ScreenId, ScreenPlacement,
     ScreenPos, Side,
@@ -136,17 +136,28 @@ impl Topology {
                             .filter(|f| f.gap <= eps)
                             .map(|_| 0.0)
                     });
+                    let (_, lo, hi) = edge(&rects[i], side);
+                    let percent = screens[i].corner_block;
+                    // A corner block only stops departures to another computer:
+                    // native seams below stay whole, and entries use the
+                    // neighbour's own edges.
+                    let leaving = |segment: Seg| {
+                        if percent == 0 {
+                            vec![segment]
+                        } else {
+                            block_corners(segment, super::open_edge(lo, hi, percent))
+                        }
+                    };
                     // Cross-computer wall/snap policy cannot extend a native OS seam.
                     segments
                         .into_iter()
                         .flat_map(|segment| {
                             let Some((target, _)) = segment.portal else {
-                                return vec![segment];
+                                return leaving(segment);
                             };
                             if screens[target].id.device != screens[i].id.device {
-                                return vec![segment];
+                                return leaving(segment);
                             }
-                            let (_, lo, hi) = edge(&rects[i], side);
                             let (_, blo, bhi) = edge(&rects[target], side.opposite());
                             let from = segment.from.max(lo.max(blo));
                             let to = segment.to.min(hi.min(bhi));
@@ -234,6 +245,26 @@ impl Topology {
     /// Hiding a screen does not require changing the device's focus holder.
     pub fn source_requires_target(&self, _device: DeviceId) -> bool {
         false
+    }
+    /// Whether a corner block stops a departure at `exit`, a point on this
+    /// screen's outline, when the pointer moves by `delta`. Portals already
+    /// exclude blocked stretches; physical gap travel leaves without a portal.
+    pub fn departure_blocked(&self, id: &ScreenId, exit: Point, delta: (f64, f64)) -> bool {
+        let Some(s) = self.screen(id).filter(|s| s.corner_block > 0) else {
+            return false;
+        };
+        Side::ALL.into_iter().any(|side| {
+            let (at, lo, hi) = edge(&s.rect, side);
+            let (across, along, outward) = match side {
+                Side::Left => (exit.x, exit.y, delta.0 < 0.0),
+                Side::Right => (exit.x, exit.y, delta.0 > 0.0),
+                Side::Top => (exit.y, exit.x, delta.1 < 0.0),
+                Side::Bottom => (exit.y, exit.x, delta.1 > 0.0),
+            };
+            outward
+                && (across - at).abs() <= EPS
+                && super::open_edge(lo, hi, s.corner_block).is_none_or(|(lo, hi)| along < lo || along > hi)
+        })
     }
     /// Stored anchor used only to choose a destination for an input source.
     pub fn source_origin(&self, device: DeviceId) -> Option<Point> {

@@ -64,7 +64,7 @@ impl Router {
             self.return_pointer_home();
             return Ok(());
         }
-        if self.holder != self.me() {
+        if self.holder != self.me() && !self.fresh_join {
             if !self.group_focus_status().participating {
                 return Err(FocusLockError::Unavailable);
             }
@@ -95,7 +95,7 @@ impl Router {
         {
             return Err(FocusLockError::Unavailable);
         }
-        if self.holder != self.me() {
+        if self.holder != self.me() && !self.fresh_join {
             if !self.group_focus_status().participating {
                 return Err(FocusLockError::Unavailable);
             }
@@ -110,6 +110,11 @@ impl Router {
             return Ok(());
         }
         if target == self.me() {
+            // This is a targeted move-and-pin request. A remote pin on the
+            // keyboard holder must not make the local pin look already set.
+            if self.fresh_join && self.holder != target {
+                self.suspend_focus_lock();
+            }
             self.change_focus_lock(Some(true));
             return Ok(());
         }
@@ -191,7 +196,6 @@ impl Router {
         };
         self.apply_focus_lock(state.clone());
         self.broadcast(Message::Control(ControlMsg::FocusLock { state }));
-        self.validate_focus_lock_layout();
     }
     /// Departure retires the active group pin without editing its owner's policy.
     /// An unlock tombstone travels before the focus claim, so old peers never
@@ -286,7 +290,7 @@ impl Router {
         // Every mouse on the focus device uses the same escape gate. A keyboard
         // transition invalidates readback and damping from any motion source.
         self.game.escape_cursor = None;
-        self.resistance = None;
+        self.forget_edge_pressure();
     }
     pub(super) fn pointer_lock_escape_held(&self) -> bool {
         self.local_lock_escape_held()
@@ -365,7 +369,7 @@ impl Router {
             } else {
                 self.peers.get(&holder).and_then(|peer| peer.session)
             };
-            if session != Some(state.session) || !self.scope_allows(Some(&state.scope), holder) {
+            if session != Some(state.session) || !self.can_follow(Some(&state.scope), holder) {
                 return;
             }
         }
@@ -395,11 +399,10 @@ impl Router {
                     && self.scope_allows(self.focus_scope.as_ref(), holder)
                     && self.holder != holder
                 {
-                    self.become_source(self.epoch, holder);
+                    self.follow_focus(self.epoch, holder);
                 }
             }
             self.validate_focus_lock_session();
-            self.validate_focus_lock_layout();
             if holder == self.me() && (self.paused || !self.capture_available) {
                 self.end_focus_lock();
             }
@@ -454,19 +457,6 @@ impl Router {
             self.peers.get(&state.holder).and_then(|p| p.session)
         };
         if session != Some(state.session) {
-            self.end_focus_lock();
-        }
-    }
-    pub(super) fn validate_focus_lock_layout(&mut self) {
-        if self.layout.source_requires_target(self.me()) {
-            self.set_owner_pointer_locked(false);
-        }
-        let Some(device) = self.locked_device() else {
-            return;
-        };
-        // Facts and layout travel independently. Missing geometry cannot tell
-        // us that a known physical display or the owner's valid lock is gone.
-        if self.layout.source_requires_target(device) {
             self.end_focus_lock();
         }
     }
@@ -1400,6 +1390,11 @@ mod tests {
                 }
             }
         }
+        // These cases model previously participating sources, including the
+        // third keyboard asking the current holder to initiate a hidden entry.
+        for router in &mut routers[1..] {
+            router.fresh_join = false;
+        }
         routers[0].reclaim_focus(None);
         pump_hidden_group(&mut routers);
         routers
@@ -1430,6 +1425,21 @@ mod tests {
         }
         panic!("focus messages did not settle");
     }
+    #[test]
+    fn touch_on_hidden_screen_stays_native_without_claiming_group_focus() {
+        for per_screen in [false, true] {
+            let mut group = hidden_group(per_screen);
+            for peer in [A, DeviceId([3; 32])] {
+                group[1].set_peer_local_click(peer, true);
+            }
+            assert_eq!(group[1].holder, A);
+            assert!(group[1].hidden_entry(B, "screen"));
+            group[1].observe_local_touch(Point::new(400., 350.), true);
+            assert!(group[1].drain_outputs().is_empty());
+            assert_eq!(group[1].holder, A);
+        }
+    }
+
     #[test]
     fn pointer_shortcut_enters_hidden_screen_and_leaves_through_remote_holder() {
         for per_screen in [false, true] {

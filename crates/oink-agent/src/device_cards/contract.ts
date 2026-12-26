@@ -234,7 +234,7 @@ export type BlockedDeviceRequest =
   | { method: "block"; params: { operation_id: string; device: DeviceKey } }
   | { method: "unblock"; params: { operation_id: string; device: DeviceKey } };
 
-export type UpdateError = 'package_unavailable'|'verification_timeout'|'wrong_product'|'wrong_architecture'|'downgrade'|'corrupt_package'|'not_notarized'|'not_writable'|'elevation'| 'metadata'|'signature'|'expired_feed'|'replay'|'clock'|'url'|'limit'|'policy'|'os_unsupported'|'busy'|'transaction'|'repair_required'|'storage'|'not_configured'|'network';
+export type UpdateError = 'rollback_unavailable'|'package_unavailable'|'verification_timeout'|'wrong_product'|'wrong_architecture'|'downgrade'|'corrupt_package'|'not_notarized'|'not_writable'|'elevation'| 'metadata'|'signature'|'expired_feed'|'replay'|'clock'|'url'|'limit'|'policy'|'os_unsupported'|'busy'|'transaction'|'repair_required'|'installation_registration'|'uninstall_interrupted'|'storage'|'not_configured'|'network';
 
 export interface ApiError {
   /** Local backend startup/connection detail, when available. */
@@ -259,7 +259,7 @@ export type BlockedDeviceReply = BlockEdited | BlockListError;
 
 export interface UiPreferences {
   notification_level: "disabled" | "minimal" | "default" | "verbose";
-  ui_language: "auto" | "zh-Hans" | "en" | "ja" | "ko";
+  ui_language: "auto" | "zh-Hans" | "zh-Hant" | "en" | "ja" | "ko" | "pt-BR";
   theme_mode: "system" | "light" | "dark";
   theme_accent: { light: string; dark: string }; // validated opaque #RRGGBB
   show_status_icon: boolean;

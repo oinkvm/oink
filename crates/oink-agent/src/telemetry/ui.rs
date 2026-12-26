@@ -14,6 +14,8 @@ pub struct UiCapture {
     #[cfg(windows)]
     local_generation: u64,
     capture: Option<Arc<oink_crash::capsule::Capture>>,
+    #[cfg(target_os = "macos")]
+    objc_capture: Option<oink_crash::objc::ReportCapture>,
     #[cfg(windows)]
     collector: Option<oink_crash::collector::Collector>,
 }
@@ -34,6 +36,8 @@ impl UiCapture {
             #[cfg(windows)]
             local_generation: 0,
             capture: None,
+            #[cfg(target_os = "macos")]
+            objc_capture: None,
             #[cfg(windows)]
             collector: None,
         }
@@ -64,6 +68,7 @@ impl UiCapture {
         if !status.configured || !status.consent.granted() || self.manifest.is_none() {
             self.shutdown();
             let _ = std::fs::remove_file(self.dir.join("capsules/ui.bin"));
+            let _ = std::fs::remove_file(self.dir.join("capsules/ui-objc.jsonl"));
             let _ = std::fs::remove_file(self.dir.join("capsules/ui-lifetime.json"));
             let _ = std::fs::remove_dir_all(self.dir.join("raw/ui"));
             #[cfg(windows)]
@@ -97,12 +102,13 @@ impl UiCapture {
                     && lifetime.component == Component::UiRust
                     && lifetime.image == ImageSlot::UiRust
                     && let Some(home) = std::env::var_os("HOME")
-                    && let Some(crash) = oink_crash::macos::recover(
+                    && let Some(crash) = oink_crash::macos::recover_with_objc(
                         &PathBuf::from(home).join("Library/Logs/DiagnosticReports"),
                         lifetime,
                         consent,
                         manifest,
                         now(),
+                        Some(&self.dir.join("capsules/ui-objc.jsonl")),
                     )
                 {
                     recovered.push(crash);
@@ -117,7 +123,8 @@ impl UiCapture {
             recovered.push(crash);
         }
         let capture = oink_crash::capsule::Capture::install();
-        capture.arm(&capsule, consent.generation, Component::UiRust, self.build)?;
+        let build = projections::crash_build(self.build, consent);
+        capture.arm(&capsule, consent.generation, Component::UiRust, build)?;
         self.capture = Some(capture);
         self.generation = consent.generation;
         #[cfg(windows)]
@@ -140,10 +147,11 @@ impl UiCapture {
                 component: Component::UiRust,
                 image: ImageSlot::UiRust,
                 debug_id: image.debug_id,
-                build: self.build,
+                build,
             };
             let bytes = serde_json::to_vec(&lifetime).map_err(|_| Error::Invalid)?;
             oink_telemetry::store::atomic_write(&self.dir.join("capsules/ui-lifetime.json"), &bytes)?;
+            self.objc_capture = oink_crash::objc::ReportCapture::start(&self.dir.join("capsules/ui-objc.jsonl")).ok();
         }
         Ok(recovered)
     }
@@ -171,11 +179,12 @@ impl UiCapture {
             && let Some(parent) = executable.parent()
         {
             oink_crash::capsule::Capture::install();
+            let consent = super::native_consent(status.consent, status.configured);
             self.collector = oink_crash::collector::Collector::start_with_local(
                 &parent.join("oink-crash-collector.exe"),
                 &self.dir.join("raw/ui"),
-                super::native_consent(status.consent, status.configured),
-                self.build,
+                consent,
+                projections::crash_build(self.build, consent),
                 manifest,
                 Component::UiRust,
                 local,
@@ -191,7 +200,10 @@ impl UiCapture {
         if let Some(capture) = self.capture.take() {
             capture.disarm();
         }
+        #[cfg(target_os = "macos")]
+        self.objc_capture.take();
         if owned {
+            let _ = std::fs::remove_file(self.dir.join("capsules/ui-objc.jsonl"));
             let _ = std::fs::remove_file(self.dir.join("capsules/ui-lifetime.json"));
         }
     }
@@ -239,6 +251,8 @@ mod tests {
             #[cfg(windows)]
             local_generation: 0,
             capture: None,
+            #[cfg(target_os = "macos")]
+            objc_capture: None,
             #[cfg(windows)]
             collector: None,
         }
@@ -318,6 +332,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(crash.component, Component::UiRust);
+        assert_eq!(crash.build, projections::crash_build(capture.build, granted().consent));
         assert_eq!(crash.exception_class, ExceptionClass::Panic);
         assert_eq!(
             crash.source.as_ref().map(oink_telemetry::SourcePath::as_str),

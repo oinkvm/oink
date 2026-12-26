@@ -10,6 +10,7 @@ static RELEASE_CHORD: std::sync::LazyLock<crate::Chord> =
 
 #[derive(Debug, Default)]
 pub(super) struct Keyboard {
+    pub(super) session_locked: bool,
     down: BTreeSet<KeyCode>,
     local_passed: BTreeSet<KeyCode>,
     pointer_seed: BTreeSet<KeyCode>,
@@ -25,6 +26,11 @@ impl Keyboard {
         self.pointer_seed.remove(&code);
         self.suppressed.remove(&code);
         self.since = None;
+    }
+
+    pub(super) fn adopt_injected(&mut self, code: KeyCode) {
+        // Disable/withdrawal cleanup now releases through the shared target.
+        self.local_passed.remove(&code);
     }
 
     pub(super) fn suppress(&mut self, code: KeyCode) {
@@ -311,6 +317,28 @@ impl Router {
     /// Session transitions retire physical chord/tail observations, never the
     /// saved source mode. Credential input is not a source of presses for this tracker.
     pub fn keyboard_session_locked(&mut self, locked: Option<bool>) {
+        // A capturable lock curtain can still deliver key events. Retire any
+        // remote repeats before the next press; an unknown observation cannot
+        // clear an observed lock. Disabled-source guards remain authoritative.
+        if let Some(locked) = locked
+            && locked != self.keyboard.session_locked
+        {
+            // A held key still belongs to its original destination even if
+            // focus has since come home.
+            if locked
+                && !self.keyboard_local()
+                && (self.holder != self.me()
+                    || self
+                        .keys
+                        .values()
+                        .flatten()
+                        .any(|target| matches!(target, Target::Remote(_))))
+            {
+                self.retire_source_keyboard();
+            }
+            self.keyboard.session_locked = locked;
+            self.publish_lock_escape();
+        }
         if (self.keyboard_disabled() || self.mouse_disabled()) && locked.is_some() {
             self.keyboard.since = None;
             self.keyboard.cancel_release_hold();
@@ -352,11 +380,11 @@ impl Router {
             } else if self.keyboard.since.is_none() {
                 self.keyboard.since = Some(now);
             }
-            // Mouse-only disable leaves ordinary typing alone. Swallow the key
-            // completing the escape chord and its tail, without swallowing UPs
-            // for modifiers already passed to the OS or another device.
-            if self.keyboard_disabled() || exact {
-                if pressed {
+            // Releasing an unrelated key can leave exactly the escape chord.
+            // Start the hold above, but route that UP to its original target.
+            // A repeat while exact must not claim a previously routed UP either.
+            if self.keyboard_disabled() || (pressed && exact) {
+                if pressed && (self.keyboard_disabled() || !self.keys.contains_key(&code)) {
                     self.keyboard.suppressed.insert(code);
                 }
                 return Some(Disposition::Swallow);

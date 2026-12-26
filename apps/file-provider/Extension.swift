@@ -5,6 +5,9 @@ import OSLog
 
 private let enumerationLog = Logger(subsystem: providerLogSubsystem, category: "enumeration")
 
+// A local request ending is independent of a cancellation reported by the source.
+private struct LocalRequestCancelled: Error {}
+
 private enum FullFetchFailure: Error { case sourceVersionChanged }
 
 private func itemError(_ error: Error, for identifier: NSFileProviderItemIdentifier) -> Error {
@@ -105,13 +108,17 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
                     do {
                         let sourceListing = try self.directory(catalog, record, cursor)
                         let listing = try receivedDirectoryListing(sourceListing, directory: record, in: self.rootURL())
-                        guard !self.lock.withLock({ self.invalidated }) else { throw CocoaError(.userCancelled) }
+                        guard !self.lock.withLock({ self.invalidated }) else { throw LocalRequestCancelled() }
                         let next = try listing.next.map { NSFileProviderPage(try JSONEncoder().encode(DirectoryPageToken(directory: self.identifier.rawValue, cursor: $0))) }
                         if listing.next == nil { try receivedDirectoryHandoff(record, in: self.rootURL()) }
                         observer.didEnumerate(listing.records.map(Item.init))
                         enumerationResult("items-finished", scope: enumerationScope(self.identifier), count: listing.records.count)
                         observer.finishEnumerating(upTo: next)
                         self.signal()
+                    } catch is LocalRequestCancelled {
+                        let error = CocoaError(.userCancelled)
+                        enumerationResult("items-finished", scope: enumerationScope(self.identifier), error: error)
+                        observer.finishEnumeratingWithError(error)
                     } catch {
                         let failure: Error
                         do { failure = try receivedSourceFailure(error, for: record.id, in: self.rootURL()) }
@@ -240,7 +247,7 @@ final class OinkFileProvider: NSObject, NSFileProviderReplicatedExtension {
                 var temporary: URL?
                 var began = false
                 do {
-                    if progress.isCancelled { throw CocoaError(.userCancelled) }
+                    if progress.isCancelled { throw LocalRequestCancelled() }
                     guard let catalog = try catalogs(in: catalogRoot()).first(where: { $0.records.contains { $0.id == identifier.rawValue } }),
                           let record = catalog.records.first(where: { $0.id == identifier.rawValue }), !record.directory, !isPreparedPlaceholder(record) else { throw NSFileProviderError(.noSuchItem) }
                     if try readReceived(String(record.id.split(separator:"-").first ?? ""),in:catalogRoot())[record.id]?.modified_locally == true {throw NSFileProviderError(.versionNoLongerAvailable)}
@@ -258,9 +265,10 @@ final class OinkFileProvider: NSObject, NSFileProviderReplicatedExtension {
                         try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: target)
                         cacheStorageChanged()
                         lease = nil; _ = lease
+                        if progress.isCancelled { throw LocalRequestCancelled() }
                         progress.totalUnitCount = 0; progress.completedUnitCount = 0; progress.fileCompletedCount = 1
-                        try receivedHandoff(record, in: catalogRoot())
-                        completionHandler(url, Item(record), nil)
+                        let committed = try receivedHandoff(record, in: catalogRoot())
+                        completionHandler(url, Item(committed), nil)
                         return
                     }
                     progress.totalUnitCount = record.size.map { Int64(clamping: $0) } ?? -1
@@ -305,7 +313,7 @@ final class OinkFileProvider: NSObject, NSFileProviderReplicatedExtension {
                         try data.withUnsafeMutableBytes { bytes in
                             var offset = 0
                             while offset < count {
-                                if progress.isCancelled { throw CocoaError(.userCancelled) }
+                                if progress.isCancelled { throw LocalRequestCancelled() }
                                 let n = Darwin.read(fd, bytes.baseAddress!.advanced(by: offset), count - offset)
                                 if n < 0 && (errno == EAGAIN || errno == EINTR) && Date().timeIntervalSince(lastRead) < 310 { continue }
                                 guard n > 0 else { throw NSFileProviderError(.serverUnreachable) }
@@ -369,10 +377,11 @@ final class OinkFileProvider: NSObject, NSFileProviderReplicatedExtension {
                     // before closing to keep cache cleanup from claiming the file.
                     try output.close()
                     cacheStorageChanged()
+                    if progress.isCancelled { throw LocalRequestCancelled() }
                     progress.totalUnitCount = progress.completedUnitCount
                     progress.fileCompletedCount = 1
-                    try receivedHandoff(current,in:catalogRoot())
-                    completionHandler(url, Item(current), nil)
+                    let committed = try receivedHandoff(current, in: catalogRoot())
+                    completionHandler(url, Item(committed), nil)
                     return
                 } catch {
                     if let temporary { try? FileManager.default.removeItem(at: temporary); cacheStorageChanged() }
@@ -380,6 +389,10 @@ final class OinkFileProvider: NSObject, NSFileProviderReplicatedExtension {
                     if began, let root=try? catalogRoot() {
                         do {try receivedFetchFailed(identifier.rawValue,in:root)}
                         catch {failure = error}
+                    }
+                    if error is LocalRequestCancelled {
+                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                        return
                     }
                     if failure is FullFetchFailure {
                         self.signalReceived()

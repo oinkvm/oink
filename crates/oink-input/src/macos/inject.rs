@@ -10,6 +10,7 @@
 //!   不改坐标，避免 CG 移动使 AppKit 打字隐藏持续。游戏相对位移与拖动仍用 CG。
 //! - 普通按钮也用原生 HID down/up，让首次点击激活应用的键盘 / TSM 上下文；session tap 仅补语义
 //!   修饰键与已计算点击计数，不改原生位置、时间、编号或注入标记。物理按钮保护及原生提交前的回退仍使用 CG。
+//! - 普通绝对单左键拖动沿用会话回调观察到的本次按下编号，见 docs/design/macos-native-click-count.md。
 //! - 位置先按 float32 **向下**取整（[`quartz_point`]）：WindowServer 用 float32 存光标位置，路由把被墙挡住的
 //!   指针放在 `bottom - 1e-6`（如 1116.999999），直接交给 `CGEventPost` 会被舍入成 1117.0——落在屏幕外
 //!   （右、下边界不属于屏幕）。光标于是画在屏幕外（底边闪烁），自动隐藏的 Dock、全屏时的菜单栏也认为指针
@@ -30,6 +31,7 @@
 //!   不能用普通 `FlagsChanged` 代替（见 `capslock` 模块）。
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroI64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -159,8 +161,16 @@ impl PendingPosition {
     }
 }
 
+/// Identity observed at Session, separate from the NX number used to submit UP.
+struct LeftDrag {
+    context: u64,
+    down_number: Option<NonZeroI64>,
+    logged: bool,
+}
+
 #[derive(Default)]
 struct State {
+    left_drag: Option<LeftDrag>,
     held_source: Option<u64>,
     gesture_trace: crate::gesture_trace::Tracker,
     /// 按下的按钮（按钮编号的位）。
@@ -217,6 +227,10 @@ impl State {
     /// Called after OS acceptance, before waiting for a session ACK. Neither a
     /// failed submission nor an ACK timeout may create a second DOWN/UP.
     fn accept_button(&mut self, button: NativeButton, at: CGPoint, now: Instant, native: bool) {
+        if button.number == 0 {
+            // Retire on accepted UP or replacement DOWN, even if its ACK fails.
+            self.left_drag = None;
+        }
         let mask = 1 << button.number.min(31);
         if button.pressed {
             self.buttons |= mask;
@@ -235,6 +249,64 @@ impl State {
             };
         }
         self.last_pos = Some(at);
+    }
+
+    fn record_left_down(
+        &mut self,
+        button: NativeButton,
+        context: u64,
+        positioned: bool,
+        down_number: Option<NonZeroI64>,
+    ) {
+        if button.number != 0 || !button.pressed {
+            return;
+        }
+        // An explicit press_drag_at starts a cross-device drag source. Its
+        // later motion can look ordinary, so exclude the entire press here.
+        let eligible = !positioned && self.held_source.is_none() && button.count == 1 && self.buttons == 1;
+        tracing::debug!(
+            target: "oink_left_drag_diagnostics",
+            number_available = down_number.is_some(),
+            down_number = down_number.map(NonZeroI64::get),
+            eligible,
+        );
+        if eligible {
+            self.left_drag = Some(LeftDrag {
+                context,
+                down_number,
+                logged: false,
+            });
+        }
+    }
+
+    fn apply_left_drag_number(&mut self, event: &CGEvent, context: u64, relative: bool, positioning: bool) {
+        if relative || positioning || self.buttons != 1 || self.held_source.is_some() {
+            return;
+        }
+        let Some(drag) = &mut self.left_drag else { return };
+        if drag.context != context {
+            self.left_drag = None;
+            return;
+        }
+        // B-19, undocumented behavior: macOS 27.2.1 WindowManager's Stage
+        // Manager strip recognizer associates events by MouseEventNumber
+        // (Gestures.EventID). A new CG drag can have 0 even though the native
+        // DOWN has a system number. Copy only that observed identity, leaving
+        // native activation, TSM and the OS-paired UP intact. Candidate test pending.
+        if let Some(number) = drag.down_number {
+            CGEvent::set_integer_value_field(Some(event), CGEventField::MouseEventNumber, number.get());
+        }
+        // One sample per drag, read back before posting. This cannot prove
+        // what a receiving application saw after WindowServer processing.
+        if !drag.logged {
+            tracing::debug!(
+                target: "oink_left_drag_diagnostics",
+                number_available = drag.down_number.is_some(),
+                down_number = drag.down_number.map(NonZeroI64::get),
+                drag_number = CGEvent::integer_value_field(Some(event), CGEventField::MouseEventNumber),
+            );
+            drag.logged = true;
+        }
     }
 
     fn position_result(&mut self, context: u64, succeeded: bool) {
@@ -260,6 +332,7 @@ impl State {
     }
 
     fn enter_relative_input(&mut self) {
+        self.left_drag = None;
         self.pending_position = None;
         // Game-mode changes do not necessarily change capture mode. Relative
         // input uses the current cursor, so abandon the old absolute target;
@@ -351,6 +424,7 @@ impl Injector {
         });
         match result {
             Ok(anchor) => {
+                st.left_drag = None;
                 st.pending_position = None;
                 st.last_pos = Some(CGPoint::new(anchor.at.x, anchor.at.y));
                 publish(anchor);
@@ -502,10 +576,16 @@ impl Injector {
             InjectEvent::Button { button, pressed } => self
                 .button(&mut st, *button, *pressed, CGEventTapLocation::HIDEventTap, None)
                 .and_then(ButtonSubmission::acknowledged),
-            InjectEvent::Scroll { dx, dy, unit, phase } => self.scroll(&mut st, *dx, *dy, *unit, *phase),
+            InjectEvent::Scroll {
+                dx,
+                dy,
+                unit,
+                phase,
+                inverted,
+            } => self.scroll(&mut st, *dx, *dy, *unit, *phase, *inverted),
             // Only Windows routing emits this local variant; preserve wheel semantics if supplied directly.
             InjectEvent::TouchpadScroll { wheel, .. } => {
-                self.scroll(&mut st, wheel.dx, wheel.dy, wheel.unit, wheel.phase)
+                self.scroll(&mut st, wheel.dx, wheel.dy, wheel.unit, wheel.phase, None)
             }
             InjectEvent::Key { code, pressed } | InjectEvent::KeyWithoutLock { code, pressed } => {
                 let result = self.key(&mut st, *code, *pressed);
@@ -793,6 +873,10 @@ impl Injector {
     ) -> Result<super::cursor_reveal::Receipt<'_>, InputError> {
         let (ty, button, num) = drag_type(buttons);
         let ev = motion_event(self.src(), ty, quartz_point(pos), button)?;
+        if ty == CGEventType::LeftMouseDragged {
+            // Only submit_held_drag supplies a positioning callback.
+            st.apply_left_drag_number(&ev, self.motion.position_context(), relative, posted.is_some());
+        }
         // Track the actual posted drag endpoint, including native lookup
         // normalization, in the ordinary delta and pending-position ledgers.
         let p = CGEvent::location(Some(&ev));
@@ -887,7 +971,8 @@ impl Injector {
         modifiers: ButtonModifiers,
     ) -> Result<ButtonSubmission, InputError> {
         let num = button_number(button);
-        if pressed && at.is_none() && !st.position_ready(self.motion.position_context()) {
+        let context = self.motion.position_context();
+        if pressed && at.is_none() && !st.position_ready(context) {
             return Err(InputError::Platform(
                 "button target depends on a failed absolute movement".into(),
             ));
@@ -955,8 +1040,15 @@ impl Injector {
                 at: accepted,
                 epoch,
             });
+            let acknowledgement = receipt.wait_with_down_number();
+            st.record_left_down(
+                native,
+                context,
+                at.is_some(),
+                acknowledgement.as_ref().copied().unwrap_or(None),
+            );
             return Ok(ButtonSubmission {
-                acknowledgement: receipt.wait(),
+                acknowledgement: acknowledgement.map(|_| ()),
             });
         }
         let (ty, cg_button) = match (num, pressed) {
@@ -992,6 +1084,7 @@ impl Injector {
         );
         let receipt = self.motion.submit_cg(&ev, tap)?;
         st.accept_button(native, p, now, false);
+        st.record_left_down(native, context, at.is_some(), None);
         st.pending_position = (tap != CGEventTapLocation::SessionEventTap).then_some(PendingPosition {
             before,
             predecessor,
@@ -1003,7 +1096,15 @@ impl Injector {
         })
     }
 
-    fn scroll(&self, st: &mut State, dx: f64, dy: f64, unit: ScrollUnit, phase: ScrollPhase) -> Result<(), InputError> {
+    fn scroll(
+        &self,
+        st: &mut State,
+        dx: f64,
+        dy: f64,
+        unit: ScrollUnit,
+        phase: ScrollPhase,
+        inverted: Option<bool>,
+    ) -> Result<(), InputError> {
         let (rx, ry) = st.scroll_rem;
         let (ix, rx) = split(rx + dx);
         let (iy, ry) = split(ry + dy);
@@ -1022,6 +1123,13 @@ impl Injector {
         }
         CGEvent::set_location(Some(&ev), self.next_location(st));
         CGEvent::set_flags(Some(&ev), self.flags(st));
+        // CGEventCreateScrollWheelEvent2 defaults to false, even for natural
+        // deltas. Set the private bit separately so e.g. titlebar swipes can
+        // recover device direction. AppKit roundtrip on 26.6.2 and 27.2.1:
+        // this changes isDirectionInvertedFromDevice without scaling either axis.
+        if let Some(inverted) = inverted {
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField(137), i64::from(inverted));
+        }
         self.post(&ev)?;
         if matches!(
             phase,
@@ -1484,6 +1592,73 @@ mod tests {
         assert_eq!(ledger.motion((-719., -37.), Point::new(1., 559.), 30, true), (0., 1.));
         assert_eq!(ledger.motion((0., 2.), Point::new(1., 561.), 40, true), (0., 2.));
         assert_eq!(ledger.take_leak(), None);
+    }
+
+    #[test]
+    fn ordinary_left_drag_reuses_only_the_observed_number_for_this_press() {
+        // In-memory events only. A distinct initial value makes accidental
+        // writes on excluded paths visible, independently of CG defaults.
+        let at = CGPoint::new(20., 40.);
+        let drag_number = |state: &mut State, context, relative, positioning| {
+            let event = motion_event(None, CGEventType::LeftMouseDragged, at, CGMouseButton::Left).unwrap();
+            let field = CGEventField::MouseEventNumber;
+            CGEvent::set_integer_value_field(Some(&event), field, 87);
+            state.apply_left_drag_number(&event, context, relative, positioning);
+            CGEvent::integer_value_field(Some(&event), field)
+        };
+        let mut state = State::default();
+        let down = NativeButton {
+            number: 0,
+            pressed: true,
+            count: 1,
+            event_number: 123,
+            flags: CGEventFlags(0),
+        };
+        let observed = NonZeroI64::new(-32459);
+        state.accept_button(down, at, Instant::now(), true);
+        state.record_left_down(down, 7, false, observed);
+        for _ in 0..2 {
+            assert_eq!(drag_number(&mut state, 7, false, false), -32459);
+        }
+        assert_eq!(state.native_number(0, false, false), Some(123));
+        assert_eq!(drag_number(&mut state, 7, true, false), 87);
+        assert_eq!(drag_number(&mut state, 7, false, true), 87);
+        for number in [1, 2] {
+            let other = NativeButton { number, ..down };
+            state.accept_button(other, at, Instant::now(), true);
+            state.record_left_down(other, 7, false, None);
+            assert_eq!(drag_number(&mut state, 7, false, false), 87);
+            state.accept_button(
+                NativeButton {
+                    pressed: false,
+                    ..other
+                },
+                at,
+                Instant::now(),
+                true,
+            );
+        }
+        assert_eq!(drag_number(&mut state, 7, false, false), -32459);
+        state.accept_button(NativeButton { pressed: false, ..down }, at, Instant::now(), true);
+        assert!(state.left_drag.is_none());
+
+        for (count, positioned, number) in [(2, false, observed), (1, true, observed), (1, false, None)] {
+            let next = NativeButton { count, ..down };
+            state.accept_button(next, at, Instant::now(), true);
+            state.record_left_down(next, 7, positioned, number);
+            assert_eq!(drag_number(&mut state, 7, false, false), 87);
+        }
+        state.accept_button(down, at, Instant::now(), true);
+        state.record_left_down(down, 7, false, observed);
+        assert_eq!(drag_number(&mut state, 8, false, false), 87);
+        assert!(state.left_drag.is_none());
+        state.record_left_down(down, 8, false, observed);
+        state.enter_relative_input();
+        assert!(state.left_drag.is_none());
+        state.record_left_down(down, 8, false, observed);
+        state.accept_button(down, at, Instant::now(), false);
+        state.record_left_down(down, 8, false, None);
+        assert_eq!(drag_number(&mut state, 8, false, false), 87);
     }
 
     #[test]

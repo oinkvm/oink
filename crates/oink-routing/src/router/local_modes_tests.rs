@@ -96,6 +96,7 @@ fn mouse_local_restores_last_local_cursor_and_never_claims_focus() {
             unit: ScrollUnit::Line,
             phase: ScrollPhase::None,
             wheel_steps: None,
+            inverted: None,
         },
         InputEvent::Gesture(Gesture::SmartMagnify),
     ] {
@@ -401,6 +402,7 @@ fn local_mode_transforms_stay_local_and_shared_input_can_still_arrive() {
                 unit: ScrollUnit::Line,
                 phase: ScrollPhase::None,
                 wheel_steps: None,
+                inverted: None,
             },
         );
         assert!(inputs(&r).is_empty());
@@ -431,6 +433,7 @@ fn local_contacts_and_gestures_never_forward_and_switch_cancels_old_sequences() 
         1.,
         ScrollUnit::Pixel,
         ScrollPhase::Began,
+        None,
         None,
     );
     r.local_gesture(
@@ -712,6 +715,7 @@ fn first_local_wheel_after_departure_keeps_local_transform_and_never_forwards() 
                         unit: ScrollUnit::Line,
                         phase: ScrollPhase::None,
                         wheel_steps: None,
+                        inverted: None,
                     },
                     cursor: None,
                     time_us: 100
@@ -724,7 +728,8 @@ fn first_local_wheel_after_departure_keeps_local_transform_and_never_forwards() 
             dx: -1.,
             dy: -2.,
             unit: ScrollUnit::Line,
-            phase: ScrollPhase::None
+            phase: ScrollPhase::None,
+            inverted: None,
         })));
         assert!(r.out.iter().any(|o| matches!(o, Output::RestoreLocal { .. })));
         assert!(inputs(&r).is_empty());
@@ -846,6 +851,7 @@ fn mouse_disabled_consumes_source_input_without_revealing_or_forwarding() {
                 unit: ScrollUnit::Line,
                 phase: ScrollPhase::None,
                 wheel_steps: None,
+                inverted: None,
             },
             InputEvent::Gesture(Gesture::SmartMagnify),
         ] {

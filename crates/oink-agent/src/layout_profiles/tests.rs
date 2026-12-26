@@ -1,6 +1,6 @@
 use super::{model::*, store, types::*, wire};
 use crate::api::{DeviceKey, GroupKey, Placement, ScreenKey};
-use oink_display::layout::LayoutSettings;
+use oink_display::layout::{CrossingResistance, LayoutSettings};
 use oink_foundation::{DeviceId, GroupId, Point, Size};
 use oink_protocol::v1::schema::WireDto;
 use std::collections::BTreeSet;
@@ -16,6 +16,7 @@ fn screen(n: u8, name: &str) -> ScreenKey {
 fn snapshot() -> ArrangementSnapshot {
     ArrangementSnapshot {
         screen_shared: Vec::new(),
+        corner_blocks: Vec::new(),
         placements: vec![
             Placement {
                 device: device(1),
@@ -108,6 +109,37 @@ fn catalog(s: &ArrangementSnapshot) -> Catalog {
     Catalog::initial(GroupKey(GroupId([4; 16])), device(1), s, state(s), 10).unwrap()
 }
 #[test]
+fn catalog_delivery_matches_the_full_snapshot_decision() {
+    let original = catalog(&snapshot());
+    let group = original.group;
+    let other = GroupKey(GroupId([5; 16]));
+    let changed = original
+        .rename(device(1), &original.active_profile_id, "Updated")
+        .unwrap();
+    let concurrent = original
+        .rename(device(2), &original.active_profile_id, "Concurrent")
+        .unwrap();
+    for current in [None, Some(&original), Some(&changed), Some(&concurrent)] {
+        for active in [None, Some(group.0), Some(other.0)] {
+            for delivered in [
+                None,
+                Some((group, original.version.clone())),
+                Some((group, changed.version.clone())),
+                Some((other, original.version.clone())),
+            ] {
+                let expected = current
+                    .cloned()
+                    .filter(|c| Some(c.group.0) == active && delivered.as_ref() != Some(&(c.group, c.version.clone())));
+                assert_eq!(
+                    super::sync::catalog_to_send(current, active, delivered.as_ref()),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn catalog_wire_and_atomic_store_roundtrip() {
     let s = snapshot();
     let mut c = catalog(&s);
@@ -124,6 +156,42 @@ fn catalog_wire_and_atomic_store_roundtrip() {
     assert_eq!(store::load(root.path(), c.group).unwrap(), Some(c.clone()));
     assert_eq!(c.receive(&wire::read_catalog(raw).unwrap(), device(1)).unwrap(), c);
 }
+#[test]
+fn combined_catalog_read_distinguishes_absent_and_damaged_files() {
+    let root = tempfile::tempdir().unwrap();
+    let catalog = catalog(&snapshot());
+    let load = || store::load_with_operations(root.path(), catalog.group);
+    assert!(load().unwrap().is_none());
+    store::save(root.path(), &catalog).unwrap();
+    let path = std::fs::read_dir(root.path().join("layout-profiles-v2"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut envelope: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    envelope.as_object_mut().unwrap().remove("operations");
+    std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    let (loaded, receipts) = load().unwrap().unwrap();
+    assert_eq!(loaded, catalog);
+    assert!(receipts.operations.is_empty());
+    let mut bad_receipts = envelope.clone();
+    bad_receipts["operations"] = serde_json::Value::Null;
+    envelope["catalog_cbor"] = serde_json::json!("!");
+    for damaged in [
+        b"{".to_vec(),
+        serde_json::to_vec(&bad_receipts).unwrap(),
+        serde_json::to_vec(&envelope).unwrap(),
+    ] {
+        std::fs::write(&path, &damaged).unwrap();
+        let expected = store::load(root.path(), catalog.group)
+            .and_then(|_| store::load_operations(root.path(), catalog.group))
+            .unwrap_err();
+        assert_eq!(load().unwrap_err(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    }
+}
+
 #[test]
 fn content_comparison_ignores_tokens_order_and_active_but_not_hidden_or_native() {
     let a = snapshot();
@@ -1009,7 +1077,7 @@ fn automatic_native_change_cannot_complete_an_unfinished_manual_save() {
     assert_eq!(saved, original);
 }
 
-fn physical(s: &ArrangementSnapshot) -> super::topology::PhysicalTopology {
+pub(super) fn physical(s: &ArrangementSnapshot) -> super::topology::PhysicalTopology {
     s.native
         .iter()
         .map(|n| super::topology::PhysicalDevice {
@@ -1043,11 +1111,16 @@ fn topology_return_restores_once_and_manual_save_cancels_prior_excursion() {
     assert!(!tracker.observe(c.active(), Some(&saved)));
     c.profiles[0].saved_topology = Some(saved.clone());
     assert!(!tracker.observe(c.active(), Some(&saved)));
+    // Removing a screen and returning is handled by the display owner.
+    assert!(!tracker.observe(c.active(), Some(&other)));
+    assert!(!tracker.observe(c.active(), Some(&saved)));
     for change in 0..7 {
         let mut other = saved.clone();
         match change {
             0 => {
-                other[0].screens.pop();
+                let mut extra = other[0].screens[0].clone();
+                extra.id.push_str("-added");
+                other[0].screens.push(extra);
             }
             1 => other[0].screens[0].id.push_str("-replacement"),
             2 => other[0].screens[0].bounds.w += 1.0,
@@ -1061,6 +1134,8 @@ fn topology_return_restores_once_and_manual_save_cancels_prior_excursion() {
         assert!(tracker.observe(c.active(), Some(&saved)));
         assert!(!tracker.observe(c.active(), Some(&saved))); // duplicate observations/restore echoes
     }
+    let mut other = saved.clone();
+    other[0].screens[0].scale += 0.5;
     assert!(!tracker.observe(c.active(), Some(&other)));
     c.profiles[0].content_revision.counter += 1;
     assert!(!tracker.observe(c.active(), Some(&saved))); // newer manual edit cancels excursion
@@ -1138,4 +1213,309 @@ fn profile_unhide_moves_restored_owner_instead_of_lower_priority_peer() {
         let replayed = replay(&live, &target, &live, &devices(&live), &[]).unwrap();
         assert_eq!(replayed.snapshot.placements, plan.snapshot.placements);
     }
+}
+
+#[test]
+fn dragging_back_updates_only_the_changed_axes_of_the_current_profile() {
+    let mut before = snapshot();
+    before.placements[0].origin.y = -100.0;
+    let mut original = catalog(&before);
+    // A separate unsaved horizontal change must not leak into a vertical drag.
+    original.profiles[0].content.placements[0].origin.x = 12.0;
+    let mut after = before.clone();
+    after.placements[0].origin.y = 0.0;
+    let saved = original
+        .autosave_manual(device(1), &original.active_profile_id, &before, &after, &after, 42)
+        .unwrap();
+    assert_eq!(saved.active().content.placements[0].origin, Point::new(12.0, 0.0));
+    assert_eq!(saved.active().content.placements[1], after.placements[1]);
+    assert_eq!(saved.active().content.disabled, original.active().content.disabled);
+}
+
+#[test]
+fn temporary_mode_after_path_loss_does_not_arm_a_second_group_restore() {
+    let full = snapshot();
+    let mut catalog = catalog(&full);
+    let saved = physical(&full);
+    catalog.profiles[0].saved_topology = Some(saved.clone());
+    let mut tracker = super::topology::RestoreTracker::default();
+    let mut partial = saved.clone();
+    partial[0].screens.pop();
+    let mut low = saved.clone();
+    low[0].screens[1].bounds.w /= 2.;
+    for topology in [&partial, &low, &low, &saved] {
+        assert!(!tracker.observe(catalog.active(), Some(topology)));
+    }
+    // A resolution change without path loss still belongs to the profile.
+    assert!(!tracker.observe(catalog.active(), Some(&low)));
+    assert!(tracker.observe(catalog.active(), Some(&saved)));
+}
+
+#[test]
+fn hidden_fallback_facts_and_layout_can_arrive_in_either_order_without_profile_replay() {
+    use super::topology::{RestoreTracker, matches_native};
+    let full = snapshot();
+    let mut catalog = catalog(&full);
+    let saved = physical(&full);
+    catalog.profiles[0].saved_topology = Some(saved.clone());
+    let mut partial = full.clone();
+    partial.native[0].screens.remove(0);
+    partial.native[0].primary = screen(1, "b");
+    partial.native[0].screens[0].origin = Point::default();
+    partial.disabled.retain(|s| s.screen != screen(1, "a"));
+    let reduced = physical(&partial);
+    for facts_first in [true, false] {
+        let mut tracker = RestoreTracker::default();
+        let mut facts = &saved;
+        let mut layout = &full;
+        for (next_facts, next_layout) in [(&reduced, &partial), (&saved, &full)].into_iter().cycle().take(6) {
+            if facts_first {
+                facts = next_facts;
+            } else {
+                layout = next_layout;
+            }
+            assert!(!matches_native(facts, layout));
+            (facts, layout) = (next_facts, next_layout);
+            assert!(matches_native(facts, layout));
+            assert!(!tracker.observe(catalog.active(), Some(facts)));
+            assert_eq!(
+                super::topology::manual_topology(catalog.active(), Some(facts.clone())),
+                Some(saved.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn dragging_a_survivor_saves_the_complete_desktop_in_its_original_frame() {
+    let full = snapshot();
+    let mut catalog = catalog(&full);
+    let baseline = physical(&full);
+    let mut partial = full.clone();
+    let desktop = &mut partial.native[0];
+    desktop.screens.remove(0);
+    desktop.primary = screen(1, "b");
+    desktop.screens[0].origin = Point::default();
+    partial.disabled.retain(|s| s.screen != screen(1, "a"));
+    partial.placements[0].origin.x = 100.;
+    let observed = physical(&partial);
+    assert_eq!(
+        super::topology::manual_topology(catalog.active(), Some(observed.clone())),
+        None
+    );
+    catalog.profiles[0].saved_topology = Some(baseline.clone());
+    let mut dragged = partial.clone();
+    dragged.placements[0].origin = Point::new(140., 70.);
+    dragged.placements[0].scale = 0.5;
+    let edited = catalog
+        .autosave_manual(device(1), &catalog.active_profile_id, &partial, &dragged, &dragged, 100)
+        .unwrap();
+    assert_eq!(edited.active().content.native, catalog.active().content.native);
+    assert_eq!(edited.active().content.placements[0].origin, Point::new(90., 70.));
+    assert_eq!(edited.active().content.placements[0].scale, 0.5);
+    assert_eq!(
+        super::topology::manual_topology(catalog.active(), Some(observed.clone())),
+        Some(baseline.clone())
+    );
+    let mut tracker = super::topology::RestoreTracker::default();
+    assert!(!tracker.observe(catalog.active(), Some(&observed)));
+    assert!(!tracker.observe(catalog.active(), Some(&baseline)));
+}
+
+#[test]
+fn corner_blocks_are_saved_per_profile_and_restored_on_switch() {
+    let before = snapshot();
+    let mut after = before.clone();
+    set_corner_block(&mut after, device(1), 20);
+    assert!(!same_content(&before, &after));
+    let first = catalog(&before);
+    let saved = first
+        .autosave_manual(device(1), &first.active_profile_id, &before, &after, &after, 42)
+        .unwrap();
+    assert_eq!(corner_block(&saved.active().content, device(1)), 20);
+    assert_eq!(corner_block(&saved.active().content, device(2)), 0);
+    // An edit that did not land is not saved.
+    let lost = first
+        .autosave_manual(device(1), &first.active_profile_id, &before, &after, &before, 42)
+        .unwrap();
+    assert_eq!(lost, first);
+
+    // A second profile keeps its own value; switching back restores the first.
+    let second = saved
+        .save(device(1), &after, state(&after), Some("Second"), 50)
+        .unwrap();
+    let mut cleared = after.clone();
+    set_corner_block(&mut cleared, device(1), 0);
+    let second = second
+        .autosave_manual(device(1), &second.active_profile_id, &after, &cleared, &cleared, 60)
+        .unwrap();
+    assert_eq!(corner_block(&second.active().content, device(1)), 0);
+    let original = &second.profile(&saved.active_profile_id).unwrap().content;
+    let plan = restore(original, &cleared, &devices(&cleared)).unwrap();
+    assert_eq!(corner_block(&plan.snapshot, device(1)), 20);
+    let plan = restore(&second.active().content, &after, &devices(&after)).unwrap();
+    assert_eq!(corner_block(&plan.snapshot, device(1)), 0);
+}
+
+#[test]
+fn corner_blocks_travel_with_their_placement_on_the_wire() {
+    use oink_protocol::v1::{RawValue as V, dto, schema::WireValue};
+    let mut s = snapshot();
+    let bare = wire::catalog(&catalog(&s)).unwrap();
+    for p in bare.profiles().unwrap().0[0].content().unwrap().placements().unwrap().0 {
+        assert!(!p.raw().contains_key(&4), "zero adds nothing for released peers");
+    }
+    set_corner_block(&mut s, device(2), 35);
+    let c = catalog(&s);
+    let raw = wire::catalog(&c).unwrap();
+    assert_eq!(wire::read_catalog(raw.clone()).unwrap(), c);
+    let root = tempfile::tempdir().unwrap();
+    store::save(root.path(), &c).unwrap();
+    assert_eq!(store::load(root.path(), c.group).unwrap().unwrap(), c);
+
+    // Out-of-range values from a later release are clamped, not refused.
+    let mut raw = raw.into_raw();
+    let V::Array(profiles) = raw.get_mut(&5).unwrap() else {
+        panic!("profiles")
+    };
+    let V::Map(profile) = &mut profiles[0] else {
+        panic!("profile")
+    };
+    let V::Map(content) = profile.get_mut(&5).unwrap() else {
+        panic!("content")
+    };
+    let V::Array(placements) = content.get_mut(&1).unwrap() else {
+        panic!("placements")
+    };
+    let V::Map(placement) = &mut placements[1] else {
+        panic!("placement")
+    };
+    placement.insert(4, 400_u32.write());
+    let read = wire::read_catalog(dto::LayoutProfileCatalogV3::from_raw(raw).unwrap()).unwrap();
+    assert_eq!(corner_block(&read.active().content, device(2)), 100);
+}
+
+#[test]
+fn undoing_a_move_keeps_a_later_corner_block_but_undoing_a_switch_restores_it() {
+    let before = snapshot();
+    let mut moved = before.clone();
+    moved.placements[1].origin.x += 100.0;
+    let mut live = moved.clone();
+    set_corner_block(&mut live, device(1), 40);
+    let undone = replay(&moved, &before, &live, &devices(&live), &[]).unwrap().snapshot;
+    assert_eq!(undone.placements, before.placements);
+    assert_eq!(corner_block(&undone, device(1)), 40);
+
+    let mut switched = before.clone();
+    set_corner_block(&mut switched, device(1), 20);
+    let undone = replay(&switched, &before, &switched, &devices(&switched), &[]).unwrap();
+    assert_eq!(corner_block(&undone.snapshot, device(1)), 0);
+}
+
+#[test]
+fn joining_groups_keep_each_devices_corner_block() {
+    let mut target = snapshot();
+    set_corner_block(&mut target, device(1), 20);
+    let mut source = snapshot();
+    source.placements.truncate(1);
+    source.placements[0].device = device(3);
+    source.native.truncate(1);
+    source.native[0].device = device(3);
+    source.native[0].primary = screen(3, "a");
+    source.native[0].screens.truncate(1);
+    source.native[0].screens[0].screen = screen(3, "a");
+    source.disabled = vec![Disabled {
+        screen: screen(3, "a"),
+        disabled: false,
+    }];
+    set_corner_block(&mut source, device(3), 60);
+    let incoming = Catalog::initial(GroupKey(GroupId([5; 16])), device(3), &source, state(&source), 5).unwrap();
+    let merged = catalog(&target)
+        .merge_group(&incoming, &"cd".repeat(32), device(1))
+        .unwrap();
+    for profile in &merged.profiles {
+        assert_eq!(corner_block(&profile.content, device(1)), 20);
+        assert_eq!(corner_block(&profile.content, device(3)), 60);
+    }
+}
+
+#[test]
+fn crossing_resistance_is_saved_per_profile_and_restored_on_switch() {
+    let level = |s: &ArrangementSnapshot| s.topology.crossing_resistance;
+    let before = snapshot();
+    let mut after = before.clone();
+    after.topology.crossing_resistance = CrossingResistance::High;
+    assert!(!same_content(&before, &after));
+    let first = catalog(&before);
+    let saved = first
+        .autosave_manual(device(1), &first.active_profile_id, &before, &after, &after, 42)
+        .unwrap();
+    assert_eq!(level(&saved.active().content), CrossingResistance::High);
+
+    // A second profile starts with the current level and keeps its own from then on.
+    let second = saved
+        .save(device(1), &after, state(&after), Some("Second"), 50)
+        .unwrap();
+    assert_eq!(level(&second.active().content), CrossingResistance::High);
+    let second = second
+        .autosave_manual(device(2), &second.active_profile_id, &after, &before, &before, 60)
+        .unwrap();
+    assert_eq!(level(&second.active().content), CrossingResistance::Off);
+    let original = &second.profile(&saved.active_profile_id).unwrap().content;
+    let plan = restore(original, &before, &devices(&before)).unwrap();
+    assert_eq!(level(&plan.snapshot), CrossingResistance::High);
+    let plan = restore(&second.active().content, &after, &devices(&after)).unwrap();
+    assert_eq!(level(&plan.snapshot), CrossingResistance::Off);
+}
+
+#[test]
+fn crossing_resistance_travels_with_the_profile_and_an_unreadable_level_is_off() {
+    use oink_protocol::v1::{RawValue as V, dto, schema::WireValue};
+    let mut s = snapshot();
+    let bare = wire::catalog(&catalog(&s)).unwrap();
+    let content = bare.profiles().unwrap().0[0].content().unwrap();
+    assert!(!content.raw().contains_key(&6), "off adds nothing for released peers");
+    assert!(!serde_json::to_string(&s).unwrap().contains("crossing_resistance"));
+    let plain = catalog(&s);
+    for level in [CrossingResistance::Medium, CrossingResistance::High] {
+        s.topology.crossing_resistance = level;
+        let c = catalog(&s);
+        let raw = wire::catalog(&c).unwrap();
+        assert_eq!(wire::read_catalog(raw.clone()).unwrap(), c);
+        for unreadable in [9_u32.write(), V::from("high")] {
+            let mut raw = raw.clone().into_raw();
+            let V::Array(profiles) = raw.get_mut(&5).unwrap() else {
+                panic!("profiles")
+            };
+            let V::Map(profile) = &mut profiles[0] else {
+                panic!("profile")
+            };
+            let V::Map(content) = profile.get_mut(&5).unwrap() else {
+                panic!("content")
+            };
+            content.insert(6, unreadable);
+            let read = wire::read_catalog(dto::LayoutProfileCatalogV3::from_raw(raw).unwrap()).unwrap();
+            assert_eq!(read, plain);
+        }
+    }
+}
+
+#[test]
+fn undoing_a_move_keeps_a_later_crossing_resistance_but_undoing_a_switch_restores_it() {
+    let before = snapshot();
+    let mut moved = before.clone();
+    moved.placements[1].origin.x += 100.0;
+    let mut live = moved.clone();
+    live.topology.crossing_resistance = CrossingResistance::Medium;
+    let undone = replay(&moved, &before, &live, &devices(&live), &[]).unwrap().snapshot;
+    assert_eq!(undone.placements, before.placements);
+    assert_eq!(undone.topology.crossing_resistance, CrossingResistance::Medium);
+
+    let mut switched = before.clone();
+    switched.topology.crossing_resistance = CrossingResistance::High;
+    let undone = replay(&switched, &before, &switched, &devices(&switched), &[]).unwrap();
+    assert_eq!(undone.snapshot.topology.crossing_resistance, CrossingResistance::Off);
+    // Another group-wide layout setting still invalidates the step.
+    live.topology.walls = !live.topology.walls;
+    assert!(replay(&moved, &before, &live, &devices(&live), &[]).is_err());
 }

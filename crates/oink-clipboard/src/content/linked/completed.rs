@@ -3,6 +3,7 @@
 use super::*;
 use crate::content::{grants::FulfilledRoot, namespace::NativeFiles, native_metadata::NativeFileMetadata};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{Mutex, Weak};
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -154,6 +155,16 @@ impl FinalLocal {
         root: &FulfilledRoot,
         manifest: &[FileNode],
     ) -> io::Result<()> {
+        self.commit_with(link, root, || subtree(root.node, manifest))
+    }
+    // Native arrival checks already selected the complete subtree. Reuse it
+    // without changing the order of authorization and validation on recovery.
+    pub(crate) fn commit_with(
+        &mut self,
+        link: &mut Option<Descriptor>,
+        root: &FulfilledRoot,
+        entries: impl FnOnce() -> io::Result<Vec<FileNode>>,
+    ) -> io::Result<()> {
         if self.roots.iter().any(|local| local.receipt == *root) {
             return Ok(());
         }
@@ -161,7 +172,7 @@ impl FinalLocal {
         if source.provisional || !source.fulfilled.contains(root) {
             return Err(unavailable(Unavailable::Permission));
         }
-        let entries = subtree(root.node, manifest)?;
+        let entries = entries()?;
         let mut next = self.clone();
         let mut remaining = source.clone();
         if next.roots.is_empty() {
@@ -332,30 +343,55 @@ impl Namespace for LocalNamespace {
 
 /// Select a local manifest subtree. This never reads received bytes or the source.
 pub fn subtree(root: NodeId, manifest: &[FileNode]) -> io::Result<Vec<FileNode>> {
-    let mut pending = vec![(root, 0)];
-    let mut seen = HashSet::new();
-    let mut entries = Vec::new();
-    while let Some((id, depth)) = pending.pop() {
-        if depth >= 256 || !seen.insert(id) {
-            return Err(unavailable(Unavailable::InvalidData));
+    Manifest::new(manifest).subtree(root)
+}
+
+pub(crate) struct Manifest<'a> {
+    nodes: &'a [FileNode],
+    positions: HashMap<NodeId, usize>,
+    children: HashMap<NodeId, Vec<NodeId>>,
+}
+impl<'a> Manifest<'a> {
+    pub(crate) fn new(nodes: &'a [FileNode]) -> Self {
+        let mut positions = HashMap::with_capacity(nodes.len());
+        let mut children = HashMap::<_, Vec<_>>::new();
+        for (index, node) in nodes.iter().enumerate() {
+            // Match find/position even for malformed duplicates. Keep siblings
+            // in manifest order so the stack visits them in the original order.
+            positions.entry(node.id).or_insert(index);
+            if let Some(parent) = node.parent {
+                children.entry(parent).or_default().push(node.id);
+            }
         }
-        let mut entry = manifest
-            .iter()
-            .find(|entry| entry.id == id)
-            .cloned()
-            .ok_or_else(|| unavailable(Unavailable::InvalidData))?;
-        pending.extend(
-            manifest
-                .iter()
-                .filter(|entry| entry.parent == Some(id))
-                .map(|entry| (entry.id, depth + 1)),
-        );
-        if id == root {
-            entry.parent = None;
+        Self {
+            nodes,
+            positions,
+            children,
         }
-        entries.push(entry);
     }
-    Ok(entries)
+    pub(crate) fn position(&self, id: NodeId) -> Option<usize> {
+        self.positions.get(&id).copied()
+    }
+    pub(crate) fn subtree(&self, root: NodeId) -> io::Result<Vec<FileNode>> {
+        let mut pending = vec![(root, 0)];
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        while let Some((id, depth)) = pending.pop() {
+            if depth >= 256 || !seen.insert(id) {
+                return Err(unavailable(Unavailable::InvalidData));
+            }
+            let index = self.position(id).ok_or_else(|| unavailable(Unavailable::InvalidData))?;
+            let mut entry = self.nodes[index].clone();
+            if let Some(children) = self.children.get(&id) {
+                pending.extend(children.iter().map(|child| (*child, depth + 1)));
+            }
+            if id == root {
+                entry.parent = None;
+            }
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
 }
 // Uses the debug-only content fixture.
 #[cfg(all(test, debug_assertions))]

@@ -6,6 +6,8 @@ import { shell } from '../api/client';
 import { DesktopWindow } from './DesktopWindow';
 
 vi.mock('../api/transport',()=>({inTauri:true}));
+const { startDragging } = vi.hoisted(() => ({ startDragging: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ startDragging }) }));
 beforeAll(()=>{
   vi.stubGlobal('ResizeObserver',class {observe(){} disconnect(){}});
   Object.defineProperty(window,'matchMedia',{value:()=>({matches:false,addEventListener(){},removeEventListener(){}})});
@@ -54,5 +56,18 @@ describe('Windows titlebar isolation',()=>{
     expect(container.querySelectorAll('.win-cap')).toHaveLength(3);
     expect(container.querySelector<HTMLElement>('.win__titlebar')!.style.getPropertyValue('--native-controls-offset')).toBe('');
     expect(query).not.toHaveBeenCalled();
+  });
+
+  it('starts Windows title dragging and toggles maximize once per double click', () => {
+    const toggleMaximize = vi.fn();
+    const noop = () => {};
+    const { container } = render(<OinkProvider><DesktopWindow platform="win" state={{maximized:false,minimized:false,closed:false}} active title="Oink" onMinimize={noop} onToggleMaximize={toggleMaximize} onClose={noop} onActivate={noop} navOpen onToggleNav={noop} nav={()=>null}>Canvas</DesktopWindow></OinkProvider>);
+    const bar = container.querySelector('.win__titlebar')!;
+    expect(bar.hasAttribute('data-tauri-drag-region')).toBe(false);
+    fireEvent.mouseDown(bar, { button: 0, detail: 1 });
+    expect(startDragging).toHaveBeenCalledTimes(1);
+    fireEvent.mouseDown(bar, { button: 0, detail: 2 });
+    fireEvent.doubleClick(bar, { button: 0, detail: 2 });
+    expect(toggleMaximize).toHaveBeenCalledTimes(1);
   });
 });

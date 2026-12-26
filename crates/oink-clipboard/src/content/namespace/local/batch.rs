@@ -13,9 +13,22 @@ pub(in crate::content) struct Followed {
     created: Option<SystemTime>,
 }
 impl Followed {
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
     pub fn verify(&self) -> io::Result<()> {
+        self.verify_from(&self.source)
+    }
+    pub fn verify_from(&self, source: &Path) -> io::Result<()> {
         let verify = || {
-            let path = self.source.canonicalize()?;
+            if source.file_name() != self.source.file_name() || !crate::cache::is_link(&fs::symlink_metadata(source)?) {
+                return Err(unavailable(Unavailable::Superseded));
+            }
+            #[cfg(windows)]
+            if !windows_link(source)? {
+                return Err(unavailable(Unavailable::Superseded));
+            }
+            let path = source.canonicalize()?;
             let current = inspect(&path)?;
             if path != self.target || current.identity != self.identity || current.created != self.created {
                 return Err(unavailable(Unavailable::Superseded));
@@ -49,6 +62,15 @@ pub(in crate::content) struct Captured {
     pub followed: Vec<Followed>,
 }
 impl Batch {
+    /// The root already represents every ordinary directory below it. Keep
+    /// only separately selected roots and explicitly followed destinations
+    /// between listings, not absolute path hints for each visited directory.
+    pub fn compact(&mut self) {
+        let targets: HashSet<_> = self.followed.iter().map(|guard| guard.target()).collect();
+        self.mappings
+            .retain(|mapping| mapping.logical.len() == 1 || targets.contains(mapping.path.as_path()));
+    }
+
     pub fn include(&mut self, path: &Path, logical: Vec<String>, fingerprint: &Fingerprint) {
         self.mappings.retain(|m| m.logical != logical);
         self.mappings.push(Mapping {

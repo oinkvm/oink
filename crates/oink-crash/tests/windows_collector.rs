@@ -1,16 +1,44 @@
 #![cfg(windows)]
 use oink_telemetry::{capture::Manifest, *};
+const CRASH: &str = "OINK_COLLECTOR_CRASH";
 #[test]
 #[ignore = "device: Windows native crash collector and dump cleanup"]
 fn native_child_is_extracted_locally_and_raw_dump_deleted() {
-    run_crash(false);
+    run_crash("native_child_is_extracted_locally_and_raw_dump_deleted", "raise", false);
+}
+#[test]
+#[ignore = "device: Windows stack overflow in a crashed child"]
+fn stack_overflow_keeps_thread_code_and_frames() {
+    let crash = run_crash("stack_overflow_keeps_thread_code_and_frames", "overflow", false);
+    assert_eq!(crash.exception_code, Some(0xc000_00fd));
+    assert_eq!(crash.exception_class, ExceptionClass::StackOverflow);
+    assert_eq!(crash.thread.as_ref().map(ThreadName::as_str), Some("oink-dnd"));
+}
+#[test]
+#[ignore = "device: Windows access violation in a system function of a crashed child"]
+fn access_violation_in_a_system_module_names_it_and_its_caller() {
+    let crash = run_crash(
+        "access_violation_in_a_system_module_names_it_and_its_caller",
+        "system",
+        false,
+    );
+    assert_eq!(crash.exception_code, Some(0xc000_0005));
+    assert_eq!(crash.thread.as_ref().map(ThreadName::as_str), Some("oink-dnd"));
+    assert!(
+        matches!(crash.frames().next(), Some(Frame::System { module, offset }) if !module.is_other() && *offset > 0),
+        "{crash:?}"
+    );
 }
 #[test]
 #[ignore = "device: Windows native crash collector without report consent"]
 fn native_child_local_diagnostics_does_not_require_report_consent() {
-    run_crash(true);
+    run_crash(
+        "native_child_local_diagnostics_does_not_require_report_consent",
+        "raise",
+        true,
+    );
 }
-fn run_crash(local_only: bool) {
+fn run_crash(test: &str, crash: &str, local_only: bool) -> SafeCrash {
     const KEY: &str = "OINK_COLLECTOR_UNIT_CHILD";
     let build = BuildContext {
         app_version: AppVersion {
@@ -54,22 +82,32 @@ fn run_crash(local_only: bool) {
             windows_sys::Win32::System::Diagnostics::Debug::SetErrorMode(
                 windows_sys::Win32::System::Diagnostics::Debug::SEM_NOGPFAULTERRORBOX,
             );
-            crash_outer();
         }
+        let crash = std::env::var(CRASH).unwrap();
+        let _ = std::thread::Builder::new()
+            .name("oink-dnd".into())
+            .spawn(move || match crash.as_str() {
+                "overflow" => {
+                    recurse(0);
+                }
+                // SAFETY: the invalid address is the point; the fault ends this child.
+                "system" => unsafe {
+                    windows_sys::Win32::System::SystemInformation::GetSystemTime(std::ptr::without_provenance_mut(
+                        std::hint::black_box(8),
+                    ))
+                },
+                // SAFETY: fatal exception in this isolated child.
+                _ => unsafe { crash_outer() },
+            })
+            .unwrap()
+            .join();
         std::process::exit(4);
     }
     let dir = tempfile::tempdir().unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            if local_only {
-                "native_child_local_diagnostics_does_not_require_report_consent"
-            } else {
-                "native_child_is_extracted_locally_and_raw_dump_deleted"
-            },
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .env(KEY, dir.path())
+        .env(CRASH, crash)
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -112,13 +150,20 @@ fn run_crash(local_only: bool) {
             oink_crash::staging::recover(&raw, later_grant, &manifest).is_empty(),
             "diagnostics-only crash must never be backfilled after a later grant"
         );
-        return;
+        return summary.crash;
     }
     let projected = oink_crash::staging::recover(&raw, consent, &manifest);
     assert_eq!(projected.len(), 1, "collector must produce one numeric native report");
-    assert_eq!(projected[0].0.exception_code, Some(0xe000_beef));
+    if crash == "raise" {
+        assert_eq!(projected[0].0.exception_code, Some(0xe000_beef));
+    }
     assert!(
-        projected[0].0.frames().count() > 1,
+        projected[0]
+            .0
+            .frames()
+            .filter(|f| matches!(f, Frame::Native { .. }))
+            .count()
+            > 1,
         "real local unwind must retain multiple shipped-image frames: {:?}",
         projected[0].0
     );
@@ -127,6 +172,15 @@ fn run_crash(local_only: bool) {
             .unwrap()
             .all(|f| !f.unwrap().path().extension().is_some_and(|e| e == "dmp"))
     );
+    projected[0].0.clone()
+}
+
+#[inline(never)]
+#[allow(unconditional_recursion)]
+fn recurse(depth: usize) -> usize {
+    let mut page = [0u8; 1024];
+    std::hint::black_box(&mut page);
+    recurse(depth + 1) + usize::from(page[depth % 1024])
 }
 
 #[inline(never)]

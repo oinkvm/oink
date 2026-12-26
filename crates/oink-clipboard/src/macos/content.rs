@@ -11,8 +11,8 @@ use crate::{
     store::{Batch, BatchId, StoreKind},
 };
 use objc2::{
-    AnyThread, ClassType, DefinedClass, define_class, msg_send,
-    rc::{Retained, autoreleasepool},
+    AnyThread, ClassType, DefinedClass, Message, define_class, msg_send,
+    rc::{Retained, Weak, autoreleasepool},
     runtime::ProtocolObject,
 };
 use objc2_app_kit::{
@@ -528,6 +528,7 @@ impl Translator for MacTranslator {
 }
 
 struct DataIvars {
+    item: Weak<NSPasteboardItem>,
     source: Arc<dyn Provider>,
     bindings: Vec<(String, RepresentationId)>,
     foreign: bool,
@@ -541,14 +542,21 @@ define_class!(
     unsafe impl NSObjectProtocol for DataProvider {}
     unsafe impl NSPasteboardItemDataProvider for DataProvider {
         #[unsafe(method(pasteboard:item:provideDataForType:))]
-        fn provide(&self, _board: Option<&NSPasteboard>, item: &NSPasteboardItem, ty: &NSPasteboardType) {
+        fn provide(&self, _board: Option<&NSPasteboard>, callback_item: *mut NSPasteboardItem, ty: &NSPasteboardType) {
+            // Late promises can carry another (or a freed) item: never touch
+            // the callback's pointer, serve only our own registered item.
+            // See pasteboard::promised_item.
+            let provider = self.retain();
+            let Some(item) = super::pasteboard::promised_item(Some(&provider.ivars().item), callback_item) else {
+                return;
+            };
             let callback = content::native_read::Callback::begin();
             let name = ty.to_string();
             if name == "public.file-url"
-                && let Some((node, urls)) = &self.ivars().file_urls
+                && let Some((node, urls)) = &provider.ivars().file_urls
             {
                 let mut trace = crate::copy_diagnostics::Read::begin(
-                    self.ivars().source.inventory().id,
+                    provider.ivars().source.inventory().id,
                     crate::copy_diagnostics::Stage::NativeRead,
                     RepresentationId(0),
                     7,
@@ -572,9 +580,9 @@ define_class!(
             // Several source representations can project to the same native
             // type. AppKit registers that type once, but every candidate retains
             // its own read/failure boundary in the original source order.
-            for (_, id) in self.ivars().bindings.iter().filter(|(n, _)| *n == name) {
+            for (_, id) in provider.ivars().bindings.iter().filter(|(n, _)| *n == name) {
                 let mut trace = crate::copy_diagnostics::Read::begin(
-                    self.ivars().source.inventory().id,
+                    provider.ivars().source.inventory().id,
                     crate::copy_diagnostics::Stage::NativeRead,
                     *id,
                     crate::copy_diagnostics::format(standard(&name)),
@@ -582,20 +590,20 @@ define_class!(
                 );
                 let mut decoded_link = false;
                 let result = (|| {
-                    let mut reader = self.ivars().source.open(*id)?;
+                    let mut reader = provider.ivars().source.open(*id)?;
                     let bytes = content::read_all(&mut reader)?;
-                    let inventory = self.ivars().source.inventory();
+                    let inventory = provider.ivars().source.inventory();
                     let representation =
                         content::find(&inventory, *id).ok_or_else(|| content::unavailable(Unavailable::NoSuchItem))?;
-                    if !self.ivars().foreign && representation.format == NativeFormat::Mac(name.clone()) {
+                    if !provider.ivars().foreign && representation.format == NativeFormat::Mac(name.clone()) {
                         return Ok(bytes);
                     }
                     if representation.standard == Some(StandardFormat::Url) {
-                        let link = if self.ivars().foreign {
+                        let link = if provider.ivars().foreign {
                             content::url::Link::decode(&bytes)?
                         } else {
                             content::url::capture(
-                                self.ivars().source.as_ref(),
+                                provider.ivars().source.as_ref(),
                                 &inventory,
                                 representation,
                                 &bytes,
@@ -605,10 +613,10 @@ define_class!(
                         decoded_link = true;
                         return link.render(ClipPlatform::Mac, &name);
                     }
-                    let translated = if self.ivars().foreign {
+                    let translated = if provider.ivars().foreign {
                         content::decode_standard(representation, &bytes)?
                     } else {
-                        MacTranslator.standard_with_source(representation, &bytes, self.ivars().source.as_ref())?
+                        MacTranslator.standard_with_source(representation, &bytes, provider.ivars().source.as_ref())?
                     };
                     if name == "public.tiff" {
                         let png = translated
@@ -680,12 +688,14 @@ define_class!(
 );
 impl DataProvider {
     fn new(
+        item: &NSPasteboardItem,
         source: Arc<dyn Provider>,
         bindings: Vec<(String, RepresentationId)>,
         foreign: bool,
         file_urls: Option<(NodeId, Arc<super::clipboard_files::FileUrls>)>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DataIvars {
+            item: Weak::new(item),
             source,
             bindings,
             foreign,
@@ -854,7 +864,13 @@ fn native_items_lazy(
                     _ => None,
                 })
             });
-            let provider = DataProvider::new(spec.contents.clone(), bindings, foreign, node.zip(lazy_urls.cloned()));
+            let provider = DataProvider::new(
+                &item,
+                spec.contents.clone(),
+                bindings,
+                foreign,
+                node.zip(lazy_urls.cloned()),
+            );
             // Replacing a registered file-url with setString moves that type
             // to the end on macOS. Register each slot once in source order,
             // setting the target URL immediately at its original position.
@@ -898,6 +914,7 @@ fn native_items_lazy(
             let ty = NSString::from_str("public.file-url");
             let ok = if let Some(lazy) = lazy_urls {
                 let provider = DataProvider::new(
+                    &item,
                     spec.contents.clone(),
                     Vec::new(),
                     foreign,
@@ -937,7 +954,7 @@ pub(super) fn write_lazy(
     lazy_urls: Option<Arc<super::clipboard_files::FileUrls>>,
     guard: &dyn Fn() -> std::io::Result<()>,
 ) -> Result<u64, ClipboardError> {
-    autoreleasepool(|_| {
+    let write = || {
         let native = native_items_lazy(spec, Some(urls), lazy_urls.as_ref())?;
         // The Oink clip marker: this clip's identity only, never content
         // (crate::dedupe). Immediate data, so a synchronizer copying the board
@@ -977,11 +994,15 @@ pub(super) fn write_lazy(
             },
         );
         Ok(count)
+    };
+    autoreleasepool(|_| {
+        super::pasteboard::item_call(write)
+            .map_err(|error| ClipboardError::ContentUnavailable(content::reason(&error)))?
     })
 }
 
 #[cfg(all(test, debug_assertions))]
-mod tests {
+pub(in crate::macos) mod tests {
     use super::*;
     define_class!(
         #[unsafe(super(NSObject))]
@@ -1725,6 +1746,170 @@ mod tests {
             target.clearContents();
         });
     }
+
+    const LATE_BOARD: &str = "OINK_TEST_LATE_PROMISE_BOARD";
+    pub(in crate::macos) const LATE_TYPE: &str = "example.private";
+
+    struct Counted(content::tests::Fixture, Arc<std::sync::atomic::AtomicUsize>);
+    impl Provider for Counted {
+        fn inventory(&self) -> Inventory {
+            self.0.inventory()
+        }
+        fn open(&self, id: RepresentationId) -> io::Result<crate::FileReader> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.open(id)
+        }
+        fn translator(&self) -> Arc<dyn Translator> {
+            self.0.translator()
+        }
+    }
+
+    /// An item lazily offering LATE_TYPE through a DataProvider whose source
+    /// reads are counted. Only the item (and AppKit) owns the provider.
+    pub(in crate::macos) fn counted_lazy_item(
+        opens: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Retained<NSPasteboardItem> {
+        let ty = NSString::from_str(LATE_TYPE);
+        let item = NSPasteboardItem::new();
+        let provider = DataProvider::new(
+            &item,
+            Arc::new(Counted(content::tests::fixture(), opens.clone())),
+            vec![(LATE_TYPE.into(), RepresentationId(2))],
+            false,
+            None,
+        );
+        assert!(item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &NSArray::from_slice(&[&*ty])));
+        item
+    }
+
+    /// Child half of the late-promise checks: an independent process asks the
+    /// private board for the lazily offered type. Returns false when this
+    /// process is not that child.
+    pub(super) fn run_late_promise_reader() -> bool {
+        let Ok(name) = std::env::var(LATE_BOARD) else {
+            return false;
+        };
+        autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+            println!("reading");
+            let data = board.dataForType(&NSString::from_str(LATE_TYPE));
+            println!("result={:?}", data.map(|data| data.to_vec()));
+        });
+        true
+    }
+
+    /// One late-promise round on a private board. `publish` returns the item
+    /// a provider was registered on (our own reference ends with this round's
+    /// write). An independent reader's fulfil request for LATE_TYPE stays
+    /// queued on the main run loop while a newer writeObjects replaces the
+    /// board, then AppKit delivers the old promise with the item now at that
+    /// index. `keep_old_item` keeps the replaced item alive (a different live
+    /// item); otherwise it is released, as in the crash. The provider must
+    /// ignore the callback and the newer clipboard must stay intact.
+    pub(in crate::macos) fn late_promise_round(
+        label: &str,
+        keep_old_item: bool,
+        publish: impl FnOnce() -> Retained<NSPasteboardItem>,
+    ) {
+        use objc2_foundation::{NSDate, NSRunLoop};
+        use std::{
+            io::BufRead,
+            process::{Command, Stdio},
+            sync::atomic::Ordering,
+            time::{Duration, Instant},
+        };
+        let ignored = &super::super::pasteboard::LATE_PROMISES_IGNORED;
+        autoreleasepool(|_| {
+            let board = crate::macos::test_pasteboard::new();
+            let ty = NSString::from_str(LATE_TYPE);
+            let (old, kept) = autoreleasepool(|_| {
+                let item = publish();
+                let old = Weak::from_retained(&item);
+                let kept = keep_old_item.then(|| item.clone());
+                assert!(board.writeObjects(&NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)])));
+                (old, kept)
+            });
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .env(LATE_BOARD, board.name().to_string())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "reading");
+            // The main run loop is not pumped here, so the reader's fulfil
+            // request waits as a queued block, as in the crash stack.
+            std::thread::sleep(Duration::from_millis(500));
+            // Like production: the next writeObjects (clearContents alone
+            // does not) releases the previous pasteboard items.
+            autoreleasepool(|_| {
+                let item = NSPasteboardItem::new();
+                assert!(item.setData_forType(&NSData::with_bytes(b"replacement"), &ty));
+                board.clearContents();
+                assert!(board.writeObjects(&NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)])));
+            });
+            assert_eq!(old.load().is_some(), keep_old_item, "{label}: old item lifetime");
+            let before = ignored.load(Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    panic!("{label}: late promise reader timed out");
+                }
+                NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+            }
+            let mut result = String::new();
+            stdout.read_line(&mut result).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{label}: late promise reader: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let current = board.dataForType(&ty).map(|data| data.to_vec());
+            let delivered = ignored.load(Ordering::SeqCst) - before;
+            eprintln!(
+                "LATE_PROMISE {label} keep_old_item={keep_old_item} ignored={delivered} reader {} board={current:?}",
+                result.trim()
+            );
+            assert_eq!(
+                delivered, 1,
+                "{label}: AppKit's late promise must reach the provider and be ignored"
+            );
+            assert_eq!(
+                current.as_deref(),
+                Some(&b"replacement"[..]),
+                "{label}: newer clipboard changed"
+            );
+            drop(kept);
+            // SAFETY: releaseGlobally is a public NSPasteboard selector; this
+            // check owns only its private board.
+            unsafe {
+                let _: () = msg_send![&*board, releaseGlobally];
+            }
+        });
+    }
+
+    pub(super) fn run_late_promise() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for keep_old_item in [true, false] {
+            let opens = Arc::new(AtomicUsize::new(0));
+            late_promise_round("data-provider", keep_old_item, || counted_lazy_item(&opens));
+            assert_eq!(opens.load(Ordering::SeqCst), 0, "late promise read the old source");
+        }
+        eprintln!("LATE_PROMISE data-provider passed");
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+pub(super) fn run_native_late_promise_reader() -> bool {
+    tests::run_late_promise_reader()
+}
+#[cfg(all(test, debug_assertions))]
+pub(super) fn run_native_late_promise() {
+    tests::run_late_promise();
 }
 
 #[cfg(all(test, debug_assertions))]

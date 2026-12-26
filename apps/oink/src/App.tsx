@@ -1,9 +1,10 @@
+import { IdentityNotice } from './window/IdentityNotice';
 import { hotkeyName, profileHotkeyConflict } from './arrange/profileHotkeys';
 import { LayoutProjectionPreview } from './arrange/projection';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Button, Confirmer, Icon, OinkProvider, Toaster, Tooltip, VisuallyHidden, mergeRefs, speed, toast } from 'oink-ui';
 import { ApiFailure, api, shell } from './api/client';
-import { agent, reportBackendFailure, start, useAgent } from './api/store';
+import { agent, reportBackendFailure, start, useAgent, useLocalAddressRefresh } from './api/store';
 import { inTauri } from './api/transport';
 import { presentControls, resourceAction } from './devices/project';
 import { useGrant } from './settings/useGrant';
@@ -41,7 +42,6 @@ import { UpgradeButton, UpgradeDialog } from './window/Upgrade';
 import { PackageDropArea, usePackageDrag } from './window/PackageDrop';
 import { PromoArea } from './window/PromoArea';
 import { StatusNotices } from './window/StatusNotices';
-import { observePanel } from './window/panel';
 import { revealWhenReady } from './window/ready';
 import { Onboarding, OnboardingLanguage } from './onboarding/Onboarding';
 import { LeaveDialog } from './devices/LeaveDialog';
@@ -61,9 +61,13 @@ import type { SectionId } from './settings/schema';
 import { problemText, tr, useLanguage } from './i18n';
 import { version } from './version';
 import './settings/settings.css';
-async function windowAction(action: 'minimize' | 'toggleMaximize' | 'close') {
+async function windowAction(action: 'minimize' | 'toggleMaximize' | 'close', platform: 'win' | 'mac') {
     if (!inTauri)
         return;
+    if (platform === 'win' && action !== 'close') {
+        await shell.mainCaption(action === 'minimize' ? 'minimize' : 'toggle_maximize');
+        return;
+    }
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     await getCurrentWindow()[action]();
 }
@@ -140,6 +144,7 @@ export function App() {
     const onboardingBusy = useRef(false);
     const onboardTimer = useRef(0);
     const onboarding = !remotePaused && view === 'main' && (onboard === null ? !!state.overview && !state.overview.onboarding_done : onboard !== 'off');
+    useLocalAddressRefresh(view === 'main' && navMode === 'add' && !remotePaused && !onboarding);
     useEffect(() => {
         if (view === 'main' && state.overview && onboard === null) setOnboard(state.overview.onboarding_done ? 'off' : 'on');
     }, [view, state.overview, onboard]);
@@ -214,7 +219,7 @@ export function App() {
     useEffect(() => { if (selectedGone) { setSelectedDevice(null); setSelected(null); setSelection([]); } }, [selectedGone]);
 
     useEffect(() => { void start(view); }, []);
-    useEffect(() => view !== 'panel' && inTauri ? revealWhenReady(() => { void shell.ready().catch(() => agent.fail('unavailable')); }) : undefined, [view]);
+    useEffect(() => inTauri ? revealWhenReady(() => { void shell.ready().catch(() => agent.fail('unavailable')); }) : undefined, [view]);
     useEffect(() => {
         if(!inTauri)return;
         let stopped=false;const stops:Array<()=>void>=[];
@@ -237,17 +242,13 @@ export function App() {
         if (!operatingRef.current && profiles?.snapshot) history.sync(profiles.snapshot);
     }, [profiles, operating]);
     useEffect(() => {
-        if (view !== 'panel' || !winEl || !self || !prefs.local) return;
-        return observePanel(winEl);
-    }, [view,winEl,self?.id,!!prefs.local]);
-    useEffect(() => {
         if (state.boot?.platform === 'windows' && prefs.local) void shell.setStatusIcon(prefs.local.show_status_icon).catch(() => agent.fail('unavailable'));
     }, [state.boot?.platform,prefs.local?.show_status_icon]);
     useEffect(() => {if(prefs.local)void shell.setLogLevel(prefs.local.log_level).catch(()=>agent.fail('unavailable'));},[prefs.local?.log_level]);
     useEffect(() => {if(prefs.local)void shell.setLanguage(prefs.local.ui_language).catch(()=>agent.fail('unavailable'));},[prefs.local?.ui_language]);
     useEffect(() => {
         const quality = view==='main'&&navMode==='settings'&&(section==='diagnostics'||query.trim().length>0);
-        void shell.liveViews({stats:false,card_signals:view==='main'||view==='panel',group_quality:quality,audio_quality:quality,diagnostics:false}).catch(()=>agent.fail('unavailable'));
+        void shell.liveViews({stats:false,card_signals:view==='main',group_quality:quality,audio_quality:quality,diagnostics:false}).catch(()=>agent.fail('unavailable'));
     },[view,navMode,section,query]);
     const fail = reportBackendFailure;
     const permissionPage = () => { setNavMode('settings'); setNavOpen(true); setJump({ section: 'permissions', n: Date.now() }); };
@@ -512,6 +513,11 @@ export function App() {
             native: current.native.map(n => n.device === reply.native.device ? reply.native : n) });
     }));
     const moveScreen = async (move: ScreenMove) => {
+        // A layout change can cancel a drag after its screen has already disappeared.
+        if (move.type === 'end' && (move.cancelled || !previewer.active)) {
+            previewer.cancel(); projection.close(); setScreenPreview(null);
+            return;
+        }
         const screen = screens.find(s => s.id === move.id), key = state.layout?.geometry.screens.find(s => `${s.key.device}:${s.key.display}` === move.id)?.key;
         if (!screen || !key) return;
         if (move.type === 'drag') {
@@ -520,7 +526,6 @@ export function App() {
             previewer.update({ x: move.desired.x / RENDER_SCALE, y: move.desired.y / RENDER_SCALE });
             return;
         }
-        if (move.cancelled || !previewer.active) { previewer.cancel(); projection.close(); setScreenPreview(null); return; }
         let reply: PreviewReply;
         try { reply = await previewer.finish(); }
         catch (e) {
@@ -560,7 +565,7 @@ export function App() {
     };
     useEffect(() => {
         const key = (event: KeyboardEvent) => {
-            if (onboarding || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
+            if (onboarding || packageDrag || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
             if (event.key.toLowerCase() === 'z') { event.preventDefault(); void travel(event.shiftKey ? 'redo' : 'undo'); }
             else if (event.ctrlKey && event.key.toLowerCase() === 'y') { event.preventDefault(); void travel('redo'); }
         };
@@ -657,9 +662,7 @@ export function App() {
         onGameMode: (id, mode) => { void invoke(id, 'game', mode); }, onSpeaker: speaker, onMicrophone: microphone, onGrantPermission: grantDevicePermission,
         onPause: (id, paused) => { void invoke(id, 'pause', paused); }, onLeave: setLeaveId,
         onEditAddress: id => { const device=devices.find(d=>d.id===id); if(device)void address.open(device); },
-        onShowWindow: () => { void shell.open('main').catch(fail); }, onAbout: () => { void shell.open('about').catch(fail); },
-        onQuit: () => { void shell.quit().catch(fail); },
-        onAccept: req => { if(view==='panel')void shell.open('main').then(()=>pairing.actions.accept(req)).catch(fail);else pairing.actions.accept(req); }, onReject: req => { void pairing.actions.reject(req).catch(fail); },
+        onAccept: req => pairing.actions.accept(req), onReject: req => { void pairing.actions.reject(req).catch(fail); },
         onPair: p => { void pairing.actions.connect(p).catch(fail); }, onBlock: p => { void pairing.actions.block(p).catch(fail); },
     };
     const visible = useMemo(()=>visibleScreens(screens, geometry, devices.map(d => {
@@ -694,11 +697,10 @@ export function App() {
     if (capturePermission) permissions.audio = capturePermission === 'authorized' ? 'granted' : capturePermission === 'not_required' ? 'not_required' : capturePermission === 'not_requested' ? 'not_determined' : capturePermission === 'unknown' ? 'unknown' : 'denied';
     const body = view === 'about' ? <AboutWindow platform={platform} open front build={state.boot?.build} version={state.boot?.version ?? version} stage={{ w: 360, h: 500 }} onFront={() => { }} onClose={() => { void shell.close(); }}/>
         : view === 'quit' ? <QuitDialog open container={null} onCancel={() => { void shell.close(); }} onQuit={() => { void shell.quit().catch(fail); }}/>
-                : view === 'panel' ? <div className="native-panel" ref={setWinEl}><SideContextMenu {...menu} standalone>{null}</SideContextMenu></div>
-                    : <SideContextMenu {...menu}>
+        : <SideContextMenu {...menu}>
       <DesktopWindow ref={mergeRefs(setWinEl)} platform={platform} covered={packageDrag || onboarding && onboard !== 'leaving'} coverBar={packageDrag ? <span className="package-drop-title">Oink</span> : onboarding && <OnboardingLanguage value={prefs.prefs.language} leaving={onboard === 'leaving'} onChange={v => prefs.set('language', v)}/>}
         cover={packageDrag ? <PackageDropArea platform={platform}/> : onboarding && <Onboarding key={onboardKey} platform={platform} pairing={pairing} perms={permissions} onGrant={grant} onOpenSettings={openPermissionSettings} preferences={prefs} container={winEl} leaving={onboard === 'leaving'} version={state.boot?.version ?? version} connected={devices.some(d => d.group === 'online')} onSkip={finishOnboarding} onFinish={finishOnboarding}/>}
-        state={{ maximized, minimized: false, closed: false }} active={windowActive} title={tr('显示器排列')} onMinimize={() => { void windowAction('minimize'); }} onToggleMaximize={() => { void windowAction('toggleMaximize'); }} onClose={() => { void windowAction('close'); }} onActivate={() => { }} navOpen={!remotePaused && navOpen} onSideBlank={clearSelection} onToggleNav={() => { if (remotePaused) return; if (navOpen) clearSelection(); setNavOpen(!navOpen); if (navMode !== 'devices')
+        state={{ maximized, minimized: false, closed: false }} active={windowActive} title={tr('显示器排列')} onMinimize={() => { void windowAction('minimize', platform); }} onToggleMaximize={() => { void windowAction('toggleMaximize', platform); }} onClose={() => { void windowAction('close', platform); }} onActivate={() => { }} navOpen={!remotePaused && navOpen} onSideBlank={clearSelection} onToggleNav={() => { if (remotePaused) return; if (navOpen) clearSelection(); setNavOpen(!navOpen); if (navMode !== 'devices')
                         setNavMode('devices'); }} pages={{ add: navMode === 'add', settings: navMode === 'settings' }} onSideAction={action => { if (action === 'quit') {
                         if (prefs.prefs.confirmQuit)
                             setQuitAsk(true);
@@ -731,16 +733,20 @@ export function App() {
           </div>
         </div>
         }
-        {!remotePaused && settingsMounted && <SettingsPage open={navMode === 'settings'} platform={platform} api={prefs} capsIme={state.input?.mac_caps_switches_input_source ?? null} query={query} jump={jump} onActive={setSection} version={state.boot?.version ?? version} upgrade={{ available: false, next: '' }} perms={permissions} onGrant={grant} onOpenPermissionSettings={openPermissionSettings} onLog={() => { }} onAbout={menu.onAbout} onBlocklist={() => setBlockedOpen(true)} layoutProfiles={<ProfileList state={profiles} platform={platform} hotkeys={profileHotkeys} onHotkey={setProfileHotkey} onRename={renameProfile} onDelete={deleteProfile}/>} onOnboarding={replayOnboarding}/>}
+        {!remotePaused && settingsMounted && <SettingsPage open={navMode === 'settings'} platform={platform} api={prefs} capsIme={state.input?.mac_caps_switches_input_source ?? null} query={query} jump={jump} onActive={setSection} version={state.boot?.version ?? version} upgrade={{ available: false, next: '' }} perms={permissions} onGrant={grant} onOpenPermissionSettings={openPermissionSettings} onLog={() => { }} onAbout={() => { void shell.open('about').catch(fail); }} onBlocklist={() => setBlockedOpen(true)} layoutProfiles={<ProfileList state={profiles} platform={platform} hotkeys={profileHotkeys} onHotkey={setProfileHotkey} onRename={renameProfile} onDelete={deleteProfile}/>} onOnboarding={replayOnboarding}/>}
       </DesktopWindow>
     </SideContextMenu>;
     // oink-ui ships built-in component strings (default aria labels, key names)
-    // in zh-CN and en-US only; Japanese and Korean use its English strings.
+    // in zh-CN and en-US only; every other language uses its
+    // English strings (Simplified text is not a fallback for Traditional readers).
     return <OinkProvider locale={language === 'zh-Hans' ? 'zh-CN' : 'en-US'} defaultAccent={DEFAULT_ACCENT.value}>
     <AppearanceSync local={prefs.local} presentation={prefs.presentation}/><div className="oink-app" data-package-drag={view==='main'&&packageDrag?'':undefined} data-view={view} data-platform={platform} data-edge-to-edge={maximized ? '' : undefined}>
       {view === 'main' && <div className="win-shadow" aria-hidden="true"><div className="win-shadow__shape"/></div>}
-      {body}{view === 'main' && !maximized && <ResizeEdges platform={platform}/>}{(view==='main'||view==='panel')&&!packageDrag&&<StatusNotices/>}
-      {winEl && <>{!onboarding && <PairDialog pairing={pairing} container={winEl}/>}<BlockListDialog loading={state.blocked === null} pending={unblocking} error={blockError} open={blockedOpen} blocked={pairing.blocked} container={winEl} onClose={() => setBlockedOpen(false)} onRemove={p => { setBlockError(null); setUnblocking(ids => [...ids,p.id]); void pairing.actions.unblock(p).catch(() => setBlockError(problemText('unavailable'))).finally(() => setUnblocking(ids => ids.filter(id => id !== p.id))); }}/>
+      {body}{view === 'main' && !maximized && <ResizeEdges platform={platform}/>}{view==='main'&&!packageDrag&&<StatusNotices/>}
+      {winEl && <>
+        {view === 'main' && state.overview && !onboarding && !remotePaused &&
+          <IdentityNotice container={winEl} onPair={() => { setNavMode('add'); setNavOpen(true); }}/> }
+        {!onboarding && <PairDialog pairing={pairing} container={winEl}/>}<BlockListDialog loading={state.blocked === null} pending={unblocking} error={blockError} open={blockedOpen} blocked={pairing.blocked} container={winEl} onClose={() => setBlockedOpen(false)} onRemove={p => { setBlockError(null); setUnblocking(ids => [...ids,p.id]); void pairing.actions.unblock(p).catch(() => setBlockError(problemText('unavailable'))).finally(() => setUnblocking(ids => ids.filter(id => id !== p.id))); }}/>
         {view === 'main' && <UpgradeDialog container={winEl}/>}
         {view === 'main' && <CreateProfileDialog open={createOpen} state={profiles} container={winEl} onClose={() => setCreateOpen(false)} onSubmit={createProfile}/>}
         <FileProviderDialog {...fileProvider.dialog} container={winEl}/>

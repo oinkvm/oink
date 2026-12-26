@@ -110,10 +110,11 @@ impl CurrentClipboard {
     }
 }
 impl SourceGrants {
-    /// Recheck the real system slot without rendering payloads. Hold fulfilment
-    /// exclusion across the probe and commit: Windows delayed rendering advances
-    /// the sequence before issue_for can persist its final key. A busy fulfilment
-    /// defers this pass, never blocks the clipboard observer.
+    /// Notifications arriving during delayed rendering wait on the blocking
+    /// worker for its final native key. A skipped notification may be the last.
+    pub fn has_clipboard_cache(&self) -> bool {
+        self.0.has_clipboard_cache.load(Ordering::Acquire)
+    }
     pub fn check_clipboard(&self, probe: impl FnOnce() -> io::Result<[u8; 32]>) -> io::Result<()> {
         self.check_clipboard_with(|_| probe().map(|key| (key, false)))
     }
@@ -121,71 +122,71 @@ impl SourceGrants {
         &self,
         probe: impl FnOnce(oink_foundation::content::OfferId) -> io::Result<([u8; 32], bool)>,
     ) -> io::Result<()> {
-        let Ok(_fulfilment) = self.0.fulfilment.try_lock() else {
+        if !self.has_clipboard_cache() {
+            return Ok(());
+        }
+        let _exclusive = self.0.fulfilment.lock().unwrap();
+        let Some(observed) = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .session
+            .clipboard
+            .as_ref()
+            .filter(|c| !c.roots.is_empty())
+            .map(|c| (c.offer, c.key))
+        else {
             return Ok(());
         };
+        let (key, same_live_source) = probe(observed.0)?;
         let mut state = self.0.state.lock().unwrap();
-        if !state.healthy {
-            return Err(unavailable(Unavailable::Permission));
-        }
-        let observed = state.journal.clipboard.as_ref().map(|current| probe(current.offer));
-        if let (Some(current), Some(Ok((key, same_live_source)))) = (&state.journal.clipboard, &observed) {
-            let key = *key;
-            if current.key == Some(key) {
-                state.clipboard_confirmed = true;
+        if let Some(current) = &mut state.session.clipboard
+            && (current.offer, current.key) == observed
+            && current.key != Some(key)
+        {
+            if same_live_source {
+                current.key = Some(key);
             } else {
-                let mut journal = state.journal.clone();
-                if *same_live_source && state.clipboard_confirmed {
-                    // Other lazy representations can render after file fulfilment.
-                    // The original native identity may validate that same owner;
-                    // checkpoint its advanced sequence without losing ownership.
-                    journal.clipboard.as_mut().unwrap().key = Some(key);
-                } else {
-                    journal.clipboard = None;
-                    lifetime::superseded(&mut journal);
-                }
-                self.persist(&journal)?;
-                state.journal = journal;
-                state.clipboard_confirmed = true;
+                self.replace_clipboard(&mut state, None)?;
             }
         }
-        self.expire_locked(&mut state, self.now_ms())?;
-        fulfilled::collect(&self.0.path, &state.journal)?;
-        observed.transpose().map(|_| ())
+        Ok(())
     }
-    /// Metadata from the source's actual clipboard. A nonzero stable native key
-    /// permits reuse across wire offer generations in this process. None means
-    /// superseded; no key permits only the same live registration to retain it.
+
+    /// A pause also relinquishes ownership: no later notification is guaranteed
+    /// while watching is off. Never change an independent Drop or real grant.
     pub fn observe_clipboard(&self, current: Option<ClipboardObservation>) -> io::Result<()> {
         let mut state = self.0.state.lock().unwrap();
-        if !state.healthy {
+        if !state.healthy && current.is_some() {
             return Err(unavailable(Unavailable::Permission));
         }
-        let mut journal = state.journal.clone();
-        let previous = journal.clipboard.take();
-        journal.clipboard = current.map(|(offer, key)| {
-            let retained = previous
-                .filter(|old| (state.clipboard_confirmed && old.offer == offer) || (key.is_some() && key == old.key));
-            let mut retained = retained.unwrap_or(CurrentClipboard {
-                offer,
-                key,
-                roots: Vec::new(),
-                native: Default::default(),
-            });
-            retained.offer = offer;
-            retained.key = key;
-            retained
+        self.replace_clipboard(&mut state, current)
+    }
+    fn replace_clipboard(&self, state: &mut State, current: Option<ClipboardObservation>) -> io::Result<()> {
+        let session = &mut state.session;
+        if let (Some(old), Some((offer, key))) = (&mut session.clipboard, current)
+            && (old.offer == offer || (key.is_some() && key == old.key))
+        {
+            old.offer = offer;
+            old.key = key;
+            return Ok(());
+        }
+        let previous = session.clipboard.take();
+        session.clipboard = current.map(|(offer, key)| CurrentClipboard {
+            offer,
+            key,
+            roots: Vec::new(),
+            native: Default::default(),
         });
-        lifetime::superseded(&mut journal);
-        self.persist(&journal)?;
-        state.journal = journal;
-        state.clipboard_confirmed = true;
-        drop(state);
-        // Never wait for an in-progress native fulfilment in the clipboard
-        // observer. A later send/observation/maintenance also performs collection.
-        if let Ok(_fulfilment) = self.0.fulfilment.try_lock() {
-            let state = self.0.state.lock().unwrap();
-            fulfilled::collect(&self.0.path, &state.journal)?;
+        if let Some(previous) = previous
+            && !previous.roots.is_empty()
+        {
+            session
+                .removals
+                .extend(previous.roots.into_iter().map(|root| root.snapshot));
+            session.retire(|g, _| g.clipboard);
+            self.cleanup(state)?;
         }
         Ok(())
     }

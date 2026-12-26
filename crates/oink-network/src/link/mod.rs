@@ -39,6 +39,8 @@ pub mod timing;
 pub mod types;
 mod wire;
 
+#[cfg(target_os = "macos")]
+pub use crate::qos::{AudioPriority, NetworkPriority};
 pub use events::{ConfigEvent, ConfigPort, LinkConnected, ModuleEvent, ModulePort};
 pub use low::{InboundLow, LowError, LowStream};
 pub use snapshot::{LinkEntry, LinkTable, SchedulerStatus, StreamCounters};
@@ -315,6 +317,11 @@ impl LinkLayer {
             .ok_or(LowError::Interrupted)?
             .open(link, kind, options)
             .await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn network_priority(&self) -> Arc<NetworkPriority> {
+        self.0.priority.clone()
     }
 
     /// Physical user activity, for pacing low-priority traffic (kept from the old layer).

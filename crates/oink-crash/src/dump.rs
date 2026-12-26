@@ -1,5 +1,5 @@
 //! Local-only minidump stack walking. No symbol names, memory, registers or
-//! runtime module paths cross the typed projection. No HTTP symbol features.
+//! module paths cross the typed projection; system modules keep a listed name. No HTTP symbol features.
 use minidump::{Minidump, MinidumpException, MinidumpModuleList, MinidumpSystemInfo, MinidumpThreadList, Module};
 use oink_telemetry::{
     capture::{Image, Manifest},
@@ -45,6 +45,7 @@ pub fn executable_image(path: &Path, slot: ImageSlot) -> Option<Image> {
 pub fn exception_class(code: u32) -> ExceptionClass {
     match code {
         0xc0000005 => ExceptionClass::BadAccess,
+        0xc00000fd => ExceptionClass::StackOverflow,
         0xc000001d => ExceptionClass::BadInstruction,
         0xc0000094 | 0xc000008e => ExceptionClass::Arithmetic,
         0x80000003 => ExceptionClass::Breakpoint,
@@ -157,6 +158,38 @@ fn bounded_layout(bytes: &[u8]) -> Option<()> {
     }
     Some(())
 }
+fn location(pc: u64, modules: &MinidumpModuleList, manifest: &Manifest, component: Component) -> Frame {
+    let Some(module) = modules.module_at_address(pc) else {
+        // Not in any module: generated code, or a call through a bad pointer.
+        return Frame::system(SystemModule::identify("other"), 0);
+    };
+    let offset = pc - module.base_address();
+    if let Some(id) = module.debug_identifier()
+        && let Some(image) = manifest.image(*id.uuid().as_bytes(), preferred(component))
+        && image.debug_age == id.appendix()
+        && offset < image.text_size
+    {
+        return Frame::Native {
+            image: image.slot,
+            offset,
+            debug_id: image.debug_id,
+            debug_age: image.debug_age,
+            code_id: image.code_id,
+            image_size: image.text_size,
+        };
+    }
+    Frame::system(system_module(&module.name), offset)
+}
+/// Only a module of the Windows directory may carry a system name.
+fn system_module(path: &str) -> SystemModule {
+    let system = std::env::var("SystemRoot").is_ok_and(|root| {
+        path.get(..root.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(&root))
+            && path[root.len()..].starts_with('\\')
+    });
+    let name = path.rsplit('\\').next().filter(|_| system);
+    SystemModule::identify(name.unwrap_or("other"))
+}
 pub fn extract(bytes: &[u8], manifest: &Manifest, build: BuildContext, component: Component) -> Option<SafeCrash> {
     let directory = std::env::current_exe().ok()?.parent()?.to_path_buf();
     extract_at(bytes, manifest, build, component, &directory)
@@ -188,8 +221,14 @@ pub fn extract_at(
     ) {
         return Some(crash);
     }
-    let context = exception.context(&system, None)?.into_owned();
-    let modules = dump.get_stream::<MinidumpModuleList>().ok()?;
+    // From here on a damaged dump costs frames, never the whole report.
+    let Ok(modules) = dump.get_stream::<MinidumpModuleList>() else {
+        return Some(crash);
+    };
+    let Some(context) = exception.context(&system, None) else {
+        return Some(crash);
+    };
+    let context = context.into_owned();
     // Do not open dump-supplied paths (including UNC shares). Only allow local
     // fixed binary directories, and verify the on-disk GUID+age against the dump.
     #[allow(unused_mut)]
@@ -237,11 +276,16 @@ pub fn extract_at(
     let provider = futures_executor::block_on(minidump_unwind::symbols::debuginfo::DebugInfoSymbolProvider::new(
         &system, &local,
     ));
-    let threads = dump.get_stream::<MinidumpThreadList<'_>>().ok()?;
-    let thread = threads
+    let Ok(threads) = dump.get_stream::<MinidumpThreadList<'_>>() else {
+        return Some(crash);
+    };
+    let Some(thread) = threads
         .threads
         .iter()
-        .find(|t| t.raw.thread_id == exception.raw.thread_id)?;
+        .find(|t| t.raw.thread_id == exception.raw.thread_id)
+    else {
+        return Some(crash);
+    };
     let memory = dump.get_memory().unwrap_or_default();
     let stack_memory = thread.stack_memory(&memory);
     let mut stack = minidump_unwind::CallStack::with_context(context);
@@ -260,7 +304,7 @@ pub fn extract_at(
         futures_executor::block_on(minidump_unwind::walk_stack(
             0,
             |index, _: &minidump_unwind::StackFrame| {
-                if index >= 256 {
+                if index >= 16384 {
                     std::panic::panic_any(());
                 }
             },
@@ -271,35 +315,40 @@ pub fn extract_at(
             &provider,
         ))
     }));
-    for (slot, frame) in crash
-        .frames
-        .iter_mut()
-        .flatten()
-        .zip(stack.frames.iter().filter_map(|frame| {
-            let module = modules.module_at_address(frame.instruction)?;
-            let id = module.debug_identifier()?;
-            let image = manifest.image(*id.uuid().as_bytes(), preferred(component))?;
-            let offset = frame.instruction.checked_sub(module.base_address())?;
-            if image.debug_age != id.appendix() || offset >= image.text_size {
-                return None;
-            }
-            Some(Frame::Native {
-                image: image.slot,
-                offset,
-                debug_id: image.debug_id,
-                debug_age: image.debug_age,
-                code_id: image.code_id,
-                image_size: image.text_size,
-            })
-        }))
-    {
-        *slot = Some(frame);
+    // Endless recursion can lie entirely in code that is not ours. The outermost
+    // frames then show who entered it, so a longer stack keeps both ends.
+    let frames = &stack.frames;
+    let (inner, outer) = if frames.len() > 64 {
+        (&frames[..32], &frames[frames.len() - 32..])
+    } else {
+        frames.split_at(frames.len().min(32))
+    };
+    let [inner_slots, outer_slots] = &mut crash.frames;
+    let slots = inner_slots.iter_mut().zip(inner);
+    for (slot, frame) in slots.chain(outer_slots.iter_mut().zip(outer)) {
+        *slot = Some(location(frame.instruction, &modules, manifest, component));
     }
     Some(crash)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_windows_directory_gives_a_module_its_system_name() {
+        let root = std::env::var("SystemRoot").unwrap();
+        assert_eq!(
+            system_module(&format!(r"{root}\SYSTEM32\ntdll.dll")).as_str(),
+            "ntdll.dll"
+        );
+        for path in [
+            format!(r"{root}\System32\poison.dll"),
+            format!(r"{root}Apps\ntdll.dll"),
+            r"C:\poison\ntdll.dll".into(),
+            "ntdll.dll".into(),
+        ] {
+            assert!(system_module(&path).is_other(), "{path}");
+        }
+    }
     #[test]
     fn descriptor_limits_precede_any_module_name_decoding() {
         let version = AppVersion {

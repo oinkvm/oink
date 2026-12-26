@@ -20,7 +20,60 @@ enum Phase {
     Starting,
     #[cfg(windows)]
     Waiting(String),
-    Finished(Result<(), String>),
+    Finished(Result<(), StartupError>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartupError {
+    Detail(String),
+    #[cfg(any(windows, test))]
+    AwaitingReboot,
+}
+impl From<String> for StartupError {
+    fn from(detail: String) -> Self {
+        Self::Detail(detail)
+    }
+}
+impl From<&str> for StartupError {
+    fn from(detail: &str) -> Self {
+        Self::Detail(detail.into())
+    }
+}
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Detail(detail) => f.write_str(detail),
+            #[cfg(any(windows, test))]
+            Self::AwaitingReboot => f.write_str("awaiting_reboot"),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum StartupStatus {
+    Text(String),
+    #[cfg(any(windows, test))]
+    Update {
+        #[serde(rename = "updateStage")]
+        stage: UpdateStage,
+    },
+}
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UpdateStage {
+    AwaitingReboot,
+}
+impl From<StartupError> for StartupStatus {
+    fn from(error: StartupError) -> Self {
+        match error {
+            StartupError::Detail(detail) => Self::Text(detail),
+            #[cfg(any(windows, test))]
+            StartupError::AwaitingReboot => Self::Update {
+                stage: UpdateStage::AwaitingReboot,
+            },
+        }
+    }
 }
 #[derive(Debug)]
 pub(crate) struct Startup(
@@ -44,7 +97,7 @@ impl Startup {
         matches!(*self.0.borrow(), Phase::Finished(Ok(())))
     }
     #[cfg(any(windows, test))]
-    pub(crate) fn finish(&self, result: Result<(), String>) {
+    pub(crate) fn finish(&self, result: Result<(), StartupError>) {
         self.0.send_replace(Phase::Finished(result));
     }
     #[cfg(windows)]
@@ -58,21 +111,21 @@ impl Startup {
             true
         });
     }
-    pub(crate) async fn status_after(&self, previous: Option<String>) -> String {
+    pub(crate) async fn status_after(&self, previous: Option<StartupStatus>) -> StartupStatus {
         let mut rx = self.0.subscribe();
         loop {
             let current = match &*rx.borrow_and_update() {
-                Phase::Starting => "starting".into(),
+                Phase::Starting => StartupStatus::Text("starting".into()),
                 #[cfg(windows)]
-                Phase::Waiting(detail) => detail.clone(),
-                Phase::Finished(Ok(())) => "ready".to_owned(),
-                Phase::Finished(Err(error)) => error.clone(),
+                Phase::Waiting(detail) => StartupStatus::Text(detail.clone()),
+                Phase::Finished(Ok(())) => StartupStatus::Text("ready".into()),
+                Phase::Finished(Err(error)) => error.clone().into(),
             };
             if previous.as_ref() != Some(&current) {
                 return current;
             }
             if rx.changed().await.is_err() {
-                return "backend_startup_cancelled".into();
+                return StartupStatus::Text("backend_startup_cancelled".into());
             }
         }
     }
@@ -88,7 +141,7 @@ impl Startup {
     #[cfg(windows)]
     pub(crate) fn retry(&self, session_change: bool) {
         self.0.send_if_modified(|state| {
-            if let Phase::Finished(Err(error)) = state {
+            if let Phase::Finished(Err(StartupError::Detail(error))) = state {
                 let allowed = if session_change {
                     error.starts_with("startup_session:")
                 } else {
@@ -112,10 +165,13 @@ impl Startup {
     }
 
     #[cfg(windows)]
-    pub(crate) async fn wait_for_retry(&self, error: String) {
-        let reason = error
-            .split_once(':')
-            .and_then(|(code, _)| code.strip_prefix("startup_"));
+    pub(crate) async fn wait_for_retry(&self, error: StartupError) {
+        let reason = match &error {
+            StartupError::Detail(detail) => detail
+                .split_once(':')
+                .and_then(|(code, _)| code.strip_prefix("startup_")),
+            StartupError::AwaitingReboot => None,
+        };
         if let Some(expected @ ("missing" | "stopped" | "disabled")) = reason {
             let (wake, mut changes) = tokio::sync::watch::channel(());
             // A missing registration needs a database subscription. For a live
@@ -149,18 +205,18 @@ impl Startup {
                     break;
                 }
                 tokio::select! {
-                    _ = self.status_after(Some(error.clone())) => return,
+                    _ = self.status_after(Some(error.clone().into())) => return,
                     change = changes.changed() => if change.is_err() {break;},
                 }
             }
         }
-        self.status_after(Some(error)).await;
+        self.status_after(Some(error.into())).await;
     }
     pub(crate) async fn wait(&self) -> Result<(), String> {
         let mut state = self.0.subscribe();
         loop {
             if let Phase::Finished(result) = state.borrow().clone() {
-                return result;
+                return result.map_err(|error| error.to_string());
             }
             state
                 .changed()
@@ -178,6 +234,9 @@ pub fn dispatch_args() -> Option<ExitCode> {
     match arg.as_str() {
         #[cfg(windows)]
         oink_agent::backend::REOPEN_FLAG => {
+            if crate::startup_windows::exit_for_servicing() {
+                return Some(ExitCode::SUCCESS);
+            }
             let result = wait_previous_pair(&oink_foundation::paths::data_dir()).and_then(|()| {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                 // Persistent UI command lines stay argument-free, as required by the
@@ -228,14 +287,74 @@ pub fn dispatch_args() -> Option<ExitCode> {
 
 /// Startup only; a Windows UI requests the SYSTEM launch broker exactly once.
 #[cfg(windows)]
-pub fn start_once(api: &RemoteApi, waiting: impl FnMut(String)) -> Result<(), String> {
+pub fn start_once(api: &RemoteApi, mut waiting: impl FnMut(String)) -> Result<(), StartupError> {
+    use oink_winsvc::startup_gate::{BOOT_RECOVERY_REMOVED, BOOT_RECOVERY_RUNNING};
+    let wait_for_recovery = |waiting: &mut dyn FnMut(String)| match oink_winsvc::startup_gate::boot_recovery() {
+        Ok(Some(recovery)) => {
+            waiting(BOOT_RECOVERY_RUNNING.into());
+            match recovery.wait() {
+                Ok(true) => Err(StartupError::from(BOOT_RECOVERY_REMOVED)),
+                Ok(false) => Ok(true),
+                Err(error) => {
+                    tracing::warn!(%error, "could not wait for Windows boot recovery");
+                    Ok(false)
+                }
+            }
+        }
+        Ok(None) => Ok(false),
+        Err(error) => {
+            tracing::warn!(%error, "could not inspect Windows boot recovery");
+            Ok(false)
+        }
+    };
+    wait_for_recovery(&mut waiting)?;
+    let result = start_backend(api, &mut waiting);
+    if result.is_err() {
+        // A runner can begin after the first probe, including while the
+        // already-running broker is processing the authenticated request.
+        if wait_for_recovery(&mut waiting)?
+            || matches!(&result, Err(StartupError::Detail(code)) if code == BOOT_RECOVERY_RUNNING)
+        {
+            return start_backend(api, waiting);
+        }
+    }
+    result
+}
+
+#[cfg(any(test, windows))]
+fn exit_reason(code: u32) -> String {
+    use oink_agent::host::{EXIT_BAD_IDENTITY, EXIT_IPC_PUBLICATION};
+    if code == u32::from(EXIT_BAD_IDENTITY) {
+        format!("startup_identity_file: {code}")
+    } else if code == u32::from(EXIT_IPC_PUBLICATION) {
+        format!("startup_ipc: {code}")
+    } else {
+        format!("backend_exited:{code}")
+    }
+}
+
+#[cfg(windows)]
+fn start_backend(api: &RemoteApi, waiting: impl FnMut(String)) -> Result<(), StartupError> {
+    if let Some(status) = oink_winsvc::update::installation_startup_status_without_update() {
+        return Err(status.into());
+    }
     let mut seen_owner = false;
     let launched = match oink_agent::instance::is_running(api.data_dir()) {
         Some(true) => {
             seen_owner = true;
             None
         }
-        Some(false) => Some(oink_winsvc::backend::start_observed(api.data_dir(), waiting).map_err(|e| e.to_string())?),
+        Some(false) => Some(
+            oink_winsvc::backend::start_with_update_stage(api.data_dir(), waiting).map_err(|e| {
+                if e.get_ref()
+                    .is_some_and(|inner| inner.is::<oink_winsvc::backend::AwaitingReboot>())
+                {
+                    StartupError::AwaitingReboot
+                } else {
+                    StartupError::Detail(e.to_string())
+                }
+            })?,
+        ),
         None => return Err("backend_ownership_unavailable".into()),
     };
     let deadline = Instant::now() + START_TIMEOUT;
@@ -245,11 +364,10 @@ pub fn start_once(api: &RemoteApi, waiting: impl FnMut(String)) -> Result<(), St
                 .exit_code()
                 .map_err(|e| format!("backend exit query failed: {e}"))?
         {
-            return Err(format!("backend_exited:{code}"));
+            return Err(exit_reason(code).into());
         }
-        // A live backend may still be retrying its endpoint publication after
-        // Windows scanner denial. Keep reading the file while that owner lives;
-        // the launch deadline only bounds acquiring ownership, not publication.
+        // A process lock proves ownership, not readiness. Bound legacy
+        // owners and hung processes by the same existing startup budget.
         let owned = match oink_agent::instance::is_running(api.data_dir()) {
             Some(true) => {
                 seen_owner = true;
@@ -267,10 +385,16 @@ pub fn start_once(api: &RemoteApi, waiting: impl FnMut(String)) -> Result<(), St
         api.reset_connections();
         match api.hello_with_timeout(Duration::from_millis(100)) {
             Ok(info) if launched.as_ref().is_none_or(|process| process.id() == info.pid) => {
-                return validate_running_backend(api);
+                if launched.is_none()
+                    && let Some(status) = oink_winsvc::update::installation_startup_status()
+                {
+                    return Err(status.into());
+                }
+                return validate_running_backend(api).map_err(Into::into);
             }
-            Ok(_) => {}
-            Err(error) if api.build_mismatch() => return Err(error.to_string()),
+            Ok(info) => return Err(format!("startup_ipc: unexpected backend pid {}", info.pid).into()),
+            Err(error) if api.build_mismatch() => return Err(error.to_string().into()),
+            Err(error) if Instant::now() >= deadline => return Err(format!("startup_ipc: {error}").into()),
             Err(_) => {}
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -344,6 +468,13 @@ pub fn require_normal_user_ui() -> std::io::Result<()> {
 #[cfg(test)]
 mod startup_wait_tests {
     use super::*;
+
+    #[test]
+    fn reports_identity_and_publication_failures_distinctly() {
+        assert_eq!(exit_reason(4), "startup_identity_file: 4");
+        assert_eq!(exit_reason(5), "startup_ipc: 5");
+        assert_eq!(exit_reason(1), "backend_exited:1");
+    }
     #[tokio::test]
     async fn pending_handoff_waits_without_reporting_backend_failure_and_wakes_all_requests() {
         let startup = std::sync::Arc::new(Startup::new(true));
@@ -368,16 +499,33 @@ mod startup_wait_tests {
         let startup = Startup::new(true);
         startup.finish(Err("startup_session: disconnected".into()));
         startup.retry(true);
-        assert_eq!(startup.status_after(None).await, "starting");
+        assert_eq!(startup.status_after(None).await, StartupStatus::Text("starting".into()));
         startup.retry(false);
         startup.finish(Err("backend_exited:17".into()));
         startup.retry(true);
-        assert_eq!(startup.status_after(None).await, "backend_exited:17");
+        assert_eq!(
+            startup.status_after(None).await,
+            StartupStatus::Text("backend_exited:17".into())
+        );
         startup.retry(false);
-        assert_eq!(startup.status_after(None).await, "starting");
+        assert_eq!(startup.status_after(None).await, StartupStatus::Text("starting".into()));
         startup.finish(Err("reading launch reply: broken pipe".into()));
         startup.retry(false);
         assert_eq!(startup.wait().await, Err("reading launch reply: broken pipe".into()));
+    }
+    #[tokio::test]
+    async fn start_status_exposes_the_typed_reboot_stage() {
+        let startup = Startup::new(true);
+        startup.finish(Err("awaiting_reboot".into()));
+        assert_eq!(
+            serde_json::to_value(startup.status_after(None).await).unwrap(),
+            "awaiting_reboot"
+        );
+        startup.finish(Err(StartupError::AwaitingReboot));
+        assert_eq!(
+            serde_json::to_value(startup.status_after(None).await).unwrap(),
+            serde_json::json!({"updateStage": "awaiting_reboot"})
+        );
     }
     #[tokio::test]
     async fn permanent_startup_failure_is_reported_without_losing_an_early_notification() {

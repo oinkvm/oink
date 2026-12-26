@@ -151,6 +151,61 @@ fn reflected_history() -> Vec<Router> {
 }
 
 #[test]
+fn mouse_disable_chord_preserves_remote_key_releases_and_held_sync() {
+    let mut nodes = nodes(&[SOURCE, TARGET]);
+    for router in &mut nodes {
+        focus(router, TARGET);
+    }
+    let mut settings = nodes[0].config().settings.clone();
+    settings.mouse_mode = InputMode::Disabled;
+    nodes[0].set_settings(settings);
+    let modifiers = [KeyCode::LEFT_CTRL, KeyCode::LEFT_ALT, KeyCode::LEFT_SHIFT];
+    let u = KeyCode::keyboard(0x18);
+
+    key(&mut nodes[0], LETTER, true, 10);
+    assert_eq!(flush(&mut nodes, 10), [injected_key(TARGET, LETTER, true)]);
+    for code in modifiers {
+        key(&mut nodes[0], code, true, 20);
+    }
+    flush(&mut nodes, 20);
+    key(&mut nodes[0], u, true, 30);
+    assert_eq!(flush(&mut nodes, 30), [injected_key(TARGET, u, true)]);
+    // Releasing A leaves exactly the escape chord. Both A and U have
+    // already reached the target, so both releases still belong there.
+    key(&mut nodes[0], LETTER, false, 40);
+    assert_eq!(flush(&mut nodes, 40), [injected_key(TARGET, LETTER, false)]);
+    assert!(nodes[0].heartbeat_messages(TARGET).iter().any(
+        |m| matches!(m, Message::Input(InputMsg::HeldSync { keys, .. }) if !keys.contains(&LETTER) && keys.contains(&u))
+    ));
+    key(&mut nodes[0], u, true, 50); // Repeat while exact must not claim the UP.
+    assert!(flush(&mut nodes, 50).is_empty());
+    key(&mut nodes[0], u, false, 60);
+    assert_eq!(flush(&mut nodes, 60), [injected_key(TARGET, u, false)]);
+
+    // This fresh U completes the chord. Its press, repeat and release stay
+    // on the source even when the one-second hold clears the disable.
+    key(&mut nodes[0], u, true, 70);
+    key(&mut nodes[0], u, true, 80);
+    assert!(flush(&mut nodes, 80).is_empty());
+    nodes[0].tick(1_000_069);
+    assert!(nodes[0].mouse_disabled());
+    nodes[0].tick(1_000_070);
+    assert!(!nodes[0].mouse_disabled());
+    key(&mut nodes[0], u, false, 1_000_080);
+    assert!(flush(&mut nodes, 1_000_080).is_empty());
+    for code in modifiers {
+        key(&mut nodes[0], code, false, 1_000_090);
+    }
+    flush(&mut nodes, 1_000_090);
+    assert!(
+        nodes[0]
+            .heartbeat_messages(TARGET)
+            .iter()
+            .any(|m| matches!(m, Message::Input(InputMsg::HeldSync { keys, .. }) if keys.is_empty()))
+    );
+}
+
+#[test]
 fn reflected_history_does_not_release_direct_tab_on_periodic_sync() {
     let mut nodes = reflected_history();
     key(&mut nodes[0], TAB, true, 30);

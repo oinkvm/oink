@@ -51,6 +51,12 @@ impl Default for ExternalInput {
 }
 
 impl ExternalInput {
+    /// A local-only synthetic DOWN still needs its Windows UP even when
+    /// there is a simultaneous swallowed hardware press of the same key.
+    pub fn held_locally(&self, vk: u8) -> bool {
+        !self.forward && self.keys[usize::from(vk)]
+    }
+
     /// Native callback order is the policy boundary. Preserve an entire chord /
     /// drag (including motion, wheel and repeats) until all external holds end.
     /// Physical and Oink input never enter this ledger.
@@ -189,8 +195,10 @@ mod tests {
     fn latest_toggle_wins_and_capture_gap_retires_unknown_holds_without_replaying() {
         let mut policy = ExternalInput::default();
         assert!(policy.local(Kind::Key(0x10, true), false));
+        assert!(policy.held_locally(0x10));
         assert!(policy.local(Kind::Move, true));
         assert!(policy.local(Kind::Key(0x10, false), false));
+        assert!(!policy.held_locally(0x10));
         assert!(policy.local(Kind::Move, false));
         assert!(!policy.local(Kind::Button(0, true), true));
         policy.gap();

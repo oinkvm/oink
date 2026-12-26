@@ -97,7 +97,7 @@ impl Node {
             .set(links.clone())
             .map_err(|_| anyhow::anyhow!("network already started"))?;
 
-        let group = ConfigModule::start_with_config(
+        let group = ConfigModule::start_for_profile(
             ConfigDeps {
                 config: self.inner.config.clone(),
                 owner_gate: self.inner.owner_gate.clone(),
@@ -108,6 +108,7 @@ impl Node {
                 application: Arc::new(Application(Arc::downgrade(&self.inner))),
             },
             self.inner.network.clone(),
+            self.profile(),
         )
         .context("start configuration owner")?;
         self.inner
@@ -170,6 +171,8 @@ impl Node {
         .await;
         let applied = group.applied();
         let settings = self.settings();
+        #[cfg(target_os = "macos")]
+        links.network_priority().set_enabled(settings.low_latency_network);
         let directory = self.log_dir().join("Diagnostics");
         let recorder = crate::diagnostics::Recorder::start_suspended(
             directory,
@@ -182,14 +185,18 @@ impl Node {
         .context("start diagnostic recorder")?;
         #[cfg(windows)]
         if self.inner.native_services {
-            self.inner.reports.set_local_capture(recorder.crash_target());
+            self.inner
+                .reports
+                .set_local_capture(recorder.crash_target(), !settings.diagnostics_enabled);
         }
         let mut recovery_guard = crate::diagnostics::StartupRecoveryGuard(Some(recorder.clone()));
         group
             .observe_layout(&recorder)
             .context("observe initial diagnostic layout")?;
         recorder.install_native_clock();
-        oink_input::native_lifecycle::set_lifecycle(settings.diagnostics_enabled);
+        oink_input::native_lifecycle::set_lifecycle(
+            settings.diagnostics_enabled && recorder.ensure_available().is_ok(),
+        );
         let trace = crate::diagnostics::input_trace::InputTrace::for_recorder(&recorder);
         let timing: Arc<dyn oink_foundation::handoff_timing::Observer> = trace.clone();
         oink_foundation::handoff_timing::set_observer(Arc::downgrade(&timing));
@@ -217,6 +224,8 @@ impl Node {
         let (input, notices) = InputThread::start(
             links.boot(),
             InputSnapshots {
+                #[cfg(target_os = "macos")]
+                priority: links.network_priority(),
                 mode_switch_in_callback: self.inner.mode_switch_in_callback,
                 capture_reports_key_repeat: self.inner.capture_reports_key_repeat,
                 local_input_transform: settings.input_transform.clone(),
@@ -302,6 +311,10 @@ impl Node {
         lock(&self.inner.tasks).extend(tasks);
         self.start_main_commands(receive)?;
         self.start_observers()?;
+        #[cfg(target_os = "macos")]
+        if self.inner.native_services {
+            self.start_computer_name_observer();
+        }
         recovery_guard.0 = None;
         *lock(&self.inner.group_unreadable) = None;
         self.emit_group();
@@ -336,14 +349,15 @@ impl Node {
 
 struct Application(std::sync::Weak<Inner>);
 impl crate::config_module::ConfigApplication for Application {
-    fn prepare_profile_join_with_target(
+    fn prepare_profile_join_with_projection(
         &self,
         intent: &oink_protocol::v1::dto::MergeIntent,
         target: &oink_protocol::v1::dto::GroupState,
+        projected: &oink_protocol::v1::dto::GroupState,
     ) -> Result<(), String> {
         let inner = self.0.upgrade().ok_or("backend stopped")?;
         Node { inner }
-            .prepare_profile_join(intent, target)
+            .prepare_profile_join(intent, target, projected)
             .map_err(|e| e.message)
     }
 
@@ -355,21 +369,8 @@ impl crate::config_module::ConfigApplication for Application {
         // Native visibility is a side effect of an accepted global layout.
         // A platform failure is reported by the owner path and must not make
         // a valid shared register fail C0 admission.
-        if let Err(error) = (crate::node::Node { inner: inner.clone() }).apply_global_layout_visibility(&layout) {
+        if let Err(error) = (crate::node::Node { inner }).apply_global_layout_visibility(&layout) {
             tracing::warn!(%error, "global layout visibility could not be applied locally");
-        }
-
-        if let Some(group) = inner.group.get() {
-            let roster = state.state.roster().map_err(|error| error.to_string())?;
-            let anchor = oink_network::roster::Anchor {
-                group: state.group(),
-                root: roster.root_id().map_err(|error| error.to_string())?.0,
-            };
-            // The configuration owner has already authorized this candidate.
-            // Signed self-removal is applied before the fresh group exists;
-            // close old-group surfaces before exposing that intermediate roster.
-            let roster = oink_network::roster::Roster::verify(roster, anchor).map_err(|error| error.to_string())?;
-            if group.applied().group != state.group() || !roster.contains(inner.me) {}
         }
         Ok(())
     }
@@ -398,6 +399,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
     }
     if !components.companions {
         removed.extend([
+            "oink.sync-lock/1",
             "oink.wallpaper/1",
             "oink.layout.projection/1",
             "oink.layout.preview/1",
@@ -436,6 +438,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
                 "oink.focus.local-click/1",
                 "oink.auto-unlock/1",
                 "oink.auto-unlock.sync/1",
+                "oink.sync-lock/1",
                 "oink.pointer.lock-escape/1",
                 "oink.pointer.entry-protection/1",
                 "oink.input.edge-trigger/1",

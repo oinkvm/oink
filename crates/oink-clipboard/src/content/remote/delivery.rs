@@ -109,6 +109,12 @@ impl Remote {
     /// Losing its ACK does not undo Stored. The source has its own bounded
     /// no-progress obligation and remembers duplicate receipts after cleanup.
     async fn report_terminal(&self) {
+        // Clipboard files use CloudLinkRequest without BeginDelivery, so
+        // there is no source obligation to acknowledge (also on 0.3.7).
+        // A Drop registers its obligation separately during authorization.
+        if self.0.files.is_some() && *self.0.demand.lock().unwrap() == Demand::Clipboard {
+            return;
+        }
         let Ok(delivery) = self.delivery_id() else { return };
         let receipt = self.receipt();
         let message = match receipt {

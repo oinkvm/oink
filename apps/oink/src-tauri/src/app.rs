@@ -10,10 +10,16 @@ use oink_agent::remote::RemoteApi;
 
 use crate::boot::BootInfo;
 
-pub(crate) const ERROR_REPORTER: &str = r#"window.addEventListener('keydown',e=>{if(e.key==='Escape'&&new URLSearchParams(location.search).get('view')==='panel'){e.preventDefault();window.__TAURI_INTERNALS__?.invoke('shell_close')}});window.addEventListener('error',e=>window.__TAURI_INTERNALS__?.invoke('frontend_error',{message:String(e.error||e.message)}));window.addEventListener('unhandledrejection',e=>window.__TAURI_INTERNALS__?.invoke('frontend_error',{message:String(e.reason)}));"#;
+pub(crate) const ERROR_REPORTER: &str = r#"window.addEventListener('error',e=>window.__TAURI_INTERNALS__?.invoke('frontend_error',{message:String(e.error||e.message)}));window.addEventListener('unhandledrejection',e=>window.__TAURI_INTERNALS__?.invoke('frontend_error',{message:String(e.reason)}));"#;
 
 #[tauri::command]
-async fn startup_status(state: State<'_, Backend>) -> Result<String, ()> {
+fn identity_rebuilt_notice(dismiss: bool) -> Result<bool, String> {
+    oink_agent::host::identity_recovery::notice(&oink_foundation::paths::data_dir(), dismiss)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn startup_status(state: State<'_, Backend>) -> Result<crate::service::StartupStatus, ()> {
     Ok(state.startup.status_after(None).await)
 }
 #[tauri::command]
@@ -90,6 +96,8 @@ pub(crate) struct Backend {
     pub(crate) uninstalling: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) api: Option<Arc<dyn AgentApi>>,
     boot: BootInfo,
+    #[cfg(windows)]
+    pub(crate) quitting: std::sync::atomic::AtomicBool,
     update_window: Arc<crate::update_window::Owner>,
     update_follow: crate::update_window::Follow,
     pub(crate) startup: crate::service::Startup,
@@ -97,6 +105,13 @@ pub(crate) struct Backend {
     capture: Mutex<Option<oink_agent::telemetry::UiCapture>>,
     pub(crate) control: Mutex<Option<oink_agent::ipc::UiControl>>,
     _ui_lock: Option<oink_agent::instance::InstanceLock>,
+}
+
+#[cfg(windows)]
+impl Backend {
+    pub(crate) fn allows_main(&self, visible: bool) -> bool {
+        !self.quitting.load(std::sync::atomic::Ordering::Acquire) && self.update_window.allows_main(visible)
+    }
 }
 
 /// A duplicate never creates a second UI. Manual launches ask the existing
@@ -146,10 +161,17 @@ fn hand_off_to_running_ui(api: &RemoteApi, launched_at_login: bool) -> bool {
 /// Explicit product quit stops sharing; closing the UI never does.
 #[cfg(windows)]
 fn quit_app(app: &AppHandle) {
-    let remote = app.state::<Backend>().remote.clone();
+    let backend = app.state::<Backend>();
+    backend.quitting.store(true, std::sync::atomic::Ordering::Release);
+    let remote = backend.remote.clone();
     if let Some(remote) = remote {
+        let handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             if let Err(error) = remote.request_stop() {
+                handle
+                    .state::<Backend>()
+                    .quitting
+                    .store(false, std::sync::atomic::Ordering::Release);
                 tracing::error!(%error, "could not stop backend");
             }
         });
@@ -375,6 +397,8 @@ pub fn run() {
             uninstalling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             api,
             boot,
+            #[cfg(windows)]
+            quitting: std::sync::atomic::AtomicBool::new(false),
             update_window: Arc::new(crate::update_window::Owner::default()),
             update_follow: crate::update_window::Follow::default(),
             startup: crate::service::Startup::new(cfg!(windows)),
@@ -386,7 +410,7 @@ pub fn run() {
             _ui_lock: ui_lock,
         })
         .invoke_handler(tauri::generate_handler![
-            boot_info, startup_status, startup_retry, startup_details, startup_open_logs, startup_open_services,
+            boot_info, identity_rebuilt_notice, startup_status, startup_retry, startup_details, startup_open_logs, startup_open_services,
             open_diagnostics_folder,
             frontend_error,
             frontend_notice,
@@ -396,10 +420,10 @@ pub fn run() {
             crate::shell::shell_open,
             crate::shell::shell_ready,
             crate::shell::shell_close,
+            #[cfg(windows)]
+            crate::main_window_windows::shell_main_caption,
             crate::shell::shell_titlebar_center,
             crate::shell::shell_start_title_drag,
-            crate::shell::shell_resize_panel,
-            crate::shell::shell_show_panel,
             crate::commands::read_attribution,
             crate::commands::shell_alignment_haptic,
             crate::commands::shell_open_url,
@@ -475,7 +499,7 @@ pub fn run() {
                     loop {
                         let next = observer.state::<Backend>().startup.status_after(previous).await;
                         let _ = observer.emit_to("main", "startup-changed", &next);
-                        if next == "ready" {break;}
+                        if matches!(&next, crate::service::StartupStatus::Text(text) if text == "ready") {break;}
                         previous = Some(next);
                     }
                 });
@@ -506,6 +530,12 @@ pub fn run() {
                         match result {
                             Ok(()) => break,
                             Err(error) => {
+                                // The worker can begin switching after the process
+                                // entry check while the broker request is in flight.
+                                if crate::startup_windows::exit_for_servicing() {
+                                    connected.exit(0);
+                                    return;
+                                }
                                 tracing::error!(%error, "backend startup failed");
                                 let state = connected.state::<Backend>();
                                 state.startup.finish(Err(error.clone()));
@@ -516,7 +546,7 @@ pub fn run() {
                                 if !presented { presented = true; show_main(&connected); }
                                 // A WTS notification may race the broker's rejection. Consume
                                 // that activation once, even if it arrived before finish().
-                                if error.starts_with("startup_session:") && state.startup.session_revision() != revision
+                                if matches!(&error, crate::service::StartupError::Detail(text) if text.starts_with("startup_session:")) && state.startup.session_revision() != revision
                                     && oink_winsvc::session::current_launch_allowed() {
                                     state.startup.retry(true);
                                 }
@@ -541,8 +571,7 @@ pub fn run() {
                     crate::service::follow(
                         &remote,
                         |_| {
-                            // The status panel may already be visible. Release its
-                            // initial reads only after the event stream is attached.
+                            // Release initial reads only after the event stream is attached.
                             #[cfg(windows)]
                             {
                                 connected.state::<Backend>().startup.finish(Ok(()));
@@ -599,7 +628,7 @@ pub fn run() {
         // races Dock's asynchronous registration and can leave a zero-width
         // tile although the UI reports Regular (observed on macOS 26). The first
         // normal-window request now makes the only Accessory -> Regular change;
-        // panel/login launches never create an initial Regular Dock tile.
+        // login launches never create an initial Regular Dock tile.
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
         app
     };
@@ -619,7 +648,7 @@ pub fn run() {
             event: tauri::WindowEvent::Focused(true),
             ..
         } = &event
-            && crate::shell_policy::View::from_label(label).is_some_and(crate::shell_policy::View::normal)
+            && crate::shell_policy::View::from_label(label).is_some()
         {
             // The first Accessory→Regular activation registers the Dock tile
             // asynchronously. Reapply once focus confirms that activation.
@@ -647,20 +676,18 @@ pub fn run() {
                     }
                     #[cfg(windows)]
                     crate::app_icon::closed(handle, label);
+                    let label = label.clone();
+                    on_main(handle, move |app| crate::shell::window_destroyed(app, &label));
                 }
                 _ => crate::live_views::refresh(handle),
             }
         }
-        if let tauri::RunEvent::WindowEvent { label, event, .. } = &event {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                let label = label.clone();
-                crate::app::on_main(handle, move |app| crate::shell::window_destroyed(app, &label));
-            }
-            #[cfg(windows)]
-            if label == "panel" && matches!(event, tauri::WindowEvent::Focused(false)) {
-                crate::shell::panel_lost_focus(handle);
-            }
-            let _ = label;
+        #[cfg(windows)]
+        if matches!(&event, tauri::RunEvent::ExitRequested { code: Some(_), .. }) {
+            handle
+                .state::<Backend>()
+                .quitting
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event {
             // Last-window close destroys its WebView, leaving an empty event loop
@@ -704,7 +731,6 @@ fn show_background(app: &AppHandle) {
 }
 
 fn show_main_on_main(app: &AppHandle) {
-    crate::shell::close_panel(app);
     crate::shell::open_normal(app, crate::shell_policy::View::Main);
 }
 
@@ -801,9 +827,6 @@ fn forward_events(app: &AppHandle) {
         // must not request backend stop before the installer receives its lease.
         if matches!(ev, ApiEvent::ExitForUpdate) {
             handle.exit(0);
-        }
-        if let ApiEvent::TogglePanel(anchor) = ev {
-            crate::shell::toggle_panel(&handle, *anchor);
         }
         // 紧急暂停：本机触发时把主窗口弹到前台（界面显示「共享已暂停」与「恢复共享」）；
         // 其他设备触发时只在托盘提示（Overview 随后更新托盘文字）。

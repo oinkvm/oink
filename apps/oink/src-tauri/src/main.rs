@@ -31,6 +31,10 @@ fn run() -> std::process::ExitCode {
     if let Some(code) = oink_ui::installer_finish::dispatch_args() {
         return code;
     }
+    #[cfg(windows)]
+    if oink_ui::startup_windows::exit_for_servicing() {
+        return std::process::ExitCode::SUCCESS;
+    }
     if let Some(code) = oink_autostart::handle_autostart_arg() {
         return code;
     }

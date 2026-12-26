@@ -40,6 +40,61 @@ fn main() {
         )
         .expect("build Windows UI resources");
     } else {
+        #[cfg(target_os = "macos")]
+        if target_os == "macos" {
+            build_title_touch();
+        }
         tauri_build::build();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn build_title_touch() {
+    use std::{env, path::PathBuf, process::Command};
+
+    let source = "native/TitleTouch.swift";
+    println!("cargo:rerun-if-changed={source}");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        other => panic!("unsupported macOS architecture {other}"),
+    };
+    let target = format!("{arch}-apple-macosx14.2");
+    let swiftc = Command::new("xcrun").args(["--find", "swiftc"]).output().unwrap();
+    assert!(swiftc.status.success(), "find Swift compiler");
+    let compiler = PathBuf::from(String::from_utf8(swiftc.stdout).unwrap().trim());
+    let sdk = Command::new("xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .unwrap();
+    assert!(sdk.status.success(), "find macOS SDK");
+    let sdk = String::from_utf8(sdk.stdout).unwrap();
+    let sdk = sdk.trim();
+    let status = Command::new(&compiler)
+        .args([
+            "-swift-version",
+            "5",
+            "-parse-as-library",
+            "-O",
+            "-sdk",
+            sdk,
+            "-target",
+            &target,
+            "-emit-library",
+            "-static",
+            "-module-name",
+            "OinkTitleTouch",
+            source,
+            "-o",
+        ])
+        .arg(out.join("libOinkTitleTouch.a"))
+        .status()
+        .expect("compile macOS title touch gesture");
+    assert!(status.success(), "compile macOS title touch gesture");
+    let runtime = compiler.parent().unwrap().join("../lib/swift/macosx");
+    println!("cargo:rustc-link-search=native={}", runtime.display());
+    println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=OinkTitleTouch");
 }

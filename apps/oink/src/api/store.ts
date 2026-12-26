@@ -1,8 +1,9 @@
-import { useSyncExternalStore } from 'react';
+import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { toast } from 'oink-ui';
 import { api, call, onAgentEvent, shell } from './client';
 import { ApiFailure, toFailure, inTauri, transport } from './transport';
 import { problemText, tr } from '../i18n';
+import { startupMessages } from '../i18n/problems';
 import type * as T from './types';
 import type { DeviceCardsView, DeviceControlCompleted, DeviceControlReply } from './cards';
 import { pairingApi } from './pairing';
@@ -68,8 +69,8 @@ export function newerProfiles(current: LayoutProfilesState | null, incoming: Lay
 }
 
 export function backendFailureDetail(detail: string): string {
-  if (detail.includes('oink_update_storage_unsafe')) return tr('Oink 的更新存储权限不安全，请运行最新安装包修复。');
-  if (detail.includes('oink_update_in_progress')) return tr('Oink 正在完成更新，请稍候再打开。若长时间未完成，请运行最新安装包修复。');
+  if (detail.includes('oink_update_storage_unsafe')) return [tr(startupMessages.storage[0]), tr(startupMessages.storage[1])].join(' — ');
+  if (detail.includes('oink_update_in_progress')) return [tr(startupMessages.update[0]), tr(startupMessages.update[1])].join(' — ');
   const exited = /^backend_exited:(\d+)$/.exec(detail);
   return exited ? tr('后台启动后退出（退出码 {0}）', `${exited[1]} / 0x${Number(exited[1]).toString(16).toUpperCase().padStart(8,'0')}`) : detail;
 }
@@ -120,6 +121,7 @@ export function createAgentStore() {
       case 'no_shared_microphone': return void toast.info({title:tr('当前没有设备共享麦克风')});
       case 'device_cards': {
         const cards=acceptSnapshot(state.cards,event.data);
+        if (cards === state.cards) return;
         if (cards) cardSignals.seed(cards);
         revisions.set('cards',(revisions.get('cards')??0)+1);
         return set({cards});
@@ -243,24 +245,26 @@ async function warmMicrophonePlugin(generation:number):Promise<void> {
 }
 /** The main shell can show the launch diagnosis before any backend-dependent
  * query runs. A watch on native state also covers errors before WebView creation. */
-export async function waitForStartup(show: (detail: string) => void): Promise<void> {
+export type StartupStatus = string | { updateStage: 'awaiting_reboot' };
+
+export async function waitForStartup(show: (status: StartupStatus) => void): Promise<void> {
   if (!inTauri) return;
   const {listen} = await import('@tauri-apps/api/event');
   let connected!: () => void;
   const ready = new Promise<void>(resolve => { connected = resolve; });
-  const present = (state: string) => {
+  const present = (state: StartupStatus) => {
     if (state === 'ready') connected();
     else if (state !== 'starting') show(state);
   };
   let received = false;
-  const stop = await listen<string>('startup-changed', event => {
+  const stop = await listen<StartupStatus>('startup-changed', event => {
     received = true;
     present(event.payload);
   });
   try {
     // Listen first. A notification during the snapshot read is newer than or
     // equivalent to the snapshot. Backend readiness is terminal for this UI.
-    const state = await transport.shell<string>('startup_status');
+    const state = await transport.shell<StartupStatus>('startup_status');
     if (!received || state === 'ready') present(state);
     await ready;
   } finally { stop(); }
@@ -272,13 +276,13 @@ export function start(view = 'main'): Promise<void> {
       stopped = await onAgentEvent(agent.receive);
       const boot = await shell.bootInfo();
       agent.adopt('boot', boot);
-      if(view!=='main'&&view!=='panel'){await agent.refresh('localPreferences',()=>call<import('../settings/model').LocalPreferences>('ui_preferences'));return;}
+      if(view!=='main'){await agent.refresh('localPreferences',()=>call<import('../settings/model').LocalPreferences>('ui_preferences'));return;}
       const settle = (queries: Promise<void>[]) => Promise.allSettled(queries.map(p => p.catch(requestFailure)));
       // These snapshots do not decide the initial route or its layout. In
       // particular, wallpaper extraction must not hold onboarding at alpha zero.
       void settle([
         warmMicrophonePlugin(warmupGeneration), agent.refresh('diagnostics', api.diagnosticsStatus), agent.refresh('update', api.updateStatus), agent.refresh('blocked', api.blockedDevices),
-        agent.refresh('network', api.networkInfo), agent.refresh('nearby', pairingApi.nearby), agent.refresh('pairings', pairingApi.pairings),
+        agent.refresh('nearby', pairingApi.nearby), agent.refresh('pairings', pairingApi.pairings),
         agent.refresh('wallpapers', async () => Object.fromEntries((await api.wallpapers(true)).map(w => [`${w.key.device}:${w.key.display}`, w.image]))),
       ]);
       await settle([
@@ -296,3 +300,13 @@ export function start(view = 'main'): Promise<void> {
 }
 export function stop() { warmupGeneration++; if(microphoneWarmup!==null)clearTimeout(microphoneWarmup); microphoneWarmup=null; stopped?.(); stopped = null; starting = null; agent.reset(); }
 export function useAgent(): AgentState { return useSyncExternalStore(agent.subscribe, agent.get); }
+
+/** Local addresses have no change event. The sidebar retains SelfInfo between visits. */
+export function useLocalAddressRefresh(visible: boolean) {
+  useLayoutEffect(() => {
+    if (!visible) return;
+    // Clear the old address before paint and invalidate replies from earlier visits.
+    agent.adopt('network', null);
+    void agent.refresh('network', api.networkInfo).catch(requestFailure);
+  }, [visible]);
+}

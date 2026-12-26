@@ -111,6 +111,19 @@ try {
   rmSync(aboutTemp,{recursive:true,force:true});
 }
 const components=[];
+// Local path packages normally belong to Oink. The tao 0.37 backport is a
+// third-party exception. Keep its original archive and both upstream notices.
+const tao = metadata.packages.find(p=>!p.source && p.name==='tao' && p.version==='0.37.1');
+if (tao) {
+  const reachable = reachability.get(tao.id);
+  const texts = localNotices(dirname(tao.manifest_path));
+  if (!reachable || texts.length!==2 || tao.license!=='Apache-2.0') throw Error('Unexpected vendored tao metadata');
+  components.push(base({id:'cargo:tao@0.37.1', name:tao.name, version:tao.version, ecosystem:'cargo',
+    repository:httpUrl(tao.repository), source:{url:'https://crates.io/api/v1/crates/tao/0.37.1/download',
+      integrity:'sha256:f37f381f4e048e6cdf038b5705f8cf14ad108279d46eb968140a7b291aba9400'},
+    licenseExpression:tao.license, selectedLicense:select(tao.license), modified:true,
+    scope:sorted(reachable.scope), platforms:sorted(reachable.platforms)},texts));
+}
 for (const entry of rust.crates) {
   const p = entry.package;
   if (!p.source) continue;

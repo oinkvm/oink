@@ -59,13 +59,37 @@ pub fn start_tracked(data_dir: &Path) -> io::Result<StartedProcess> {
 /// Reports confirmed service readiness waits, before sending any launch request.
 pub fn start_observed(data_dir: &Path, waiting: impl FnMut(String)) -> io::Result<StartedProcess> {
     let exe = std::env::current_exe()?;
-    request(data_dir, exe.parent().ok_or_else(denied)?, false, waiting)
+    request(data_dir, exe.parent().ok_or_else(denied)?, LaunchKind::Start, waiting)
+}
+pub fn start_with_update_stage(data_dir: &Path, waiting: impl FnMut(String)) -> io::Result<StartedProcess> {
+    let exe = std::env::current_exe()?;
+    request(
+        data_dir,
+        exe.parent().ok_or_else(denied)?,
+        LaunchKind::StartWithStage,
+        waiting,
+    )
 }
 pub fn reopen(data_dir: &Path) -> io::Result<u32> {
-    request(data_dir, &std::env::current_dir()?, true, |_| {}).map(|process| process.id())
+    request(data_dir, &std::env::current_dir()?, LaunchKind::Reopen, |_| {}).map(|process| process.id())
 }
 pub fn start_in(data_dir: &Path, directory: &Path) -> io::Result<u32> {
-    request(data_dir, directory, false, |_| {}).map(|process| process.id())
+    request(data_dir, directory, LaunchKind::Start, |_| {}).map(|process| process.id())
+}
+#[derive(Debug)]
+pub struct AwaitingReboot;
+impl std::fmt::Display for AwaitingReboot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("awaiting_reboot")
+    }
+}
+impl std::error::Error for AwaitingReboot {}
+
+#[derive(Clone, Copy, Debug)]
+enum LaunchKind {
+    Start,
+    StartWithStage,
+    Reopen,
 }
 /// Owns only SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION, never input,
 /// mutation, token or duplication rights to the UIAccess process.
@@ -96,7 +120,7 @@ impl StartedProcess {
 fn request(
     data_dir: &Path,
     directory: &Path,
-    reopen: bool,
+    kind: LaunchKind,
     mut waiting: impl FnMut(String),
 ) -> io::Result<StartedProcess> {
     if !security::client_installation()? {
@@ -118,13 +142,31 @@ fn request(
     }
     environment.push(0);
     crate::launch_recipe::validate_environment(&environment)?;
-    let message = if reopen {
-        BackendLaunch::Reopen { environment, directory }
-    } else {
-        BackendLaunch::Start { environment, directory }
+    let message = match kind {
+        LaunchKind::Start => BackendLaunch::Start { environment, directory },
+        LaunchKind::StartWithStage => BackendLaunch::StartWithStage { environment, directory },
+        LaunchKind::Reopen => BackendLaunch::Reopen { environment, directory },
     };
     let reply = crate::launch_recipe::wait_for_prelogin_exit(
-        || exchange_observed(message.clone(), &mut waiting),
+        || {
+            let reply = exchange_observed(message.clone(), &mut waiting)?;
+            // A verified 0.3.x broker rejects the unknown opcode before any launch.
+            // Only retry this definite protocol rejection, never an ambiguous I/O error.
+            if let (BackendLaunch::StartWithStage { environment, directory }, BackendLaunch::Failed { error }) =
+                (&message, &reply)
+                && error.strip_prefix("OinkInput 无法启动 UIAccess 后台：")
+                    == Some(crate::backend_launch::INVALID_FRAME)
+            {
+                return exchange_observed(
+                    BackendLaunch::Start {
+                        environment: environment.clone(),
+                        directory: directory.clone(),
+                    },
+                    &mut waiting,
+                );
+            }
+            Ok(reply)
+        },
         |process_handle| {
             // SAFETY: only a verified service reply supplies this synchronize-only handle.
             let previous = Handle::new(process_handle as usize as HANDLE)?;
@@ -142,10 +184,13 @@ fn request(
             // SAFETY: the verified SYSTEM broker duplicated this owned handle
             // into the requesting process before replying on this exact pipe.
             let process = Handle::new(process_handle as usize as HANDLE)?;
-            tracing::info!(pid, reopen, "OinkInput backend entry created");
+            tracing::info!(pid, ?kind, "OinkInput backend entry created");
             Ok(StartedProcess { process, pid })
         }
         BackendLaunch::Failed { error } => Err(io::Error::other(error)),
+        BackendLaunch::AwaitingReboot if matches!(kind, LaunchKind::StartWithStage) => {
+            Err(io::Error::other(AwaitingReboot))
+        }
         _ => Err(denied()),
     }
 }
@@ -162,7 +207,8 @@ fn exchange_observed(message: BackendLaunch, waiting: &mut impl FnMut(String)) -
     // At logon the interactive token can appear before SCM has exposed the launch
     // pipe. Only Start follows SCM readiness. Other exchanges retain their bounded wait.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let startup = matches!(message, BackendLaunch::Start { .. });
+    let startup = message.observes_service_readiness();
+    let mut ready_since = None;
     let pipe = loop {
         // SAFETY: fixed local name; identification only, no inherited handles.
         let result = Handle::new(unsafe {
@@ -179,7 +225,16 @@ fn exchange_observed(message: BackendLaunch, waiting: &mut impl FnMut(String)) -
         match result {
             Ok(pipe) => break pipe,
             Err(error) if startup && matches!(error.raw_os_error(), Some(2 | 231)) => {
-                let (reason, detail) = startup_observation(id);
+                let (reason, detail, eligible) = startup_observation(id);
+                // Only charge the existing pipe budget once both SCM and WTS
+                // are ready. Older brokers cannot publish a failure event.
+                let expired = if eligible {
+                    ready_since.get_or_insert_with(std::time::Instant::now).elapsed() >= Duration::from_secs(5)
+                } else {
+                    ready_since = None;
+                    false
+                };
+                let reason = pipe_reason(reason, eligible, failed_listener(id) || expired);
                 if reason != "waiting" {
                     return Err(io::Error::other(format!(
                         "startup_{reason}: {detail}; CreateFileW: {error}"
@@ -197,7 +252,7 @@ fn exchange_observed(message: BackendLaunch, waiting: &mut impl FnMut(String)) -
     let mode = PIPE_READMODE_MESSAGE | PIPE_WAIT;
     // SAFETY: owned connected pipe and valid mode.
     check(unsafe { SetNamedPipeHandleState(pipe.0, &mode, ptr::null(), ptr::null()) })?;
-    super::service_peer::verify(pipe.0)?;
+    super::service_peer::verify(pipe.0).map_err(|error| context("startup_identity", error))?;
     tracing::info!(session = id, "OinkInput launch server verified");
     send(&pipe, message)?;
     receive(&pipe)
@@ -228,40 +283,84 @@ fn receive(pipe: &Handle) -> io::Result<BackendLaunch> {
     BackendLaunch::decode(&buffer[..count])
 }
 
+// Negative advisory signal only. Never authorizes a launch or changes
+// client authentication. Dropping the last handle clears the signal on
+// success, session retirement or service death. Session zero denotes WTS.
+fn failure_name(id: u32) -> Vec<u16> {
+    wide(&format!(r"Global\Oink.LaunchFailed.v1.{id}"))
+}
+
+fn failure_signal(id: u32) -> io::Result<Handle> {
+    let descriptor = security::descriptor("D:P(A;;GA;;;SY)(A;;0x00100000;;;AU)")?;
+    // SAFETY: live descriptor, NUL-terminated name, no borrowed handles.
+    Handle::new(unsafe { CreateEventW(&descriptor.attrs(), 1, 1, failure_name(id).as_ptr()) })
+}
+
+fn failed_listener(id: u32) -> bool {
+    [0, id].into_iter().any(|session| {
+        // SAFETY: open only for observation, never signal or reset the event.
+        unsafe {
+            Handle::new(OpenEventW(SYNCHRONIZE, 0, failure_name(session).as_ptr()))
+                .is_ok_and(|event| WaitForSingleObject(event.0, 0) == WAIT_OBJECT_0)
+        }
+    })
+}
+
+fn pipe_reason(reason: &'static str, eligible: bool, failed: bool) -> &'static str {
+    if reason == "waiting" && eligible && failed {
+        "pipe"
+    } else {
+        reason
+    }
+}
+
 pub(super) fn serve() {
     let Some(events) = broker::events() else { return };
     // Each active session owns its own authenticated endpoint. The SCM session
     // event wakes enumeration; per-session bounded waits revalidate eligibility
     // without competing for the auto-reset launch wake event.
-    let mut workers = std::collections::BTreeMap::<u32, std::thread::JoinHandle<()>>::new();
+    let mut workers = std::collections::BTreeMap::<u32, std::thread::JoinHandle<io::Result<()>>>::new();
+    let mut failed = std::collections::BTreeMap::new();
+    let mut enumeration_failure = None;
     while !broker::STOP.load(Ordering::Acquire) {
-        workers.retain(|_, worker| !worker.is_finished());
-        for id in super::session::active()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| security::user_sid(*id).is_ok())
-        {
-            workers.entry(id).or_insert_with(|| {
-                std::thread::spawn(move || {
-                    while !broker::STOP.load(Ordering::Acquire) && super::session::launch_allowed(id) {
-                        if let Err(error) = serve_session(id) {
-                            tracing::warn!(session = id, %error, "UIAccess launch broker failed");
-                            let _ = super::wake::wait(
-                                &[broker::events().unwrap().stop.raw()],
-                                Some(std::time::Instant::now() + Duration::from_millis(250)),
-                            );
-                        }
-                    }
-                })
-            });
+        for (id, worker) in workers.extract_if(.., |_, worker| worker.is_finished()) {
+            if let Err(error) = worker
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("listener panicked")))
+            {
+                tracing::warn!(session = id, %error, "UIAccess launch broker failed");
+                failed.insert(id, failure_signal(id).ok());
+            }
         }
-        if super::wake::wait(
+        let sessions = match super::session::active() {
+            Ok(ids) => {
+                enumeration_failure = None;
+                ids
+            }
+            Err(error) => {
+                if enumeration_failure.is_none() {
+                    tracing::warn!(%error, "cannot enumerate backend sessions");
+                    enumeration_failure = failure_signal(0).ok();
+                }
+                Vec::new()
+            }
+        };
+        for id in sessions {
+            if !failed.contains_key(&id) && security::user_sid(id).is_ok() {
+                workers
+                    .entry(id)
+                    .or_insert_with(|| std::thread::spawn(move || serve_session(id)));
+            }
+        }
+        match super::wake::wait(
             &[events.stop.raw(), events.launch.raw()],
             Some(std::time::Instant::now() + Duration::from_secs(1)),
-        )
-        .is_err()
-        {
-            break;
+        ) {
+            // A session transition invalidates previous listener failures.
+            // Do not recreate a failed listener on every timer tick.
+            Ok(super::wake::Woke::Signal(1)) => failed.clear(),
+            Ok(_) => {}
+            Err(_) => break,
         }
     }
     for worker in workers.into_values() {
@@ -317,10 +416,19 @@ fn serve_session(id: u32) -> io::Result<()> {
                     error: format!("startup_session: session={id}"),
                 });
             }
-            if let Some(reason) = super::update::launch_error() {
-                // Return the journal rejection unchanged so the UI can distinguish
-                // an unfinished transaction from a failed identity check.
-                return Ok(BackendLaunch::Failed { error: reason.into() });
+            let typed_update_stage = matches!(request, BackendLaunch::StartWithStage { .. });
+            if let Some(reason) = super::update::launch_block(typed_update_stage) {
+                use super::update::LaunchBlock;
+                let error = match reason {
+                    LaunchBlock::AwaitingReboot => return Ok(BackendLaunch::AwaitingReboot),
+                    LaunchBlock::Pending => "oink_update_in_progress",
+                    LaunchBlock::UnsafeStorage => "oink_update_storage_unsafe",
+                    LaunchBlock::Installation(status) => {
+                        tracing::info!(status, "Oink installation startup is blocked");
+                        status
+                    }
+                };
+                return Ok(BackendLaunch::Failed { error: error.into() });
             }
             let client_token = token(_client.0)?;
             if !security::interactive_token(client_token.0)? {
@@ -748,9 +856,16 @@ fn scm_boot_in_progress() -> bool {
         .is_ok_and(|event| WaitForSingleObject(event.0, 0) == WAIT_TIMEOUT)
     }
 }
-fn startup_observation(id: u32) -> (&'static str, String) {
+fn scm_failure(code: Option<i32>) -> &'static str {
+    match code {
+        Some(2) => "damaged",
+        Some(1060 | 1072) => "missing",
+        _ => "unavailable",
+    }
+}
+fn startup_observation(id: u32) -> (&'static str, String, bool) {
     let (session, session_detail) = super::session::startup_session(id);
-    let (code, scm) = match super::service_peer::startup_status() {
+    let (code, scm, eligible) = match super::service_peer::startup_status() {
         Ok((state, start, exit, dependency_pending)) => (
             classify(
                 state,
@@ -764,17 +879,11 @@ fn startup_observation(id: u32) -> (&'static str, String) {
                 dependency_pending,
             ),
             format!("state={state} start_type={start} exit={exit} dependency_start_pending={dependency_pending}"),
+            state == windows_sys::Win32::System::Services::SERVICE_RUNNING && session == "eligible",
         ),
-        Err(e) => (
-            if matches!(e.raw_os_error(), Some(1060 | 1072)) {
-                "missing"
-            } else {
-                "unavailable"
-            },
-            format!("SCM: {e}"),
-        ),
+        Err(e) => (scm_failure(e.raw_os_error()), format!("SCM: {e}"), false),
     };
-    (code, format!("OinkInput {scm}; {session_detail}"))
+    (code, format!("OinkInput {scm}; {session_detail}"), eligible)
 }
 pub fn startup_reason() -> io::Result<&'static str> {
     Ok(startup_observation(session()?).0)
@@ -793,6 +902,21 @@ pub fn startup_details() -> io::Result<String> {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+    #[test]
+    fn pipe_failure_ends_only_the_running_session_wait() {
+        assert_eq!(pipe_reason("waiting", true, true), "pipe");
+        assert_eq!(pipe_reason("waiting", true, false), "waiting");
+        assert_eq!(pipe_reason("waiting", false, true), "waiting");
+        assert_eq!(pipe_reason("disabled", true, true), "disabled");
+    }
+
+    #[test]
+    fn missing_service_configuration_is_distinct_from_a_missing_service() {
+        assert_eq!(scm_failure(Some(2)), "damaged");
+        assert_eq!(scm_failure(Some(1060)), "missing");
+        assert_eq!(scm_failure(Some(5)), "unavailable");
+    }
+
     use windows_sys::Win32::System::Services::*;
     #[test]
     #[ignore = "device: read-only diagnostics against installed OinkInput"]

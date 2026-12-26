@@ -1,7 +1,7 @@
 //! Pure catalog, comparison and restoration decisions. No I/O or OS calls.
 use super::types::*;
 use crate::api::{DeviceKey, GroupKey, ScreenKey};
-use oink_display::arrangement;
+use oink_display::{arrangement, layout::MAX_CORNER_BLOCK};
 use oink_foundation::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -419,6 +419,7 @@ impl Catalog {
 
 pub fn canonicalize(snapshot: &mut ArrangementSnapshot) {
     snapshot.screen_shared.sort_by_key(|d| d.device);
+    snapshot.corner_blocks.sort_by_key(|d| d.device);
     snapshot.placements.sort_by_key(|p| p.device);
     snapshot.disabled.sort_by(|a, b| a.screen.cmp(&b.screen));
     snapshot.native.sort_by_key(|n| n.device);
@@ -452,6 +453,12 @@ pub fn validate_snapshot(snapshot: &ArrangementSnapshot) -> Result<()> {
         .iter()
         .any(|d| !devices.contains(&d.device) || !sharing.insert(d.device))
     {
+        return Err(invalid());
+    }
+    let mut blocks = BTreeSet::new();
+    if snapshot.corner_blocks.iter().any(|b| {
+        !devices.contains(&b.device) || !blocks.insert(b.device) || !(1..=MAX_CORNER_BLOCK).contains(&b.percent)
+    }) {
         return Err(invalid());
     }
     let mut natives = BTreeSet::new();
@@ -532,6 +539,24 @@ pub fn set_screen_shared(snapshot: &mut ArrangementSnapshot, device: DeviceKey, 
     snapshot.screen_shared.retain(|d| d.device != device);
     snapshot.screen_shared.push(DeviceSharing { device, shared });
 }
+/// Percent of half of each edge that keeps the pointer on `device`.
+pub fn corner_block(snapshot: &ArrangementSnapshot, device: DeviceKey) -> u8 {
+    snapshot
+        .corner_blocks
+        .iter()
+        .find(|b| b.device == device)
+        .map_or(0, |b| b.percent)
+}
+pub fn set_corner_block(snapshot: &mut ArrangementSnapshot, device: DeviceKey, percent: u8) {
+    snapshot.corner_blocks.retain(|b| b.device != device);
+    if percent > 0 {
+        snapshot.corner_blocks.push(DeviceCornerBlock {
+            device,
+            percent: percent.min(MAX_CORNER_BLOCK),
+        });
+        snapshot.corner_blocks.sort_by_key(|b| b.device);
+    }
+}
 pub fn same_content(a: &ArrangementSnapshot, b: &ArrangementSnapshot) -> bool {
     a.placements.len() == b.placements.len()
         && a.native.len() == b.native.len()
@@ -540,6 +565,9 @@ pub fn same_content(a: &ArrangementSnapshot, b: &ArrangementSnapshot) -> bool {
         && a.placements
             .iter()
             .all(|p| screen_shared(a, p.device) == screen_shared(b, p.device))
+        && a.placements
+            .iter()
+            .all(|p| corner_block(a, p.device) == corner_block(b, p.device))
         && a.placements.iter().all(|p| {
             b.placements
                 .iter()
@@ -615,6 +643,7 @@ pub fn restore(
         let Some(saved_p) = saved.placements.iter().find(|p| p.device == device.device) else {
             continue;
         };
+        set_corner_block(&mut next, device.device, corner_block(saved, device.device));
         let p = next
             .placements
             .iter_mut()
@@ -789,6 +818,12 @@ pub fn replay(
         .retain(|b| from.disabled.iter().any(|c| c.screen == b.screen));
     expected.native.clear();
     actual.native.clear();
+    // Corner blocks and crossing resistance are edited in Settings, outside canvas
+    // history. A later change there must not make an earlier canvas step
+    // impossible to undo.
+    expected.corner_blocks.clear();
+    actual.corner_blocks.clear();
+    expected.topology.crossing_resistance = actual.topology.crossing_resistance;
     if !same_content(&expected, &actual) {
         return Err(ProfileError::new(
             ErrorCode::StaleState,
@@ -847,6 +882,15 @@ pub fn replay(
         device.sync_system_arrangement &= restore_native;
     }
     let mut plan = restore(target, current, &owners)?;
+    // Only a step that changed one of them itself (a profile switch) replays it.
+    if from.topology.crossing_resistance == target.topology.crossing_resistance {
+        plan.snapshot.topology.crossing_resistance = current.topology.crossing_resistance;
+    }
+    for p in &current.placements {
+        if corner_block(from, p.device) == corner_block(target, p.device) {
+            set_corner_block(&mut plan.snapshot, p.device, corner_block(current, p.device));
+        }
+    }
     // An offline history step may restore the group layout exclusion. It must
     // never turn into a deferred owner preference or native display write.
     for device in devices.iter().filter(|d| d.availability == Availability::Offline) {

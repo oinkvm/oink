@@ -5,7 +5,7 @@
 //!
 //! Native writes are explicit transactions gated by the owner preference.
 //! Windows also applies the current layout once at application startup.
-//! Enumeration and ordinary layout synchronization never apply.
+//! Windows may reapply accepted visibility when an emergency display is no longer needed.
 
 use std::sync::Arc;
 
@@ -33,6 +33,44 @@ pub enum DisplayError {
 
 /// 显示器配置变化（插拔、分辨率、缩放、排列、旋转）时的回调，可能在任意线程调用。
 pub type ChangeHandler = Arc<dyn Fn() + Send + Sync>;
+
+/// Activations of previously disabled targets, classified from one native read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DisplayReconnections {
+    pub external: Vec<String>,
+    pub restore_hidden: bool,
+}
+
+impl DisplayReconnections {
+    /// If every active path was disabled by us, Windows had no independent
+    /// desktop. Keep ownership through restart and intermediate empty reads.
+    /// Once the target is inactive again, a later external enable is a new edit.
+    /// In the 0.3.8-inhouse.12 trace the sole secondary was promoted before
+    /// enumeration. An activation alone cannot tell us who requested it. When
+    /// another desktop remains available we still honor outside activation.
+    pub fn observe(active: &[String], owned: &[String], fallback: &mut Vec<String>) -> Self {
+        if active.is_empty() {
+            return Self::default();
+        }
+        if active.iter().all(|key| owned.contains(key)) {
+            for key in active {
+                if !fallback.contains(key) {
+                    fallback.push(key.clone());
+                }
+            }
+            return Self::default();
+        }
+        fallback.retain(|key| active.contains(key) && owned.contains(key));
+        Self {
+            external: owned
+                .iter()
+                .filter(|key| active.contains(key) && !fallback.contains(key))
+                .cloned()
+                .collect(),
+            restore_hidden: !fallback.is_empty(),
+        }
+    }
+}
 
 pub trait DisplayBackend: Send + Sync {
     /// Full baseline including mirror followers and mode identity for stale-write fencing.
@@ -72,10 +110,16 @@ pub trait DisplayBackend: Send + Sync {
     fn release_disabled_displays(&self) -> Result<(), DisplayError> {
         Ok(())
     }
-    /// Oink-disabled targets now active in the OS. No display writes; the caller persists
-    /// enabled owner preferences before acknowledging/removing these records.
+    /// Observe activations without writing to the OS. Only external edits
+    /// relinquish ownership and update the shared visibility preference.
     fn reconnected_displays(&self) -> Result<Vec<String>, DisplayError> {
         Ok(Vec::new())
+    }
+    fn observe_reconnections(&self) -> Result<DisplayReconnections, DisplayError> {
+        Ok(DisplayReconnections {
+            external: self.reconnected_displays()?,
+            restore_hidden: false,
+        })
     }
     fn acknowledge_reconnected(&self, _keys: &[String]) -> Result<(), DisplayError> {
         Ok(())

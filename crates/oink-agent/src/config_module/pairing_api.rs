@@ -506,6 +506,8 @@ impl Owner {
             // Connection selection may keep the inbound physical instance even
             // when our address query created the prepared-peer reference. Its
             // C0 role does not extend that reference after the last consumer leaves.
+            // Releasing a lookup must not discard an in-flight revocation.
+            .filter(|(_, s)| !s.departing && !self.removal_window(s))
             .filter_map(|(id, s)| (s.peer_boot.device_id == peer && !s.ready).then_some(*id))
             .collect::<Vec<_>>();
         for id in links {
@@ -636,6 +638,7 @@ impl Owner {
         self.connecting.insert(
             id,
             Connecting {
+                address,
                 id,
                 device,
                 endpoint,
@@ -649,7 +652,7 @@ impl Owner {
         self.remember(operation_key, key, &reply);
         self.publish_pairings();
         self.start_connecting(device);
-        if self.connecting.contains_key(&id) {
+        if self.connecting.contains_key(&id) && !self.repairing(id) {
             if prepared.is_some() {
                 // The probe's authenticated C0 can lose network selection in
                 // the same turn that its result is consumed.  The stale
@@ -702,9 +705,14 @@ impl Owner {
             .map(|s| s.id)
             .collect::<Vec<_>>()
         {
+            if !self.proposed_link(link) && self.removal_window(&self.sessions[&link]) {
+                self.check_removal(id, link, peer, &greeting);
+                continue;
+            }
             let result = (|| -> v1::Result<dto::PairContext> {
                 let anchor = greeting.anchor()?;
-                if anchor == self.state.roster().anchor() {
+                let source = self.repair_anchor(id, link, &greeting)?;
+                if anchor == source {
                     return Err(v1::ErrorCode::StateConflict.into());
                 }
                 dto::PairContext::from_raw(
@@ -712,7 +720,7 @@ impl Owner {
                         (1, wire::pair(id).write()),
                         (2, wire::boot(self.links.boot()).write()),
                         (3, wire::boot(peer).write()),
-                        (4, RawValue::Bytes(self.state.roster().anchor().group.0.to_vec())),
+                        (4, RawValue::Bytes(source.group.0.to_vec())),
                         (5, RawValue::Bytes(anchor.group.0.to_vec())),
                         (6, (self.state.roster().members().count() as u8).write()),
                         (7, greeting.greeting.advert()?.count()?.write()),
@@ -720,13 +728,18 @@ impl Owner {
                         (9, RawValue::Bytes(greeting.hash()?.to_vec())),
                         (10, RawValue::from(dto::PAIRING_SUITE)),
                         (11, RawValue::Bytes(anchor.root.to_vec())),
-                        (12, RawValue::Bytes(self.state.roster().anchor().root.to_vec())),
+                        (12, RawValue::Bytes(source.root.to_vec())),
                     ]
                     .into(),
                 )
             })();
             let Ok(context) = result else {
-                self.fail_connecting(device, dto::PairCode::AlreadyConnected);
+                let code = if self.repairing(id) {
+                    dto::PairCode::StateChanged
+                } else {
+                    dto::PairCode::AlreadyConnected
+                };
+                self.fail_connecting_pair(id, code);
                 continue;
             };
             match self.pairs.start(context, peer, greeting.transcript.clone()) {
@@ -757,6 +770,7 @@ impl Owner {
     }
     pub(crate) fn fail_connecting_pair(&mut self, id: PairId, code: dto::PairCode) {
         if let Some(value) = self.connecting.remove(&id) {
+            self.discard_repair(id);
             let problem = failure(code, dto::PairStage::Connect);
             let view = api::PairView {
                 id: pairing::key(id),
@@ -881,7 +895,12 @@ impl Owner {
                 },
             }
         };
-        self.remember(op, "cancel".into(), &reply);
+        // Only an actual cancellation decision is idempotent by PairId.
+        // A stale view did not cancel anything and must not poison a later
+        // command from the updated view.
+        if matches!(reply, api::PairReply::Value(_)) {
+            self.remember(op, "cancel".into(), &reply);
+        }
         Ok(reply)
     }
     pub(crate) fn pair_effects(&mut self, effects: Vec<pairing::Effect>) {
@@ -894,8 +913,24 @@ impl Owner {
                 }
                 pairing::Effect::Changed => self.publish_pairings(),
                 pairing::Effect::Verified(pair) => {
-                    if let Some(view) = self.pairs.view(pair).cloned() {
-                        match self.transactions.verified(view, &self.state, &mut self.journal) {
+                    if let Some(view) = self
+                        .pairs
+                        .view(pair)
+                        .filter(|v| v.phase == pairing::Phase::Preparing)
+                        .cloned()
+                    {
+                        let target = match self.install_verified_source(&view) {
+                            Ok(target) => target,
+                            Err(code) => {
+                                let effects = self.pairs.fail(pair, pairing::problem(code, dto::PairStage::Prepare));
+                                self.pair_effects(effects);
+                                continue;
+                            }
+                        };
+                        match self
+                            .transactions
+                            .verified_with_target(view, &self.state, &mut self.journal, target)
+                        {
                             Ok(effects) => {
                                 let _ = self.merge_effects(effects);
                             }
@@ -912,6 +947,7 @@ impl Owner {
                 }
                 pairing::Effect::Completed(_) => self.publish_pairings(),
                 pairing::Effect::Ended { id, mut problem } => {
+                    self.discard_repair(id);
                     match self.transactions.cancel(id, &mut self.journal) {
                         Ok(pair_merge::Cancel::Committed(_)) => {
                             self.publish_pairings();

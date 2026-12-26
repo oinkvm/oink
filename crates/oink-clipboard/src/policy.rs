@@ -344,6 +344,11 @@ impl Namespace for FilteredFiles {
         guard()?;
         content::guarded(self.inner.open(node, version, offset)?, guard)
     }
+    fn open_selected(&self, entry: &FileNode) -> io::Result<FileReader> {
+        let guard = self.policy.files_guard();
+        guard()?;
+        content::guarded(self.inner.open_selected(entry)?, guard)
+    }
 
     fn cancel(&self) {
         self.inner.cancel();

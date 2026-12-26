@@ -32,13 +32,13 @@ pub struct SourceDecision {
 }
 impl Router {
     pub fn mouse_local(&self) -> bool {
-        self.cfg.settings.mouse_mode == InputMode::Local
+        self.fresh_join || self.cfg.settings.mouse_mode == InputMode::Local
     }
     pub fn mouse_disabled(&self) -> bool {
         self.cfg.settings.mouse_mode == InputMode::Disabled
     }
     pub fn keyboard_local(&self) -> bool {
-        self.cfg.settings.keyboard_mode == InputMode::Local
+        self.keyboard.session_locked || self.cfg.settings.keyboard_mode == InputMode::Local
     }
     /// A parked cursor has no usable event position. Restore from the remembered
     /// local position, applying the first physical motion there instead of letting
@@ -92,13 +92,20 @@ impl Router {
                 mut dy,
                 unit,
                 phase,
+                inverted,
                 ..
             } => {
                 if self.local_rewrite.take() == Some(oink_foundation::input::LocalRewrite::ReverseWheel) {
                     dx = -dx;
                     dy = -dy;
                 }
-                InjectEvent::Scroll { dx, dy, unit, phase }
+                InjectEvent::Scroll {
+                    dx,
+                    dy,
+                    unit,
+                    phase,
+                    inverted,
+                }
             }
             InputEvent::Gesture(g) => InjectEvent::Gesture(g),
             _ => return Disposition::Pass,
@@ -197,7 +204,7 @@ impl Router {
             self.cancel_source_scroll();
             // A phased gesture must not become a new gesture on another target.
             self.cancel_local_gesture();
-            if (self.holder != self.me() || self.gap.is_some()) && !self.fully_paused {
+            if (self.holder != self.me() || self.gap.is_some()) && !self.fully_paused && !self.fresh_join {
                 if mouse == InputMode::Local {
                     // The group pointer has no position on this machine. Restore
                     // the last local position, rather than its hidden park point,
@@ -228,11 +235,17 @@ impl Router {
         if let Some(target) = self.gesture_lock.take() {
             if let Some(g) = self.source_gesture.take() {
                 let cancel = match g {
-                    Gesture::DockSwipe { axis, progress, .. } => Gesture::DockSwipe {
+                    Gesture::DockSwipe {
+                        axis,
+                        progress,
+                        inverted,
+                        ..
+                    } => Gesture::DockSwipe {
                         axis,
                         phase: GesturePhase::Cancelled,
                         progress,
                         velocity: 0.,
+                        inverted,
                     },
                     Gesture::Magnify { .. } => Gesture::Magnify {
                         phase: GesturePhase::Cancelled,

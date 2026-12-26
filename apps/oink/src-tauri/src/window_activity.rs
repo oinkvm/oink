@@ -93,19 +93,19 @@ mod tests {
     }
 
     #[test]
-    fn hidden_main_does_not_pause_panel_or_replay_into_recreated_window() {
+    fn hidden_main_does_not_pause_about_or_replay_into_recreated_window() {
         let mut state = Activity::default();
         state.visibility("main", true);
-        state.visibility("panel", true);
+        state.visibility("about", true);
         state.visibility("main", false);
         state.snapshot(4);
-        assert!(state.visible("panel"));
+        assert!(state.visible("about"));
         assert!(!state.visible("main"));
-        assert_eq!(state.visibility("panel", true), (None, None));
+        assert_eq!(state.visibility("about", true), (None, None));
         state.closed("main");
         assert_eq!(state.visibility("main", true), (Some(true), None));
         state.closed("main");
-        state.closed("panel");
+        state.closed("about");
         assert!(state.latest.is_none());
     }
 }

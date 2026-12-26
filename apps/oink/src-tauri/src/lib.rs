@@ -22,6 +22,8 @@ pub mod service;
 pub mod shell_policy;
 #[cfg(any(target_os = "macos", windows, test))]
 mod sponsor;
+#[cfg(windows)]
+pub mod startup_windows;
 #[cfg(any(windows, test))]
 mod tray_windows;
 #[cfg(any(target_os = "macos", test))]
@@ -46,8 +48,6 @@ mod main_window_windows;
 mod native_controls;
 #[cfg(any(target_os = "macos", windows))]
 mod native_menu;
-#[cfg(target_os = "macos")]
-mod panel_macos;
 #[cfg(any(target_os = "macos", windows))]
 mod shell;
 #[cfg(any(target_os = "macos", windows))]

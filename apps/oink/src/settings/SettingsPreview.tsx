@@ -4,8 +4,10 @@ import { setLanguage } from '../i18n';
 import { SettingsPage, type PermState } from './SettingsPage';
 import { DEFAULT_PREFS, type PermissionId, type Prefs, type PrefsApi } from './prefs';
 import type { AutoUnlockFailure } from '../api/client';
+import { agent } from '../api/store';
+import type { Layout, Overview } from '../api/types';
 
-// Dev-only preview of the settings page without a backend (?fixture=settings&platform=win&section=tools).
+// Dev-only preview of the settings page without a backend (?fixture=settings&platform=win&section=tools&corner=20&resistance=high).
 export function SettingsPreview() {
   const q = new URLSearchParams(location.search);
   setLanguage(q.get('lang') ?? 'zh-Hans');
@@ -16,6 +18,10 @@ export function SettingsPreview() {
     ? failureParam as AutoUnlockFailure : null;
   const autoUnlockFixture = { enabled: failure !== null || q.get('enabled') === '1', failure, windows_hello_only: q.get('hello') === '1' };
   const [prefs, setPrefs] = useState<Prefs>(DEFAULT_PREFS);
+  useState(() => agent.adopt('overview', { this_device: { id: 'self', name: q.get('name') ?? 'Office Mac' }, computer_name: 'Office Mac' } as Overview));
+  useState(() => agent.adopt('layout', { revision: 1, source: 'manual', geometry: { bounds: { x: 0, y: 0, w: 1, h: 1 }, screens: [
+    { key: { device: 'self', display: 'main' }, device_name: 'Office Mac', display: { key: 'main', name: 'Main' }, corner_block: Number(q.get('corner') ?? 0) },
+  ] }, crossing_resistance: q.get('resistance') ?? 'off' } as unknown as Layout));
   const api = { prefs, set: (k: keyof Prefs, v: never) => setPrefs(p => ({ ...p, [k]: v })), canEdit: () => true } as unknown as PrefsApi;
   const perms: Record<PermissionId, PermState> = { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'granted', audio: 'granted' };
   const section = q.get('section');

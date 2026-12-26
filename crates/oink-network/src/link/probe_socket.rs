@@ -21,13 +21,20 @@ impl Socket {
         address: SocketAddr,
         wake: Arc<tokio::sync::Notify>,
         errors: crate::qos::SendErrors,
+        #[cfg(target_os = "macos")] priority: Arc<crate::qos::NetworkPriority>,
     ) -> io::Result<Arc<Self>> {
         let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
         socket.connect(address)?;
         socket.set_nonblocking(true)?;
-        crate::qos::set_service_type(&socket, crate::qos::ServiceType::Voice);
         Ok(Arc::new(Self {
-            inner: crate::qos::observe_udp_socket(crate::qos::wrap_probe_socket(socket)?, errors),
+            inner: crate::qos::observe_udp_socket(
+                crate::qos::wrap_probe_socket(
+                    socket,
+                    #[cfg(target_os = "macos")]
+                    priority,
+                )?,
+                errors,
+            ),
             error: Mutex::new(None),
             wake,
         }))

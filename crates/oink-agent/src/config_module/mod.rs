@@ -4,6 +4,7 @@ pub mod detached;
 mod facts;
 pub mod group_store;
 mod handshake;
+mod join_visibility;
 pub mod layout_wire;
 pub mod local_records;
 mod runtime;
@@ -160,6 +161,18 @@ pub trait ConfigApplication: Send + Sync {
         self.prepare_profile_join(intent)
     }
 
+    /// Bind the saved profile handoff to the same geometry as membership.
+    /// Other applications can keep using the target-only hook.
+    fn prepare_profile_join_with_projection(
+        &self,
+        intent: &dto::MergeIntent,
+        target: &dto::GroupState,
+        _projected: &dto::GroupState,
+    ) -> Result<(), String> {
+        self.prepare_profile_join_with_target(intent, target)
+    }
+
+    /// The owner has verified the roster of this exact state before application.
     fn apply_state(&self, state: &group_store::StoredGroupState) -> Result<(), String>;
 }
 pub struct ConfigDeps {
@@ -215,7 +228,14 @@ impl ConfigModule {
         Self::start_with_config(deps, oink_network::NetworkConfig::default())
     }
     pub fn start_with_config(deps: ConfigDeps, config: oink_network::NetworkConfig) -> Result<Self, StartError> {
-        runtime::Owner::start(deps, config)
+        Self::start_for_profile(deps, config, crate::node::Profile::User)
+    }
+    pub(crate) fn start_for_profile(
+        deps: ConfigDeps,
+        config: oink_network::NetworkConfig,
+        profile: crate::node::Profile,
+    ) -> Result<Self, StartError> {
+        runtime::Owner::start(deps, config, profile == crate::node::Profile::User)
     }
     pub async fn stop(&self) {
         let mut stopped = self.shared.stopped.subscribe();
@@ -385,6 +405,14 @@ impl ConfigModule {
     }
     pub(crate) fn initialize_displays(&self, displays: Vec<DisplayInfo>) -> ApiResult<()> {
         self.call(move |owner| owner.displays_changed(displays))
+    }
+    #[cfg(windows)]
+    pub(crate) fn windows_arrangement_observed(
+        &self,
+        displays: Vec<DisplayInfo>,
+        origins: Vec<oink_display::arrangement::NativeOrigin>,
+    ) -> ApiResult<()> {
+        self.call(move |owner| owner.displays_after_arrangement(displays, &origins))
     }
     pub fn local_displays_changed(&self, displays: Vec<DisplayInfo>) {
         self.send(move |owner| {

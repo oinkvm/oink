@@ -79,13 +79,15 @@ pub(super) fn mouse_local(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
     local(kind, info.flags & LLMHF_LOWER_IL_INJECTED != 0)
 }
 
-pub(super) fn key_local(msg: u32, info: &KBDLLHOOKSTRUCT) -> bool {
+pub(super) fn key_local(msg: u32, info: &KBDLLHOOKSTRUCT) -> (bool, bool) {
+    let vk = hold_vk(info) as u8;
+    let held_locally = POLICY.with_borrow(|policy| policy.held_locally(vk));
     let kind = match msg {
-        WM_KEYDOWN | WM_SYSKEYDOWN => Kind::Key(info.vkCode as u8, true),
-        WM_KEYUP | WM_SYSKEYUP => Kind::Key(info.vkCode as u8, false),
+        WM_KEYDOWN | WM_SYSKEYDOWN => Kind::Key(vk, true),
+        WM_KEYUP | WM_SYSKEYUP => Kind::Key(vk, false),
         _ => Kind::Other,
     };
-    local(kind, info.flags.0 & LLKHF_LOWER_IL_INJECTED.0 != 0)
+    (local(kind, info.flags.0 & LLKHF_LOWER_IL_INJECTED.0 != 0), held_locally)
 }
 
 pub(super) fn pass_mouse(msg: u32, info: &MSLLHOOKSTRUCT, next: impl FnOnce() -> LRESULT) -> LRESULT {
@@ -123,7 +125,7 @@ pub(super) fn observe_physical_key(msg: u32, info: &KBDLLHOOKSTRUCT) {
         // Fake Shift UP must not erase a genuinely held Shift observation.
         return;
     };
-    let Some(slot) = PHYSICAL_KEYS.get(info.vkCode as usize) else {
+    let Some(slot) = PHYSICAL_KEYS.get(hold_vk(info) as usize) else {
         return;
     };
     match msg {

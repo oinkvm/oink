@@ -93,15 +93,14 @@ struct Shared {
     active: AtomicBool,
     error: AtomicI32,
     dropped: AtomicU64,
-    observation_dropped: AtomicU64,
     metrics: realtime::Counters,
 }
 pub struct Encoded {
     sample_rate: u32,
     requested_revision: u64,
     packets: handoff::Consumer<Option<Packet>>,
-    observations: handoff::Consumer<Option<Observation>>,
-    levels: handoff::Consumer<Option<levels::Window>>,
+    observations: Option<handoff::Consumer<Option<Observation>>>,
+    levels: Option<handoff::Consumer<Option<levels::Window>>>,
     latest_levels: Option<levels::Window>,
     shared: Arc<Shared>,
 }
@@ -187,13 +186,14 @@ impl Encoded {
         None
     }
     pub fn observation(&mut self) -> Option<Observation> {
-        self.observations.pop().flatten()
+        self.observations.as_mut()?.pop().flatten()
     }
     /// Reads only aggregate metadata; no callback locks or PCM copies.
     pub fn levels(&mut self) -> Option<crate::CaptureLevels> {
+        let levels = self.levels.as_mut()?;
         // Bounded by the handoff's capacity, even if control stopped polling.
         for _ in 0..2 {
-            if let Some(window) = self.levels.pop().flatten() {
+            if let Some(window) = levels.pop().flatten() {
                 self.latest_levels = Some(window);
             } else {
                 break;
@@ -225,8 +225,8 @@ pub struct Encoder {
     delivered_at: Option<Instant>,
     provisional: bool,
     packets: handoff::Producer<Option<Packet>>,
-    observations: handoff::Producer<Option<Observation>>,
-    levels: handoff::Producer<Option<levels::Window>>,
+    observations: Option<handoff::Producer<Option<Observation>>>,
+    levels: Option<handoff::Producer<Option<levels::Window>>>,
     level_started: Instant,
     level_sequence: u64,
     before_gain: levels::Accumulator,
@@ -248,11 +248,26 @@ impl std::fmt::Debug for Encoder {
     }
 }
 pub fn channel(config: dsp::Config, percent: u16, provisional: bool) -> Result<(Encoder, Encoded), String> {
+    channel_inner(config, percent, provisional, true)
+}
+
+/// Microphone forwarding consumes media and capture progress, but has no
+/// reader for speaker levels or per-callback observations.
+pub fn microphone_channel(config: dsp::Config, percent: u16) -> Result<(Encoder, Encoded), String> {
+    channel_inner(config, percent, false, false)
+}
+
+fn channel_inner(
+    config: dsp::Config,
+    percent: u16,
+    provisional: bool,
+    diagnostics: bool,
+) -> Result<(Encoder, Encoded), String> {
     let encoder = dsp::Encoder::new_with_config(config)?;
     let capacity = (20.0 / config.frame_duration_ms()) as usize;
     let (packets, rx) = handoff::channel(capacity, None);
-    let (observations, observed) = handoff::channel(8, None);
-    let (levels, measured) = handoff::channel(2, None);
+    let (observations, observed) = diagnostics.then(|| handoff::channel(8, None)).unzip();
+    let (levels, measured) = diagnostics.then(|| handoff::channel(2, None)).unzip();
     let shared = Arc::new(Shared {
         requested: crossbeam_queue::ArrayQueue::new(1),
         // One retired codec plus a replacement already in flight when the
@@ -269,7 +284,6 @@ pub fn channel(config: dsp::Config, percent: u16, provisional: bool) -> Result<(
         active: AtomicBool::new(true),
         error: AtomicI32::new(0),
         dropped: AtomicU64::new(0),
-        observation_dropped: AtomicU64::new(0),
         metrics: realtime::Counters::default(),
     });
     Ok((
@@ -332,10 +346,14 @@ impl Encoder {
 
     /// Called only by the Windows capture owner, once per nonempty GetBuffer.
     pub fn observe_wasapi_buffer(&mut self, silent: bool) {
+        if self.levels.is_none() {
+            return;
+        }
         *self.wasapi_buffers.get_or_insert(0) += 1;
         *self.wasapi_silent_buffers.get_or_insert(0) += u64::from(silent);
     }
     fn publish_levels(&mut self, ended: Instant) {
+        let Some(levels) = &mut self.levels else { return };
         let started = self.level_started;
         if ended.saturating_duration_since(started) < Duration::from_secs(1) {
             return;
@@ -351,7 +369,7 @@ impl Encoder {
             wasapi_silent_buffers: self.wasapi_silent_buffers,
         };
         // A stalled status reader loses metadata; it never blocks audio.
-        let _ = self.levels.push(Some(window));
+        let _ = levels.push(Some(window));
         self.level_started = ended;
         self.wasapi_buffers = self.wasapi_buffers.map(|_| 0);
         self.wasapi_silent_buffers = self.wasapi_silent_buffers.map(|_| 0);
@@ -405,10 +423,17 @@ impl Encoder {
         self.shared
             .frames
             .fetch_add((samples.len() / 2) as u64, Ordering::Release);
-        let mut signal = false;
-        for frame in samples.as_chunks::<2>().0 {
-            signal |= self.before_gain.frame(frame);
-        }
+        let signal = if self.levels.is_some() {
+            let mut signal = false;
+            for frame in samples.as_chunks::<2>().0 {
+                signal |= self.before_gain.frame(frame);
+            }
+            signal
+        } else {
+            samples
+                .iter()
+                .any(|sample| sample.is_finite() && sample.abs() > levels::SIGNAL_THRESHOLD)
+        };
         if signal {
             self.shared.signal.store(true, Ordering::Release);
         }
@@ -464,14 +489,13 @@ impl Encoder {
         }
         self.pcm[self.len..self.len + samples.len()].copy_from_slice(samples);
         self.len += samples.len();
-        let observation = Observation {
-            stamp,
-            samples: count,
-            buffered_samples: self.len,
-            discarded_samples: discard,
-        };
-        if self.observations.push(Some(observation)).is_err() {
-            self.shared.observation_dropped.fetch_add(1, Ordering::Relaxed);
+        if let Some(observations) = &mut self.observations {
+            let _ = observations.push(Some(Observation {
+                stamp,
+                samples: count,
+                buffered_samples: self.len,
+                discarded_samples: discard,
+            }));
         }
         if self.provisional {
             self.len = 0;
@@ -494,8 +518,10 @@ impl Encoder {
             if self.shared.muted.load(Ordering::Acquire) {
                 frame[..frame_samples].fill(0.0);
             }
-            for stereo in frame[..frame_samples].as_chunks::<2>().0 {
-                self.after_gain.frame(stereo);
+            if self.levels.is_some() {
+                for stereo in frame[..frame_samples].as_chunks::<2>().0 {
+                    self.after_gain.frame(stereo);
+                }
             }
             let frame = &frame[..frame_samples];
             let now = stamp.delivered_at;
@@ -584,6 +610,67 @@ mod tests {
             source_frame_position: None,
             discontinuity: false,
         }
+    }
+    #[test]
+    fn microphone_skips_diagnostics_but_preserves_opus_signal_sleep_and_wake() {
+        let config = dsp::Config::low_latency_opus();
+        let (mut reference, mut old) = channel(config, 100, false).unwrap();
+        let (mut mic, mut current) = microphone_channel(config, 100).unwrap();
+        assert!(mic.levels.is_none() && mic.observations.is_none());
+        assert!(current.levels.is_none() && current.observations.is_none());
+        let start = Instant::now();
+        let compare_packets = |old: &mut Encoded, current: &mut Encoded| {
+            let mut count = 0;
+            while let Some(expected) = old.packets.pop().flatten() {
+                let packet = current.packets.pop().flatten().unwrap();
+                assert_eq!(packet.burst, expected.burst);
+                assert_eq!(packet.ordinal, expected.ordinal);
+                assert_eq!(packet.delivered_at, expected.delivered_at);
+                assert_eq!(packet.remaining_samples, expected.remaining_samples);
+                assert_eq!(packet.sleep, expected.sleep);
+                assert_eq!(packet.silent, expected.silent);
+                assert_eq!(packet.payload[..packet.len], expected.payload[..expected.len]);
+                count += 1;
+            }
+            assert!(current.packets.pop().is_none());
+            assert_eq!(current.frames(), old.frames());
+            assert_eq!(current.has_signal(), old.has_signal());
+            assert_eq!(current.sleeping(), old.sleeping());
+            assert_eq!(current.burst(), old.burst());
+            count
+        };
+        for i in 0..200 {
+            let at = start + Duration::from_millis(i * 5);
+            let samples = [match i {
+                0 => 1e-7,
+                1 => 1e-6, // above capture verification but below stream-idle threshold
+                _ => 0.25,
+            }; 480];
+            for output in [&old, &current] {
+                output.set_muted((75..100).contains(&i));
+                output.set_percent(if i < 50 { 100 } else { 150 });
+            }
+            sleep_tests::supply(&mut reference, &samples, at);
+            crate::allocation_audit::assert_no_heap(|| sleep_tests::supply(&mut mic, &samples, at));
+            assert_eq!(compare_packets(&mut old, &mut current), 1);
+            assert_eq!(current.has_signal(), i != 0);
+            assert!(old.observation().is_some());
+            assert!(current.observation().is_none());
+        }
+        assert_eq!(current.frames(), 200 * 240);
+        let sleep = start + SILENCE_TIMEOUT + Duration::from_secs(1);
+        reference.tick(sleep);
+        mic.tick(sleep);
+        assert_eq!(compare_packets(&mut old, &mut current), 1);
+        assert!(current.sleeping());
+        assert!(old.levels().is_some());
+        assert!(current.levels().is_none());
+        let wake = sleep + Duration::from_millis(5);
+        sleep_tests::supply(&mut reference, &[0.2; 480], wake);
+        sleep_tests::supply(&mut mic, &[0.2; 480], wake);
+        assert_eq!(compare_packets(&mut old, &mut current), 3); // ten ms of pre-roll and onset
+        assert!(!current.sleeping());
+        assert_eq!(current.take_dropped(), 0);
     }
     #[test]
     fn direct_writer_keeps_running_without_the_control_consumer() {
@@ -846,7 +933,7 @@ mod tests {
 #[cfg(test)]
 mod sleep_tests {
     use super::*;
-    fn supply(encoder: &mut Encoder, samples: &[f32], now: Instant) {
+    pub(super) fn supply(encoder: &mut Encoder, samples: &[f32], now: Instant) {
         encoder.supply(
             samples,
             Stamp {

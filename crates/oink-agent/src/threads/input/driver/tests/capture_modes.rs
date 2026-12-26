@@ -14,6 +14,7 @@ struct RecordingInput {
     release: Mutex<Option<mpsc::Receiver<()>>>,
     entered: mpsc::Sender<()>,
     modes: Mutex<Vec<(PendingMode, std::thread::ThreadId)>>,
+    shortcut_parks: Mutex<Vec<Point>>,
 }
 struct InjectionRelease(mpsc::Sender<()>);
 impl InjectionRelease {
@@ -41,6 +42,10 @@ impl InputBackend for RecordingInput {
             .push((PendingMode::Set(mode), std::thread::current().id()));
         Ok(())
     }
+    fn park_for_pointer_shortcut(&self, park: Point) -> Result<(), InputError> {
+        self.shortcut_parks.lock().unwrap().push(park);
+        self.set_mode(CaptureMode::Remote { park })
+    }
     fn restore_local(&self, at: Point) -> Result<(), InputError> {
         self.fake.restore_local(at)?;
         self.modes
@@ -67,6 +72,258 @@ impl InputBackend for RecordingInput {
     fn permissions(&self) -> InputPermissions {
         self.fake.permissions()
     }
+}
+
+fn recording_backend() -> Arc<RecordingInput> {
+    let (entered, _rx) = mpsc::channel();
+    let backend = Arc::new(RecordingInput {
+        fake: oink_test_support::input::FakeInput::new(),
+        release: Mutex::new(None),
+        entered,
+        modes: Mutex::default(),
+        shortcut_parks: Mutex::default(),
+    });
+    backend.start(Arc::new(|_| Disposition::Pass)).unwrap();
+    backend
+}
+
+fn peer_focus(driver: &Driver, remote: &Adapter) -> Message {
+    Message::Control(ControlMsg::FocusState {
+        lock_state: None,
+        epoch: 5,
+        holder: peer(),
+        scope: Some(input_scope(driver)),
+        session: Some(remote.routing_session()),
+    })
+}
+
+#[test]
+fn rejoin_send_failure_cannot_park_after_the_second_detach() {
+    enum Reopen {
+        Full,
+        ClosedWriter,
+        ClosedReader,
+        Live,
+    }
+    for reopen in [Reopen::Full, Reopen::ClosedWriter, Reopen::ClosedReader, Reopen::Live] {
+        let backend = recording_backend();
+        let mut h = Harness::with_backend(backend.clone());
+        h.driver.command(InputCommand::LocalDisplays(vec![fixture_display()]));
+        let (_first, _) = h.outbound(1);
+        let (writer, _) = h.inbound(1);
+        let remote = remote();
+        opening(&writer, &remote, true);
+        h.attach();
+        let at = Point::new(990., 300.);
+        h.driver.adapter.return_pointer_home();
+        h.driver.outputs(None);
+        h.driver.adapter.set_cursor(at);
+        h.driver.message(peer(), peer_focus(&h.driver, &remote));
+        // A cursor read is a FIFO barrier. Leave ReleaseAll for the next poll,
+        // so we can change the stream after opening but before reattachment.
+        h.driver.inject.read_cursor(0).recv().unwrap();
+        assert!(matches!(backend.fake.mode(), Some(CaptureMode::Remote { .. })));
+        backend.modes.lock().unwrap().clear();
+        h.driver.command(InputCommand::OutboundGone { peer: peer() });
+        h.driver.inject.read_cursor(0).recv().unwrap();
+        assert_eq!(backend.fake.mode(), Some(CaptureMode::Local));
+        let (reader, _) = h.outbound(2);
+        assert!(h.driver.pairs[&peer()].releasing);
+        match reopen {
+            Reopen::Full => {
+                // The cached FocusState rejoins Remote. Its earlier Send fails
+                // synchronously and recursively decides Local before SetMode.
+                let stream = &h.driver.pairs[&peer()].outbound.as_ref().unwrap().0;
+                let bytes = encode(&Message::Control(ControlMsg::UserActivity)).unwrap();
+                while stream.post(bytes.as_slice()).is_ok() {}
+                assert_eq!(stream.post(bytes), Err(PostError::Full));
+            }
+            Reopen::ClosedWriter => reader.cancel(),
+            Reopen::ClosedReader => writer.cancel(),
+            Reopen::Live => {}
+        }
+        h.poll();
+        h.driver.inject.read_cursor(0).recv().unwrap();
+        let modes: Vec<_> = backend.modes.lock().unwrap().iter().map(|m| m.0).collect();
+        let local = PendingMode::RestoreLocal(at);
+        if matches!(reopen, Reopen::Live) {
+            assert_eq!(h.driver.adapter.focus().holder, peer());
+            assert!(matches!(backend.fake.mode(), Some(CaptureMode::Remote { .. })));
+            continue;
+        }
+        assert_eq!(h.driver.adapter.focus().holder, h.driver.local);
+        assert!(!h.driver.adapter.attached(peer()));
+        assert_eq!(backend.fake.mode(), Some(CaptureMode::Local), "{modes:?}");
+        assert_eq!(backend.cursor_position().unwrap(), at);
+        if matches!(reopen, Reopen::Full) {
+            assert_eq!(modes, [local, local]);
+        } else {
+            assert_eq!(modes, [local], "a closed pair must never reattach");
+        }
+    }
+}
+
+#[test]
+fn late_focus_state_cannot_park_after_writer_closed_before_close_notice() {
+    let backend = recording_backend();
+    let mut h = Harness::with_backend(backend.clone());
+    let (reader, _) = h.outbound(1);
+    let (writer, _) = h.inbound(1);
+    let remote = remote();
+    opening(&writer, &remote, true);
+    h.attach();
+    reader.cancel();
+    h.driver.message(peer(), peer_focus(&h.driver, &remote));
+    h.driver.inject.read_cursor(0).recv().unwrap();
+    assert!(!h.driver.adapter.attached(peer()));
+    assert_eq!(h.driver.adapter.focus().holder, h.driver.local);
+    assert!(backend.modes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn queued_modes_in_one_batch_keep_their_order() {
+    let backend = recording_backend();
+    let mut h = Harness::with_backend(backend.clone());
+    h.driver.command(InputCommand::LocalDisplays(vec![fixture_display()]));
+    let (_reader, _) = h.outbound(1);
+    let (writer, _) = h.inbound(1);
+    opening(&writer, &remote(), true);
+    h.attach();
+    h.driver.adapter.move_pointer_to(peer()).unwrap();
+    h.driver.adapter.return_pointer_home();
+    h.driver.outputs(None);
+    h.driver.inject.read_cursor(0).recv().unwrap();
+    let modes: Vec<_> = backend.modes.lock().unwrap().iter().map(|m| m.0).collect();
+    assert!(matches!(
+        modes.as_slice(),
+        [
+            PendingMode::Set(CaptureMode::Remote { .. }),
+            PendingMode::RestoreLocal(_)
+        ]
+    ));
+    assert_eq!(backend.fake.mode(), Some(CaptureMode::Local));
+}
+
+#[test]
+fn failed_pointer_shortcut_send_cannot_park_after_detach() {
+    let backend = recording_backend();
+    let mut h = Harness::with_backend(backend.clone());
+    h.driver.command(InputCommand::LocalDisplays(vec![fixture_display()]));
+    let (reader, _) = h.outbound(1);
+    let (writer, _) = h.inbound(1);
+    opening(&writer, &remote(), true);
+    h.attach();
+    reader.cancel();
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    h.driver.inject.read_cursor(0).recv().unwrap();
+    assert!(!h.driver.adapter.attached(peer()));
+    assert_eq!(h.driver.adapter.focus().holder, h.driver.local);
+    assert!(backend.shortcut_parks.lock().unwrap().is_empty());
+    assert_eq!(backend.fake.mode(), Some(CaptureMode::Local));
+}
+
+#[test]
+fn failed_drag_handoff_cannot_park_after_detach() {
+    use oink_foundation::{clipboard::ClipData, content::ClipId, input::MouseButton};
+    use oink_routing::{DndEvent, dnd::DND_SEQ_BIT};
+
+    let backend = recording_backend();
+    let mut h = Harness::with_backend(backend.clone());
+    // No native drag worker. Dropping ordinary commands retires their fences.
+    h.driver.main = crate::threads::main_channel().0;
+    h.driver.command(InputCommand::LocalDisplays(vec![fixture_display()]));
+    h.driver.command(InputCommand::DndAvailable(true));
+    let (reader, _) = h.outbound(1);
+    let (writer, _) = h.inbound(1);
+    let mut remote = remote();
+    remote.set_dnd_available(true);
+    opening(&writer, &remote, true);
+    h.attach();
+    let at = Point::new(999., 300.);
+    h.driver.adapter.return_pointer_home();
+    h.driver.outputs(None);
+    h.driver.adapter.set_cursor(at);
+    for event in [
+        InputEvent::Button {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+        InputEvent::PointerDelta { dx: 100., dy: 0. },
+    ] {
+        h.driver.event(&CapturedEvent {
+            physical: true,
+            event,
+            source: SourceKind::Mouse,
+            time_us: 0,
+            cursor: Some(at),
+        });
+        h.settle_clip_check();
+    }
+    let id = ClipId {
+        origin: h.driver.local,
+        seq: DND_SEQ_BIT | 1,
+    };
+    h.driver.command(InputCommand::DndEvent(DndEvent::Detected {
+        id,
+        items: vec![ClipData::Text("drag".into())],
+    }));
+    assert_eq!(h.driver.adapter.dnd_state_name(), "leaving");
+    let epoch = h.driver.adapter.focus().epoch;
+    reader.cancel();
+    h.driver
+        .command(InputCommand::DndEvent(DndEvent::SourceHeld { id, epoch, ok: true }));
+    h.driver.inject.read_cursor(0).recv().unwrap();
+    assert_eq!(h.driver.adapter.focus().epoch, epoch + 1);
+    assert!(!h.driver.adapter.attached(peer()));
+    assert_eq!(h.driver.adapter.focus().holder, h.driver.local);
+    assert_eq!(backend.fake.mode(), Some(CaptureMode::Local));
+    assert_eq!(backend.cursor_position().unwrap(), at);
+}
+
+#[test]
+fn pointer_shortcut_reaches_native_queue_with_secondary_display_physical_park() {
+    let backend = recording_backend();
+    let mut h = Harness::with_backend(backend.clone());
+    let local = h.driver.local;
+    let secondary = DisplayInfo {
+        key: "left".into(),
+        is_primary: false,
+        bounds: Rect::new(-2560., -420., 2560., 1440.),
+        pixel_width: 2560,
+        pixel_height: 1440,
+        reference_extent: Some(Size::new(320., 180.)),
+        ..fixture_display()
+    };
+    let displays = vec![fixture_display(), secondary];
+    h.driver.command(InputCommand::LocalDisplays(displays.clone()));
+    let layout = Arc::new(oink_display::layout::Layout::auto(&[
+        (local, displays),
+        (peer(), vec![fixture_display()]),
+    ]));
+    h.driver.snapshots.layout.publish(RouterLayout {
+        group: oink_foundation::GroupId([0; 16]),
+        owners: Arc::default(),
+        version: fixture_version(),
+        topology: oink_routing::TopologyLayout::from_layout(&layout, &Default::default()),
+        layout,
+        devices: BTreeSet::from([local, peer()]),
+    });
+    h.driver.refresh();
+    let (_reader, _) = h.outbound(1);
+    let (writer, _) = h.inbound(1);
+    opening(&writer, &remote(), true);
+    h.attach();
+    h.driver.adapter.router_mut().set_cursor(Point::new(-886., 108.));
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    assert_eq!(h.driver.adapter.router().focus().holder, peer());
+    let done = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    h.driver.inject.push(InjectItem::UpdateFence(done.clone()));
+    let until = Instant::now() + Duration::from_secs(2);
+    while done.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(*backend.shortcut_parks.lock().unwrap(), [Point::new(-1280., 300.)]);
 }
 
 #[test]
@@ -101,6 +358,7 @@ fn handoff_scheduled(immediate: bool, local_mouse: bool, freeze_poll_clock: bool
         release: Mutex::new(Some(blocked)),
         entered,
         modes: Mutex::new(Vec::new()),
+        shortcut_parks: Mutex::default(),
     });
     backend.start(Arc::new(|_| Disposition::Pass)).unwrap();
     let mut h = Harness::with_backend(backend.clone());
@@ -250,6 +508,7 @@ fn handoff_scheduled(immediate: bool, local_mouse: bool, freeze_poll_clock: bool
         panic!("completed handoff is not Remote");
     };
     assert_eq!(backend.cursor_position().unwrap(), park);
+    assert!(backend.shortcut_parks.lock().unwrap().is_empty(), "edge handoff");
     if immediate && !local_mouse {
         assert_eq!(
             backend.fake.mode(),
@@ -300,6 +559,7 @@ fn owner_apply_ack_waits_for_native_work_and_publishes_owner_preference() {
         release: Mutex::new(Some(blocked)),
         entered,
         modes: Mutex::new(Vec::new()),
+        shortcut_parks: Mutex::default(),
     });
     backend.start(Arc::new(|_| Disposition::Pass)).unwrap();
     let mut h = Harness::with_backend(backend);
@@ -315,6 +575,7 @@ fn owner_apply_ack_waits_for_native_work_and_publishes_owner_preference() {
     routing.mouse_mode = oink_foundation::input::InputMode::Local;
     routing.keyboard_mode = oink_foundation::input::InputMode::Disabled;
     h.driver.command(InputCommand::ApplyOwnerPreferences {
+        explicit_game_selection: false,
         expected_emergency_sequence: 0,
         routing,
         input_transform: oink_foundation::input_transform::InputTransform::initial("macos"),

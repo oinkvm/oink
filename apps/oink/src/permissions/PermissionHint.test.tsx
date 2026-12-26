@@ -12,7 +12,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); setLanguage('en'); });
 
-it.each((['en', 'zh-Hans', 'ja', 'ko'] as const).flatMap(language => kinds.map(kind => ({ language, kind }))))('$language $kind keeps the local action open on hover and invokes the same grant as the trigger', async ({ language, kind }) => {
+it.each((['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'pt-BR'] as const).flatMap(language => kinds.map(kind => ({ language, kind }))))('$language $kind keeps the local action open on hover and invokes the same grant as the trigger', async ({ language, kind }) => {
   setLanguage(language);
   const grant = vi.fn();
   const { container } = render(<OinkProvider><PermissionHint kind={kind} local onGrant={grant}>{({ label, onGrant }) => <button aria-label={label} onClick={onGrant}>Indicator</button>}</PermissionHint></OinkProvider>);

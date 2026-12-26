@@ -3,6 +3,7 @@ import { inTauri } from '../api/transport';
 import { shell } from '../api/client';
 import { forwardRef, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode, TransitionEvent } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Button, Icon, Tooltip, mergeRefs, presets, speed } from 'oink-ui';
 import { useTrafficLightAlignment } from './useTrafficLightAlignment';
 import { OverlayScrollbar } from './OverlayScrollbar';
@@ -230,8 +231,21 @@ function MacTitlebar({ state, onMinimize, onToggleMaximize, onClose, extra, cent
     </div>);
 }
 function WinTitlebar({ state, onMinimize, onToggleMaximize, onClose, extra, center, end, coverBar }: BarProps) {
-    return (<div className="win__titlebar" data-tauri-drag-region onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest('button'))
-        onToggleMaximize(); }}>
+    return (<div className="win__titlebar" onMouseDown={e => {
+        if (!inTauri || e.target !== e.currentTarget || e.button !== 0) return;
+        // Tauri's drag-region double click invokes Tao's maximize setter.
+        // Keep native dragging and send the double click through the caption action.
+        if (e.detail === 1) {
+            e.preventDefault();
+            void getCurrentWindow().startDragging();
+        } else if (e.detail === 2) {
+            e.preventDefault();
+            onToggleMaximize();
+        }
+      }} onDoubleClick={e => {
+        if (inTauri && e.target === e.currentTarget) return;
+        if (!(e.target as HTMLElement).closest('button')) onToggleMaximize();
+      }}>
       
       {extra}
       {center}

@@ -49,7 +49,7 @@ describe('mouse shortcut recorder', () => {
     fireEvent.keyDown(screen.getByRole('button'), {key:'A',code:'KeyA'});
     expect(reject).toHaveBeenCalledWith('至少要带一个修饰键');
   });
-  it.each(['en', 'ja', 'ko', 'zh-Hans'])('localizes mouse key names in %s', lang => {
+  it.each(['en', 'ja', 'ko', 'zh-Hans', 'zh-Hant', 'pt-BR'])('localizes mouse key names in %s', lang => {
     setLanguage(lang);
     expect(spokenKeys('win','Control+Mouse4')).not.toContain('Mouse4');
     expect(spokenKeys('mac','Mouse3')).not.toContain('Mouse3');

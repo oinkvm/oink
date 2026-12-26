@@ -3,6 +3,7 @@ use super::registry;
 use super::{Error, ErrorCode, Message, Result, cbor, limits};
 
 pub const FRAME_HEADER: usize = 6;
+pub const STREAM_PREFIX: usize = 6;
 pub const STREAM_HEADER: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameHeader {
@@ -79,9 +80,12 @@ impl<'a> OpaqueFrame<'a> {
     }
 }
 pub fn encode(message: &Message, maximum: usize) -> Result<Vec<u8>> {
-    let payload = cbor::encode_map(message.raw(), maximum.saturating_sub(6))?;
-    let length = u32::try_from(payload.len()).map_err(|_| ErrorCode::LimitExceeded)?;
-    let mut bytes = Vec::with_capacity(6 + payload.len());
+    let payload = cbor::map_len(message.raw())?;
+    if payload > maximum.saturating_sub(FRAME_HEADER) {
+        return Err(ErrorCode::LimitExceeded.into());
+    }
+    let length = u32::try_from(payload).map_err(|_| ErrorCode::LimitExceeded)?;
+    let mut bytes = Vec::with_capacity(FRAME_HEADER + payload);
     bytes.extend_from_slice(
         &FrameHeader {
             type_id: message.type_id(),
@@ -89,8 +93,7 @@ pub fn encode(message: &Message, maximum: usize) -> Result<Vec<u8>> {
         }
         .bytes(),
     );
-    bytes.extend_from_slice(&payload);
-    Ok(bytes)
+    Ok(cbor::append_map(message.raw(), bytes))
 }
 
 /// One bounded incremental record. The header validator runs before body
@@ -198,17 +201,24 @@ impl StreamHeader {
         out[24..28].copy_from_slice(&self.datagram_flow.to_le_bytes());
         Ok(out)
     }
-    pub fn parse(bytes: &[u8]) -> Result<Option<(Self, usize)>> {
-        if bytes.len() < 6 {
+    /// Bound the next read before consuming the rest of a stream header.
+    pub fn declared_len(bytes: &[u8]) -> Result<Option<usize>> {
+        if bytes.len() < STREAM_PREFIX {
             return Ok(None);
         }
         if &bytes[..4] != b"OINK" {
             return Err(ErrorCode::InvalidHeader.into());
         }
         let len = u16::from_le_bytes(bytes[4..6].try_into().unwrap()) as usize;
-        if !(32..=limits::MAX_HEADER).contains(&len) {
+        if !(STREAM_HEADER..=limits::MAX_HEADER).contains(&len) {
             return Err(ErrorCode::InvalidHeader.into());
         }
+        Ok(Some(len))
+    }
+    pub fn parse(bytes: &[u8]) -> Result<Option<(Self, usize)>> {
+        let Some(len) = Self::declared_len(bytes)? else {
+            return Ok(None);
+        };
         if bytes.len() < len {
             return Ok(None);
         }

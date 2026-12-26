@@ -655,6 +655,13 @@ impl Core {
         } else if self.dials.get(&peer).is_some_and(|d| !d.direct) {
             self.dials.remove(&peer);
             self.effects.push_back(Effect::DialFinished(peer));
+        } else if let Some(dial) = self.dials.get_mut(&peer)
+            && dial.request.is_some_and(|r| r.id == self.links[&id].wire.request_id)
+        {
+            // The direct attempt can still upgrade this link. Retire the
+            // adopted request without sending PathCancel: the relay would
+            // tear down its confirmed transit when the search budget ends.
+            dial.request = None;
         }
         let link = self.links.get_mut(&id).expect("connected link");
         let report_now = Instant::now();

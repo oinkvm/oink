@@ -10,6 +10,11 @@ pub(super) struct Binding {
     pub foreign: bool,
     derived: bool,
 }
+impl Binding {
+    fn bitmap_dib(&self) -> bool {
+        self.derived && !self.foreign && self.format.cfFormat == 8
+    }
+}
 type RenderedFormats = std::cell::RefCell<std::collections::HashMap<(u16, u32, i32), Arc<Vec<u8>>>>;
 /// Owned remote data never contains apartment-bound COM pointers. Only this
 /// IDataObject (built on the native worker) constructs handles for GetData.
@@ -43,7 +48,7 @@ impl Target {
                 output.extend(
                     self.bindings
                         .iter()
-                        .filter(|binding| binding.representation == rep.id)
+                        .filter(|binding| binding.representation == rep.id && !binding.bitmap_dib())
                         .map(|binding| binding.format),
                 );
             }
@@ -53,6 +58,8 @@ impl Target {
                 output.push(*file);
             }
         }
+        // Keep the original order (in particular PNG before the extra DIB).
+        output.extend(self.bindings.iter().filter(|b| b.bitmap_dib()).map(|b| b.format));
         output
     }
     fn bindings<'a>(&'a self, f: &'a FORMATETC) -> impl Iterator<Item = &'a Binding> {
@@ -200,6 +207,10 @@ impl Target {
             let bytes = result?;
             if !binding.foreign && !binding.derived {
                 return Ok(bytes);
+            }
+            if binding.bitmap_dib() {
+                *stage = Stage::Convert;
+                return super::super::image::bitmap_to_dib(bytes).map_err(|e| content::unavailable(e.reason()));
             }
             *stage = Stage::Decode;
             let representation = content::find(&self.spec.inventory, representation_id)
@@ -470,10 +481,25 @@ fn build_inner(mut spec: NativeSpec, clipboard: bool) -> Result<Target, Clipboar
             });
         }
     }
+    // Win10 19045 synthesizes a V5 from CF_BITMAP with a second copy of
+    // the RGB masks in front of the pixels. Asking for V5 first corrupts
+    // the subsequent DIB too (the last three pixels are already gone).
+    // Supply a plain BI_RGB DIB on demand so Windows derives V5 from it.
+    // Do not replace native DIB/V5, reorder PNG, or change drag targets.
+    let needs_bitmap_dib = clipboard && !foreign && !bindings.iter().any(|b| matches!(b.format.cfFormat, 8 | 17));
     // Append missing equivalents after every original representation. An
     // original format wins even if its bytes are temporarily unavailable.
     for rep in spec.inventory.wanted(ClipPlatform::Windows) {
         let ids = match rep.standard {
+            Some(StandardFormat::Png)
+                if needs_bitmap_dib
+                    && rep.format == NativeFormat::WindowsPredefined(2)
+                    && rep.medium == Medium::Bitmap
+                    && rep.aspect == DVASPECT_CONTENT.0
+                    && rep.index == -1 =>
+            {
+                vec![8]
+            }
             Some(StandardFormat::Text) if foreign || rep.format == NativeFormat::WindowsPredefined(13) => {
                 vec![1, 7, 16]
             }
@@ -621,6 +647,117 @@ fn file_medium(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
 #[cfg(all(test, debug_assertions))]
 pub(crate) mod tests {
     use super::*;
+    pub(crate) fn screenshot_spec() -> NativeSpec {
+        // The source exposes a bitmap and a PNG stream, with no native DIB/V5.
+        let bitmap = [
+            3i32.to_le_bytes().as_slice(),
+            2i32.to_le_bytes().as_slice(),
+            &[255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0],
+            &[0, 0, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0],
+        ]
+        .concat();
+        let mut source = crate::content::url::tests::source(
+            ClipPlatform::Windows,
+            &[("CF_BITMAP", bitmap), ("PNG", crate::dnd::preview::asymmetric_png())],
+        );
+        let reps = &mut source.inventory.items[0].representations;
+        reps[0].format = NativeFormat::WindowsPredefined(2);
+        reps[0].medium = Medium::Bitmap;
+        reps[1].medium = Medium::Stream;
+        for rep in reps {
+            rep.standard = Some(StandardFormat::Png);
+            rep.data = RepresentationData::Reader {
+                size: ContentSize::Unknown,
+            };
+        }
+        NativeSpec {
+            inventory: source.inventory(),
+            contents: Arc::new(source),
+            files: vec![],
+            file_contents: None,
+            sensitivity: crate::Sensitivity::Normal,
+        }
+    }
+
+    #[test]
+    fn only_clipboard_bitmaps_without_native_dibs_add_a_trailing_dib() {
+        super::super::tests::sta(|| {
+            let ids = |target: Target| {
+                target
+                    .formats_with_files(&[])
+                    .into_iter()
+                    .map(|f| f.cfFormat)
+                    .collect::<Vec<_>>()
+            };
+            let png = super::super::super::formats().png as u16;
+            assert_eq!(ids(build(screenshot_spec()).unwrap()), [2, png, 8]);
+            assert_eq!(ids(build_drag(screenshot_spec()).unwrap()), [2, png]);
+            for cf in [8, 17] {
+                let mut spec = screenshot_spec();
+                let reps = &mut spec.inventory.items[0].representations;
+                let mut native = reps[0].clone();
+                native.id = RepresentationId(3);
+                native.format = NativeFormat::WindowsPredefined(cf);
+                native.medium = Medium::HGlobal;
+                reps.push(native);
+                assert_eq!(ids(build(spec).unwrap()), [2, png, cf]);
+            }
+        });
+    }
+
+    #[test]
+    fn clipboard_and_drag_return_fresh_streams_at_the_payload_end() {
+        super::super::tests::sta(|| {
+            let expected = crate::dnd::preview::asymmetric_png();
+            for target in [
+                build(screenshot_spec()).unwrap(),
+                build_drag(screenshot_spec()).unwrap(),
+            ] {
+                let format = target
+                    .formats()
+                    .into_iter()
+                    .find(|f| f.tymed == TYMED_ISTREAM.0 as u32)
+                    .unwrap();
+                let read = || {
+                    let mut medium = target
+                        .get(&format, || diagnostics::Publication::new().observe(None))
+                        .unwrap();
+                    // SAFETY: the target returned an owned IStream medium. Retain
+                    // one COM reference on this STA before releasing the medium.
+                    unsafe {
+                        assert_eq!(medium.tymed, TYMED_ISTREAM.0 as u32);
+                        let stream = medium.u.pstm.as_ref().unwrap().clone();
+                        ReleaseStgMedium(&mut medium);
+                        stream
+                    }
+                };
+                let first = read();
+                // SAFETY: both streams remain local to this STA. Check the
+                // delivered position before any helper can rewind the stream.
+                unsafe {
+                    let mut pos = 0;
+                    first.Seek(0, STREAM_SEEK_CUR, Some(&mut pos)).unwrap();
+                    assert_eq!(pos, expected.len() as u64);
+                    first.Seek(0, STREAM_SEEK_SET, None).unwrap();
+                    let second = read();
+                    second.Seek(0, STREAM_SEEK_CUR, Some(&mut pos)).unwrap();
+                    assert_eq!(pos, expected.len() as u64);
+                    let mut stat = STATSTG::default();
+                    second.Stat(&mut stat, STATFLAG_NONAME).unwrap();
+                    assert_eq!(stat.cbSize, pos);
+                    let mut bytes = vec![0u8; expected.len()];
+                    let mut count = 0;
+                    first
+                        .Read(bytes.as_mut_ptr().cast(), bytes.len() as u32, Some(&mut count))
+                        .ok()
+                        .unwrap();
+                    assert_eq!(count as usize, expected.len());
+                    assert_eq!(bytes, expected);
+                }
+            }
+        });
+    }
+
     pub(crate) fn chrome_native(delay: std::time::Duration) -> (NativeSpec, Arc<std::sync::atomic::AtomicUsize>) {
         use crate::content::url::tests::{Projected, source};
         use std::sync::atomic::{AtomicUsize, Ordering};

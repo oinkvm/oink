@@ -2,8 +2,10 @@
 mod cabinet;
 mod local;
 mod msi;
+mod patch_cache;
 pub use local::{elevate as elevate_local, inspect as inspect_local, spool as spool_local};
 mod pipe;
+mod policy_store;
 pub(in crate::platform) use pipe::elevated;
 pub(super) mod protected;
 mod relaunch;
@@ -112,6 +114,37 @@ fn now() -> i64 {
 fn valid_transaction(tx: &str) -> bool {
     tx.len() == 32 && tx.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+fn flush_machine_hive(hive: &str) -> Result<(), Error> {
+    use windows_sys::Win32::{Foundation::ERROR_SUCCESS, System::Registry::*};
+
+    let mut key = std::ptr::null_mut();
+    let path = super::wide(hive);
+    // SAFETY: fixed HKLM hive name, NUL-terminated path and writable handle output.
+    let mut code = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if code == ERROR_SUCCESS {
+        // RegFlushKey waits until the whole containing hive is written to disk.
+        // Use the hive root to avoid depending on private registry subkey layouts.
+        // https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regflushkey
+        // SAFETY: key is owned after the successful open and closed exactly once.
+        unsafe {
+            code = RegFlushKey(key);
+            RegCloseKey(key);
+        }
+    }
+    if code != ERROR_SUCCESS {
+        tracing::error!(hive, code, "flush machine registry hive failed");
+        return Err(Error::Storage);
+    }
+    Ok(())
+}
 fn transaction_dir(tx: &str) -> Result<std::path::PathBuf, Error> {
     if !valid_transaction(tx) {
         return Err(Error::Transaction);
@@ -122,13 +155,7 @@ fn transaction_dir(tx: &str) -> Result<std::path::PathBuf, Error> {
         .join(tx))
 }
 fn policy() -> Result<MachinePolicy, Error> {
-    let path = protected::maintenance()
-        .map_err(|_| Error::Storage)?
-        .join("policy.json");
-    if !path.exists() {
-        return Ok(MachinePolicy::default());
-    }
-    oink_update::feed::strict_json(&protected::read(&path, 65536)?)
+    policy_store::load(false)
 }
 fn save_policy(policy: &MachinePolicy) -> Result<(), Error> {
     protected::write(
@@ -152,17 +179,16 @@ fn invalidate_observation() {
 }
 fn journal() -> Result<Option<oink_update::transaction::Journal>, Error> {
     let mut cached = OBSERVATION.lock().unwrap();
-    cached
-        .get_or_insert_with(|| {
-            let path = protected::maintenance()
-                .map_err(|_| Error::Storage)?
-                .join("pending.json");
-            if !path.exists() {
-                return Ok(None);
-            }
-            oink_update::transaction::Journal::parse(&protected::read(&path, 65536)?).map(Some)
-        })
-        .clone()
+    cached.get_or_insert_with(read_journal).clone()
+}
+fn read_journal() -> Result<Option<oink_update::transaction::Journal>, Error> {
+    let path = protected::maintenance()
+        .map_err(|_| Error::Storage)?
+        .join("pending.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    oink_update::transaction::Journal::parse(&protected::read(&path, 65536)?).map(Some)
 }
 pub(super) fn pending() -> bool {
     journal().map_or(true, |journal| journal.is_some())
@@ -209,12 +235,61 @@ pub(super) fn completed() -> bool {
     check().unwrap_or(false)
 }
 
-pub(super) fn launch_error() -> Option<&'static str> {
-    match journal() {
-        Err(_) => Some("oink_update_storage_unsafe"),
+pub(super) enum LaunchBlock {
+    Pending,
+    AwaitingReboot,
+    UnsafeStorage,
+    Installation(&'static str),
+}
+
+/// A live machine diagnosis. These errors are never saved in the transaction journal.
+pub fn installation_issue() -> Option<Error> {
+    match worker::require_registration() {
+        Err(error @ (Error::InstallationRegistration | Error::UninstallInterrupted)) => Some(error),
+        _ => None,
+    }
+}
+
+/// Shared by the broker and a UI reconnecting to a previously running backend.
+pub fn installation_startup_status() -> Option<&'static str> {
+    installation_issue().map(|issue| match issue {
+        Error::UninstallInterrupted => "oink_uninstall_interrupted",
+        _ => "oink_installation_registration",
+    })
+}
+
+/// Let the UI diagnose MSI registration even when no backend owns the IPC
+/// endpoint. Active update journals still use the broker's typed launch state.
+pub fn installation_startup_status_without_update() -> Option<&'static str> {
+    if matches!(read_journal(), Ok(None)) {
+        installation_startup_status()
+    } else {
+        None
+    }
+}
+
+pub(super) fn launch_block(typed_update_stage: bool) -> Option<LaunchBlock> {
+    if typed_update_stage && matches!(super::startup_gate::boot_recovery(), Ok(Some(_))) {
+        return Some(LaunchBlock::Installation(super::startup_gate::BOOT_RECOVERY_RUNNING));
+    }
+    // The typed startup panel needs the latest stage even while the directory
+    // watcher is delivering the change. Legacy requests retain their cached
+    // admission check, including validation of the installed receipt.
+    let observation = if typed_update_stage { read_journal() } else { journal() };
+    match observation {
+        Err(_) => Some(LaunchBlock::UnsafeStorage),
+        Ok(None) if typed_update_stage => installation_startup_status().map(LaunchBlock::Installation),
         Ok(None) => None,
+        Ok(Some(journal)) if journal.stage == oink_update::transaction::Stage::RepairRequired => {
+            // Reuse the startup panel with a download action and MSI repair
+            // guidance, even when the installed receipt itself is unreadable.
+            Some(LaunchBlock::Pending)
+        }
+        Ok(Some(journal)) if typed_update_stage && journal.stage == oink_update::transaction::Stage::AwaitingReboot => {
+            Some(LaunchBlock::AwaitingReboot)
+        }
         Ok(Some(journal)) => match installed() {
-            Err(_) => Some("oink_update_storage_unsafe"),
+            Err(_) => Some(LaunchBlock::UnsafeStorage),
             Ok(receipt)
                 if committed_build(&journal, receipt.build)
                     || journal.stage == oink_update::transaction::Stage::RolledBack
@@ -222,7 +297,7 @@ pub(super) fn launch_error() -> Option<&'static str> {
             {
                 None
             }
-            Ok(_) => Some("oink_update_in_progress"),
+            Ok(_) => Some(LaunchBlock::Pending),
         },
     }
 }
@@ -233,6 +308,9 @@ pub(super) fn input_allowed() -> bool {
     }
     let check = || -> Result<bool, Error> {
         let journal = journal()?.ok_or(Error::Transaction)?;
+        if journal.stage == oink_update::transaction::Stage::RepairRequired {
+            return Ok(false);
+        }
         Ok(transaction_dir(&journal.transaction)?
             .join("health-authorized.json")
             .exists())

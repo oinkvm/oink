@@ -32,11 +32,16 @@ fn arrival_commits_directory_and_empty_children_without_native_or_source_reads()
         fulfilled: vec![root.clone()],
         native: Default::default(),
     };
-    let mut link = Some(descriptor);
+    let mut link = Some(descriptor.clone());
     let mut local = FinalLocal::default();
     local.commit(&mut link, &root, &entries).unwrap();
     assert_eq!(link.as_ref().unwrap().roots, [real]);
     let bytes = serde_json::to_vec(&(local, link)).unwrap();
+    let mut indexed = FinalLocal::default();
+    let mut source = Some(descriptor);
+    let selected = Manifest::new(&entries).subtree(root.node).unwrap();
+    indexed.commit_with(&mut source, &root, || Ok(selected)).unwrap();
+    assert_eq!(serde_json::to_vec(&(indexed, source)).unwrap(), bytes);
     assert!(!String::from_utf8_lossy(&bytes).contains("pending"));
     let (local, link): (FinalLocal, Option<Descriptor>) = serde_json::from_slice(&bytes).unwrap();
     let namespace = local.restore(link, &Connector::default()).unwrap();
@@ -50,4 +55,55 @@ fn arrival_commits_directory_and_empty_children_without_native_or_source_reads()
         namespace.select(NodeId(4)).unwrap_err().kind(),
         io::ErrorKind::NotConnected
     );
+}
+
+// Preserve the former scan as an independent oracle for order, duplicate
+// handling, root detachment, cycle rejection and the depth boundary.
+#[test]
+fn indexed_subtrees_match_the_scan_byte_for_byte() {
+    fn scan(root: NodeId, nodes: &[FileNode]) -> io::Result<Vec<FileNode>> {
+        let mut pending = vec![(root, 0)];
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        while let Some((id, depth)) = pending.pop() {
+            if depth >= 256 || !seen.insert(id) {
+                return Err(unavailable(Unavailable::InvalidData));
+            }
+            let mut entry = nodes
+                .iter()
+                .find(|e| e.id == id)
+                .cloned()
+                .ok_or_else(|| unavailable(Unavailable::InvalidData))?;
+            pending.extend(nodes.iter().filter(|e| e.parent == Some(id)).map(|e| (e.id, depth + 1)));
+            if id == root {
+                entry.parent = None;
+            }
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+    let compare = |nodes: &[FileNode], root| {
+        let encode = |result: io::Result<Vec<FileNode>>| {
+            result
+                .map(|entries| serde_json::to_vec(&entries).unwrap())
+                .map_err(|e| reason(&e))
+        };
+        assert_eq!(encode(scan(root, nodes)), encode(subtree(root, nodes)));
+    };
+    for n in [1_000, 2_000] {
+        let mut tree = vec![node(1, None, "tree", NodeKind::Directory)];
+        tree.extend((2..=n + 1).map(|id| node(id, Some(1), &id.to_string(), NodeKind::File)));
+        compare(&tree, NodeId(1));
+    }
+    let mut tree: Vec<_> = (1..=257)
+        .map(|id| node(id, (id > 1).then_some(id - 1), "dir", NodeKind::Directory))
+        .collect();
+    for root in [1, 2, 258] {
+        compare(&tree, NodeId(root));
+    }
+    tree[0].parent = Some(NodeId(3));
+    compare(&tree, NodeId(1));
+    tree.push(node(257, Some(256), "duplicate", NodeKind::File));
+    compare(&tree, NodeId(256));
+    compare(&tree, NodeId(257));
 }

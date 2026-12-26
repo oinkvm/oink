@@ -33,10 +33,6 @@ describe('About native content', () => {
     expect(getComputedStyle(root).boxShadow).toBe('none');
     if (platform === 'win') expect(screen.queryByRole('button', { name: /Close|关闭/ })).toBeNull();
   });
-  it('preserves the separate rounded menu panel', () => {
-    const { container } = render(<div className="oink-app" data-view="panel"><div className="native-panel" /></div>);
-    expect(getComputedStyle(container.querySelector('.native-panel')!).borderRadius).toContain('18px');
-  });
   it('shows the illustration only on home, including after returning from either license page', async () => {
     const { container } = about();
     expect(container.querySelector('.about__doodle')).not.toBeNull();

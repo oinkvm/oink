@@ -99,7 +99,7 @@ export function usePreferences(): PrefsApi {
     setPrefs(p=>{
       const next:Prefs={...p,
         ...(local?{notificationLevel:local.notification_level,showInMenuBar:local.show_status_icon,confirmQuit:local.confirm_quit,pasteAsFile:local.paste_as_file,language:local.ui_language,logLevel:local.log_level,logMaxMb:String(local.log_max_mb)}:{}),
-        ...(state.input?{pollLimit:state.input.event_frequency==='unlimited'?'none':state.input.event_frequency.slice(2) as Prefs['pollLimit'],keepAwake:state.input.wake_displays_on_input,pointerTrail:state.input.cursor_trail,touchpadInject:state.input.touchpad_injection_enabled,nativeMultifinger:state.input.native_multifinger??true,macScrollFeel:state.input.mac_scroll_feel,forwardWheelByLines:state.input.forward_wheel_by_lines??true,forwardInjectedInput:state.input.forward_injected_input??true,takeForegroundOnLeave:state.input.take_foreground_on_leave??false,quickerCompat:state.input.quicker_compat??false,syncUnlock:state.input.sync_unlock_others??false,pointerGain:state.input.device_gain,escStop:state.input.emergency_hold_ms!==0,
+        ...(state.input?{lowLatencyNetwork:state.input.low_latency_network??true,pollLimit:state.input.event_frequency==='unlimited'?'none':state.input.event_frequency.slice(2) as Prefs['pollLimit'],keepAwake:state.input.wake_displays_on_input,pointerTrail:!state.input.cursor_trail?'never':state.input.cursor_trail_always?'always':'circle',touchpadInject:state.input.touchpad_injection_enabled,nativeMultifinger:state.input.native_multifinger??true,macScrollFeel:state.input.mac_scroll_feel,forwardWheelByLines:state.input.forward_wheel_by_lines??true,forwardInjectedInput:state.input.forward_injected_input??true,takeForegroundOnLeave:state.input.take_foreground_on_leave??false,quickerCompat:state.input.quicker_compat??false,syncLock:state.input.sync_lock_others??false,syncUnlock:state.input.sync_unlock_others??false,pointerGain:state.input.device_gain,escStop:state.input.emergency_hold_ms!==0,
           shortcuts:{...Object.fromEntries(Object.entries(p.shortcuts).filter(([id])=>!id.startsWith('move:'))),...Object.fromEntries(state.input.hotkeys.filter(h=>shortcutId(h)).map(h=>[shortcutId(h),{on:h.enabled,keys:h.keys.map(k=>k==='Ctrl'?'Control':k).join('+')}]))}} as const:{}),
         ...(state.clipboard?{clipReceive:state.clipboard.receive ?? true,clipSend:state.clipboard.send ?? true,clipDedupe:state.clipboard.dedupe ?? true,removeDsStore:state.clipboard.remove_ds_store ?? true}:{}),
         ...(state.audio?{audioEncodingQuality:state.audio.settings.quality??'quality',keepLocalPlayback:state.audio.settings.keep_local_playback,audioDevice:state.audio.settings.receive_output??'default'}:{}),
@@ -118,9 +118,20 @@ export function usePreferences(): PrefsApi {
       committed.current=next;return next;});
     setShownTransform(transform);
   },[transform,platform,pending]);
-  const save = async(next:Prefs):Promise<void>=>{
+  // Every caller waiting for a save must also wait for its queued successor.
+  const writing = useRef<Promise<void> | undefined>(undefined);
+  const queuedGain = useRef<number | undefined>(undefined);
+  const enqueue = (next: Prefs) => {
+    latest.current = next;
     setPrefs(next);
-    if(busy.current){queued.current=next;return;}
+    if (busy.current) {
+      queued.current = next;
+      return writing.current;
+    }
+    writing.current = save(next);
+    return writing.current;
+  };
+  const save = async(next:Prefs):Promise<void>=>{
     busy.current=true;setPending(true);
     const previous=committed.current;
     const changed=(key:keyof Prefs)=>JSON.stringify(next[key])!==JSON.stringify(previous[key]);
@@ -128,12 +139,13 @@ export function usePreferences(): PrefsApi {
       const current=agent.get(), appliedLocal=current.localPreferences;
       if(changed('launchAtLogin')){await agent.query('launch',()=>api.setLaunchAtLogin(next.launchAtLogin));next={...next,launchAtLogin:['enabled','requires_approval'].includes(agent.get().launch?.state??'')};}
       if(changed('diagnostics'))await api.setDiagnosticsEnabled(next.diagnostics);
-      if((['pollLimit','keepAwake','pointerTrail','touchpadInject','nativeMultifinger','macScrollFeel','forwardWheelByLines','forwardInjectedInput','takeForegroundOnLeave','quickerCompat','syncUnlock','escStop','pointerGain','shortcuts'] as const).some(changed)){
+      if((['lowLatencyNetwork','pollLimit','keepAwake','pointerTrail','touchpadInject','nativeMultifinger','macScrollFeel','forwardWheelByLines','forwardInjectedInput','takeForegroundOnLeave','quickerCompat','syncUnlock','syncLock','syncLock','escStop','pointerGain','shortcuts'] as const).some(changed)){
         if(!current.input)throw new Error('unavailable');
         await api.setInputSettings({
+          ...(changed('lowLatencyNetwork')?{low_latency_network:next.lowLatencyNetwork}:{}),
           ...(changed('pollLimit')?{event_frequency:next.pollLimit==='none'?'unlimited':`hz${next.pollLimit}`}:{}),
           ...(changed('keepAwake')?{wake_displays_on_input:next.keepAwake}:{}),
-          ...(changed('pointerTrail')?{cursor_trail:next.pointerTrail}:{}),
+          ...(changed('pointerTrail')?{cursor_trail:next.pointerTrail!=='never',cursor_trail_always:next.pointerTrail==='always'}:{}),
           ...(changed('touchpadInject')?{accept_contacts:next.touchpadInject}:{}),
           ...(changed('nativeMultifinger')?{native_multifinger:next.nativeMultifinger}:{}),
           ...(changed('macScrollFeel')?{mac_scroll_feel:next.macScrollFeel}:{}),
@@ -142,6 +154,7 @@ export function usePreferences(): PrefsApi {
           ...(changed('takeForegroundOnLeave')?{take_foreground_on_leave:next.takeForegroundOnLeave}:{}),
           ...(changed('quickerCompat')?{quicker_compat:next.quickerCompat}:{}),
           ...(changed('syncUnlock')?{sync_unlock_others:next.syncUnlock}:{}),
+          ...(changed('syncLock')?{sync_lock_others:next.syncLock}:{}),
           ...(changed('escStop')?{emergency_hold_ms:next.escStop?5000:0}:{}),
           ...(changed('pointerGain')?{device_gain:next.pointerGain}:{}),
           ...(changed('shortcuts')?{hotkeys:current.input.hotkeys.map(h=>{const key=shortcutId(h),shortcut=key?next.shortcuts[key]:null;return shortcut?{...h,enabled:shortcut.on,keys:shortcut.keys.split('+').filter(Boolean).map(k=>k==='Control'?'Ctrl':k)}:h;})}:{}),
@@ -169,15 +182,30 @@ export function usePreferences(): PrefsApi {
         await agent.query('report',()=>call<ReportStatus>('report_status'));
       }
       committed.current=next;setPrefs(queued.current??next);
-    }catch(error){setPrefs(previous);queued.current=null;const failure=toFailure(error);agent.fail(failure.problem.code,failure.detail);}
-    finally{busy.current=false;setPending(false);const follow=queued.current;queued.current=null;if(follow)void save(follow);}
+    } catch(error) {
+      setPrefs(previous);
+      // A separate drag that finished during a failed write is still an edit.
+      queued.current = queuedGain.current === undefined ? null : {...previous, pointerGain:queuedGain.current};
+      const failure=toFailure(error);agent.fail(failure.problem.code,failure.detail);
+    } finally {
+      busy.current=false;
+      setPending(false);
+      const follow=queued.current;
+      queued.current=null;
+      queuedGain.current=undefined;
+      if (follow) {
+        setPrefs(follow);
+        await save(follow);
+      }
+    }
   };
   return{prefs,pending,launchStatus:state.launch,canEdit: key => {
       if(['pasteAsFile','language','showInMenuBar','confirmQuit','notificationLevel','logLevel','logMaxMb','theme','accent'].includes(key))return local!==null;
       if(['keymap','scrollInvert'].includes(key))return shownTransform!==null;
-      if(['pollLimit','pointerGain','keepAwake','pointerTrail','touchpadInject','nativeMultifinger','macScrollFeel','forwardWheelByLines','forwardInjectedInput','takeForegroundOnLeave','quickerCompat','syncUnlock','escStop'].includes(key)||key.startsWith('sc-'))return state.input!==null;
+      if(['lowLatencyNetwork','pollLimit','pointerGain','keepAwake','pointerTrail','touchpadInject','nativeMultifinger','macScrollFeel','forwardWheelByLines','forwardInjectedInput','takeForegroundOnLeave','quickerCompat','syncUnlock','syncLock','syncLock','escStop'].includes(key)||key.startsWith('sc-'))return state.input!==null;
       if(key.startsWith('clip')||key==='removeDsStore')return state.clipboard!==null;
       if(['audioEncodingQuality','audioDevice','keepLocalPlayback'].includes(key))return state.audio!==null;
+      if(key==='deviceName')return state.overview!==null;
       if(key==='launchAtLogin')return state.launch!==null;
       if(key==='diagnostics')return state.diagnostics!==null;
       if(key==='crashReports')return report!==null;
@@ -186,6 +214,10 @@ export function usePreferences(): PrefsApi {
     confirmLaunchAtLogin:async enabled=>{await agent.query('launch',()=>api.setLaunchAtLogin(enabled));},
     saveLocal:async patch=>{const current=agent.get().localPreferences;if(!current)throw new Error('unavailable');await agent.query('localPreferences',()=>call<LocalPreferences>('set_ui_preferences',{settings:patch}));},
     savePresentation:patch=>{setPresentation(storePresentation(presentation,patch));},
-    set:(key,value)=>{void save({...latest.current,[key]:value});},setPrefs:update=>{void save(update(latest.current));},
+    set:(key,value)=>{
+      if (busy.current && key === 'pointerGain' && typeof value === 'number') queuedGain.current = value;
+      return enqueue({...latest.current,[key]:value});
+    },
+    setPrefs:update=>{enqueue(update(latest.current));},
   };
 }

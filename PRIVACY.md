@@ -5,9 +5,13 @@ limited reports to **Sentry, our processor, in its EU data region** to help diag
 faults and improve performance. Reports may be queued and sent later, including
 after restarting Oink. Builds without reporting configured send no reports.
 
-- **Crash reports:** app version/build, broad OS version, affected Oink component,
-  crash category and optional numeric exception code, and available code locations
-  (shipped-build debug IDs and instruction offsets, or numeric source locations).
+- **Crash reports** include the app version and build, affected Oink component,
+  crash category and, when available, a numeric exception code and locations in
+  Oink code (build identifiers and offsets, or source file and line numbers).
+  Crash reports may include the exact OS version and build, the internal name of
+  the thread that crashed, the names and code locations of operating system
+  modules, and the system exception name. Reports exclude your file names and
+  paths, device name, user name and exception messages.
 - **Performance reports:** sampled durations and timing histograms for input,
   connections, drag and drop, and audio, with fixed categories such as platform,
   direct/relay connection, transport, and codec, plus app/build and broad OS version.
@@ -16,11 +20,10 @@ after restarting Oink. Builds without reporting configured send no reports.
   installation or device identifier.
 
 These reports never include screen, clipboard, keyboard/mouse, audio, or file
-content; file paths, user/device/host names; logs or breadcrumbs; error-message
-text; or raw crash dumps, memory, or local variables. Raw crash data is processed
-locally into the limited fields above. Oink includes no IP address in the payload
-and explicitly disables Sentry's IP inference. Sentry still sees the connection's
-IP address when receiving HTTPS traffic.
+content, logs, breadcrumbs, error messages, raw crash dumps, memory or local
+variables. Raw crash data is processed locally into the limited fields above.
+Oink includes no IP address in the payload and explicitly disables Sentry's IP
+inference. Sentry still sees the connection's IP address when receiving HTTPS traffic.
 
 Reports are retained **up to 90 days, per the Sentry project's retention**. Local
 diagnostics stay on your devices; Oink can gather diagnostics from paired devices

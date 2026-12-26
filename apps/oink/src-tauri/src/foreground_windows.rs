@@ -23,6 +23,7 @@ use windows::{
 const OPEN: u32 = oink_agent::backend::foreground::OPEN_MESSAGE;
 const HOTKEY: i32 = 71;
 thread_local! {
+    static REGISTERED: RefCell<crate::windows_hotkey::Registration> = RefCell::default();
     static PENDING: Cell<bool> = const { Cell::new(false) };
     static OWNER: RefCell<Option<(HWND, Option<AppHandle>)>> = const { RefCell::new(None) };
 }
@@ -101,7 +102,7 @@ pub fn handoff(path: &Path) -> windows::core::Result<()> {
         if pid == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        crate::shell_policy::handoff(
+        oink_agent::backend::foreground::handoff(
             || AllowSetForegroundWindow(pid),
             || {
                 oink_agent::ipc::UiControl::request_open(path)
@@ -122,16 +123,20 @@ pub fn configure(app: &AppHandle, hotkeys: &[Hotkey]) {
                 // Registration and delivery belong to the UI event-loop thread.
                 // The LL hook supplies no activation right; only real WM_HOTKEY
                 // delivery does. Never post a synthetic WM_HOTKEY ourselves.
-                // SAFETY: the live HWND belongs to this UI event-loop thread.
-                unsafe {
-                    let _ = UnregisterHotKey(Some(*hwnd), HOTKEY);
-                    if let Some((mods, key)) = chord
-                        && let Err(error) =
+                REGISTERED.with(|registered| {
+                    let result = registered.borrow_mut().configure(
+                        chord,
+                        // SAFETY: the live HWND belongs to this UI event-loop thread.
+                        || unsafe { UnregisterHotKey(Some(*hwnd), HOTKEY) },
+                        // SAFETY: same owner thread and process-lifetime HWND.
+                        |mods, key| unsafe {
                             RegisterHotKey(Some(*hwnd), HOTKEY, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, key)
-                    {
-                        tracing::warn!(%error, "could not register open-window hotkey");
+                        },
+                    );
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "could not update open-window hotkey");
                     }
-                }
+                });
             }
         });
     });

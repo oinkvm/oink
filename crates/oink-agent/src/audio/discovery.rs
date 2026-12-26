@@ -11,9 +11,15 @@ pub(super) struct DeviceSnapshot {
     pub capture: String,
 }
 
+struct Query {
+    service: Option<u64>,
+    revision: Option<u64>,
+    result: Result<DeviceSnapshot, String>,
+}
+
 pub(super) struct DeviceDiscovery {
     requests: mpsc::SyncSender<()>,
-    results: mpsc::Receiver<Result<DeviceSnapshot, String>>,
+    results: mpsc::Receiver<Query>,
     pending: bool,
     again: bool,
 }
@@ -38,6 +44,7 @@ impl DeviceDiscovery {
                     let start_us = oink_audio::diagnostics::monotonic_us(started);
                     tracing::info!(start_us, "audio device query start");
                     let service_generation = platform.service_generation();
+                    let revision = platform.device_revision();
                     let snapshot = platform.outputs().map(|outputs| DeviceSnapshot {
                         service_generation,
                         latencies: platform.output_latencies(&outputs),
@@ -52,7 +59,14 @@ impl DeviceDiscovery {
                         error = ?snapshot.as_ref().err(),
                         "audio device query end"
                     );
-                    if send.send(snapshot).is_err() {
+                    if send
+                        .send(Query {
+                            service: service_generation,
+                            revision,
+                            result: snapshot,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     wake();
@@ -83,13 +97,17 @@ impl DeviceDiscovery {
         }
     }
 
-    pub fn poll(&mut self) -> Option<Result<DeviceSnapshot, String>> {
+    pub fn poll(&mut self, platform: &dyn AudioPlatform) -> Option<Result<DeviceSnapshot, String>> {
         let result = self.results.try_recv().ok()?;
         self.pending = false;
         if std::mem::take(&mut self.again) {
             self.request();
+            return None;
         }
-        Some(result)
+        // A change during enumeration supersedes errors as well as successes.
+        // The revision observer queues the new query, never a polling loop.
+        (result.service == platform.service_generation() && result.revision == platform.device_revision())
+            .then_some(result.result)
     }
 
     #[cfg(all(test, debug_assertions))]
@@ -102,7 +120,7 @@ impl DeviceDiscovery {
         if std::mem::take(&mut self.again) {
             self.request();
         }
-        Some(result)
+        Some(result.result)
     }
 }
 
@@ -164,6 +182,33 @@ mod permission_tests {
             panic!("permission refresh opened audio IO")
         }
     }
+    #[test]
+    fn superseded_errors_are_ignored_and_one_new_query_consumes_all_changes() {
+        let platform = Tcc(std::sync::Mutex::new(oink_audio::CapturePreflight::Authorized));
+        let (requests, starts) = mpsc::sync_channel(1);
+        let (send, results) = mpsc::sync_channel(1);
+        let mut discovery = DeviceDiscovery {
+            requests,
+            results,
+            pending: true,
+            again: false,
+        };
+        let error = |revision| Query {
+            service: None,
+            revision,
+            result: Err("stale snapshot".into()),
+        };
+        send.send(error(None)).unwrap();
+        discovery.changed();
+        discovery.changed();
+        assert!(discovery.poll(&platform).is_none());
+        assert_eq!(starts.try_recv(), Ok(()));
+        assert!(starts.try_recv().is_err());
+        send.send(error(Some(42))).unwrap();
+        assert!(discovery.poll(&platform).is_none());
+        assert!(starts.try_recv().is_err());
+    }
+
     #[test]
     fn permission_refresh_observes_fake_tcc_without_devices_or_capture() {
         use oink_audio::CapturePreflight;

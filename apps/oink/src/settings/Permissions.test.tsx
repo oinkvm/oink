@@ -14,10 +14,29 @@ beforeAll(() => {
   Object.defineProperty(window, 'matchMedia', { value: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) });
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   HTMLElement.prototype.scrollTo = () => {};
+  HTMLElement.prototype.scrollIntoView = () => {};
   vi.spyOn(backend, 'cacheUsage').mockResolvedValue([]);
 });
 afterEach(cleanup);
-it.each(['en','ja','ko','zh-Hans'])('shows default-on external forwarding only on Windows and searches it in %s', language => {
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows low-latency networking above the pointer limit only on Mac in %s', language => {
+  setLanguage(language);
+  const set=vi.fn();
+  const {container,unmount}=render(view(initial,'',vi.fn(),undefined,'mac',{...prefs,set}));
+  const row=container.querySelector<HTMLElement>('[data-item="lowLatencyNetwork"]')!;
+  expect(row.nextElementSibling?.getAttribute('data-item')).toBe('pollLimit');
+  const control=within(row).getByRole('switch') as HTMLInputElement;
+  expect(control.checked).toBe(true);
+  const title='使用低延迟网络';
+  const desc='在 Oink 转发键鼠或音频时，请求使用低延迟网络，网络带宽可能下降';
+  expect(row.textContent?.includes(title)).toBe(language==='zh-Hans');
+  expect(row.textContent?.includes(desc)).toBe(language==='zh-Hans');
+  fireEvent.click(control);
+  expect(set).toHaveBeenCalledExactlyOnceWith('lowLatencyNetwork',false);
+  unmount();
+  const win=render(view(initial,'',vi.fn(),undefined,'win'));
+  expect(win.container.querySelector('[data-item="lowLatencyNetwork"]')).toBeNull();
+});
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows default-on external forwarding only on Windows and searches it in %s', language => {
   setLanguage(language);
   const set=vi.fn();
   const {container,unmount}=render(view(initial,'',vi.fn(),undefined,'win',{...prefs,set}));
@@ -43,7 +62,7 @@ it.each(['en','ja','ko','zh-Hans'])('shows default-on external forwarding only o
   expect(mac.container.querySelector('[data-item="forwardInjectedInput"]')).toBeNull();
   expect(sectionsFor('mac').flatMap(section=>section.items).some(item=>item.id==='forwardInjectedInput')).toBe(false);
 });
-it.each(['en','ja','ko','zh-Hans'])('shows default-off foreground capture only on Windows in %s', language => {
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows default-off foreground capture only on Windows in %s', language => {
   setLanguage(language);
   const set=vi.fn();
   const {container,unmount}=render(view(initial,'',vi.fn(),undefined,'win',{...prefs,set}));
@@ -71,7 +90,7 @@ it.each(['en','ja','ko','zh-Hans'])('shows default-off foreground capture only o
   expect(mac.container.querySelector('[data-item="takeForegroundOnLeave"]')).toBeNull();
   expect(sectionsFor('mac').flatMap(section=>section.items).some(item=>item.id==='takeForegroundOnLeave')).toBe(false);
 });
-it.each(['en','ja','ko','zh-Hans'])('shows default-off Quicker compatibility only on Windows in %s', language => {
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows default-off Quicker compatibility only on Windows in %s', language => {
   setLanguage(language);
   const set=vi.fn();
   const {container,unmount}=render(view(initial,'',vi.fn(),undefined,'win',{...prefs,set}));
@@ -97,12 +116,60 @@ it.each(['en','ja','ko','zh-Hans'])('shows default-off Quicker compatibility onl
   expect(mac.container.querySelector('[data-item="quickerCompat"]')).toBeNull();
   expect(sectionsFor('mac').flatMap(section=>section.items).some(item=>item.id==='quickerCompat')).toBe(false);
 });
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('offers crossing resistance below the corner block and names the current escape key in %s', language => {
+  setLanguage(language);
+  const shown=(platform: Platform, lockEscape: {on:boolean;keys:string}) => {
+    const page=render(view(initial,'',vi.fn(),undefined,platform,{...prefs,prefs:{...DEFAULT_PREFS,shortcuts:{...DEFAULT_PREFS.shortcuts,lockEscape}}}));
+    const row=page.container.querySelector<HTMLElement>('[data-item="crossingResistance"]')!;
+    expect(row.previousElementSibling?.getAttribute('data-item')).toBe('cornerBlock');
+    return {row,text:row.querySelector('.ok-row__desc')!.textContent!,unmount:page.unmount};
+  };
+  const mac=shown('mac',{on:true,keys:'Alt'});
+  if(language==='zh-Hans') expect(mac.text).toBe('指针需要在边界多推一段距离、按住逃脱键（Option）或连续撞击边界才会跨越屏幕');
+  expect(mac.text).toContain('Option');
+  const levels=within(mac.row).getAllByRole('radio') as HTMLInputElement[];
+  expect(levels).toHaveLength(3);
+  if(language==='zh-Hans') for(const level of ['无','中','高']) expect(within(mac.row).getByText(level)).not.toBeNull();
+  mac.unmount();
+  for(const [platform,keys,name] of [['win','Alt','Alt'],['mac','Meta','Command'],['win','F8','F8']] as const) {
+    const page=shown(platform,{on:true,keys});
+    expect(page.text).toContain(name);
+    page.unmount();
+  }
+  for(const lockEscape of [{on:false,keys:'Alt'},{on:true,keys:''}]) {
+    const page=shown('mac',lockEscape);
+    expect(page.text).not.toMatch(/Option|[()（）]/);
+    page.unmount();
+  }
+});
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('offers three mouse trail choices, circling by default, on both platforms in %s', language => {
+  setLanguage(language);
+  const labels={'en':['Never','When circling quickly','Always'],'zh-Hans':['从不','快速画圈时','总是']}[language];
+  for(const platform of ['mac','win'] as const) {
+    const set=vi.fn();
+    const {container,unmount}=render(view(initial,'',vi.fn(),undefined,platform,{...prefs,set}));
+    const row=container.querySelector<HTMLElement>('[data-item="pointerTrail"]')!;
+    expect(row.nextElementSibling).toBeNull();
+    const select=within(row).getByRole('combobox');
+    if(labels) expect(select.textContent).toContain(labels[1]);
+    fireEvent.click(select);
+    const options=within(document.body).getAllByRole('option');
+    expect(options).toHaveLength(3);
+    if(labels) expect(options.map(option=>option.textContent)).toEqual(labels);
+    fireEvent.click(options[2]);
+    expect(set).toHaveBeenCalledExactlyOnceWith('pointerTrail','always');
+    unmount();
+  }
+  const item=sectionsFor('mac').flatMap(section=>section.items).find(item=>item.id==='pointerTrail')!;
+  if(language==='zh-Hans') expect(item.label).toBe('显示鼠标尾迹');
+  else expect(item.label).not.toBe('显示鼠标尾迹');
+});
 const prefs = { prefs: DEFAULT_PREFS, set() {}, canEdit: () => true } as unknown as PrefsApi;
 const initial: Record<PermissionId, PermState> = { accessibility: 'not_granted', input: 'not_granted', network: 'not_required', files: 'unknown', audio: 'not_determined' };
 function view(perms = initial, query = '', onGrant = vi.fn(), onOpenPermissionSettings?: (id: PermissionId) => void, platform: Platform = 'mac', settings = prefs) {
   return <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={settings} capsIme={false} query={query} jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={onGrant} onOpenPermissionSettings={onOpenPermissionSettings} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/></OinkProvider>;
 }
-it.each(['en','ja','ko','zh-Hans'])('keeps touchpad preferences visible and disables unavailable injection in %s', language => {
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('keeps touchpad preferences visible and disables unavailable injection in %s', language => {
   setLanguage(language);
   for (const available of [undefined,false,true]) {
     agent.adopt('input', {contacts_injection_available:available} as unknown as InputSettings);
@@ -146,7 +213,7 @@ it('updates disabled touchpad rows in place when injector availability changes',
   }
   agent.adopt('input',null);
 });
-it.each(['en','ja','ko','zh-Hans'])('places the default-on Mac scroll switch below contacts and disables it with its parent in %s', language => {
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('places the default-on Mac scroll switch below contacts and disables it with its parent in %s', language => {
   setLanguage(language);
   agent.adopt('input', {contacts_injection_available:true} as InputSettings);
   for (const parent of [true,false]) {
@@ -164,7 +231,7 @@ it.each(['en','ja','ko','zh-Hans'])('places the default-on Mac scroll switch bel
   expect(container.querySelector('[data-item="macScrollFeel"]')).toBeNull();
   agent.adopt('input',null);
 });
-it.each(['en','ja','ko','zh-Hans'])('nests both default-on touchpad children and disables them with their parent in %s', language => {
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('nests both default-on touchpad children and disables them with their parent in %s', language => {
   setLanguage(language);
   agent.adopt('input', {contacts_injection_available:true} as InputSettings);
   for (const parent of [true,false]) {
@@ -357,7 +424,7 @@ it.each([
   }
 });
 
-it.each(['en','ja','ko','zh-Hans'])('finds the localized Mac scroll setting through its keywords in %s',language=>{
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('finds the localized Mac scroll setting through its keywords in %s',language=>{
   setLanguage(language);
   const item=sectionsFor('win').flatMap(section=>section.items).find(item=>item.id==='macScrollFeel')!;
   expect(typeof item.label).toBe('string');
@@ -374,7 +441,7 @@ it.each(['en','ja','ko','zh-Hans'])('finds the localized Mac scroll setting thro
   expect(found==='all'||found?.has('macScrollFeel')).toBe(true);
 });
 
-it.each(['en','ja','ko','zh-Hans'])('removes format toggles and retains other clipboard settings in %s', language => {
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('removes format toggles and retains other clipboard settings in %s', language => {
   setLanguage(language);
   for (const platform of ['mac', 'win'] as const) {
     for (const clipSend of [false, true]) {
@@ -397,7 +464,7 @@ it.each(['en','ja','ko','zh-Hans'])('removes format toggles and retains other cl
   }
 });
 
-it.each(['en','ja','ko','zh-Hans'])('finds the localized native gesture child and keeps it Windows-only in %s', language=>{
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('finds the localized native gesture child and keeps it Windows-only in %s', language=>{
   setLanguage(language);
   const item=sectionsFor('win').flatMap(s=>s.items).find(i=>i.id==='nativeMultifinger')!;
   expect(item.parent).toBe('touchpadInject');

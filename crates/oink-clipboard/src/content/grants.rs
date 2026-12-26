@@ -4,6 +4,7 @@
 use super::{
     Unavailable,
     namespace::{self, Namespace, local},
+    transfer::GrantPin,
     unavailable,
 };
 use crate::{
@@ -33,6 +34,7 @@ pub use cache::usage as cache_usage;
 mod clipboard;
 mod file_filter;
 mod lifetime;
+mod persistence;
 mod scope;
 use clipboard::CurrentClipboard;
 pub type ClipboardObservation = (oink_foundation::content::OfferId, Option<[u8; 32]>);
@@ -91,23 +93,28 @@ const JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 struct Journal {
     schema: u8,
     grants: Vec<Grant>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)] // read legacy session state only
     clipboard: Option<CurrentClipboard>,
 }
 impl Journal {
+    fn read(reader: impl Read) -> serde_json::Result<Self> {
+        // serde_json reads one byte at a time. Buffer the file so restoring a
+        // large journal doesn't issue millions of reads before IPC starts.
+        serde_json::from_reader(io::BufReader::new(reader))
+    }
+
     fn discard_one_shot(&mut self) {
         self.clipboard = None;
         for grant in &mut self.grants {
+            if grant.snapshots.is_empty() {
+                continue;
+            }
             let ephemeral: HashSet<_> = grant.snapshots.iter().map(|snapshot| snapshot.root).collect();
             grant.roots.retain(|root| !ephemeral.contains(root));
             grant.nodes.retain(|_, node| !ephemeral.contains(&node.root));
             grant.snapshots.clear();
-            if !ephemeral.is_empty() {
-                grant.requested.clear();
-                grant.native = grant
-                    .native
-                    .restricted(&grant.roots.iter().copied().map(NodeId).collect::<Vec<_>>());
-            }
+            grant.requested.clear();
+            grant.native = grant.native.restricted(&grant.root_ids());
         }
         self.grants.retain(|grant| !grant.roots.is_empty());
     }
@@ -119,8 +126,12 @@ impl Journal {
         if let Some(clipboard) = &self.clipboard {
             clipboard.validate()?;
         }
+        Self::validate_grants(&self.grants)
+    }
+    fn validate_grants(grants: &[Grant]) -> io::Result<()> {
+        let invalid = || unavailable(Unavailable::InvalidData);
         let mut tokens = HashSet::new();
-        for grant in &self.grants {
+        for grant in grants {
             if !tokens.insert(grant.token)
                 || grant.token.0 == [0; 32]
                 || grant
@@ -216,8 +227,14 @@ impl Journal {
 #[serde(deny_unknown_fields)]
 struct Grant {
     offered: Option<oink_foundation::content::OfferId>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     clipboard: bool,
+    #[serde(skip)]
+    partial: bool,
+    #[serde(skip)]
+    pin: Arc<GrantPin>,
+    #[serde(skip)]
+    bytes: std::sync::OnceLock<u64>,
     token: LinkToken,
     holder: Option<oink_foundation::content::Holder>,
     active: bool,
@@ -257,12 +274,24 @@ struct State {
     journal: Journal,
     members: HashMap<DeviceId, [u8; 32]>,
     healthy: bool,
-    clipboard_confirmed: bool,
+    pending: HashSet<oink_foundation::content::OfferId>,
+    session: Session,
+}
+#[derive(Default)]
+struct Session {
+    grants: Vec<Grant>,
+    clipboard: Option<CurrentClipboard>,
+    fulfilling: bool,
+    removals: Vec<Snapshot>,
+    readers: HashMap<[u8; 16], usize>,
     progress: HashMap<(LinkToken, u64, u8, u64), u64>,
     sent: HashSet<(LinkToken, NodeId)>,
 }
 struct Inner {
     path: PathBuf,
+    limit: u64,
+    deadline: tokio::sync::watch::Sender<Option<u64>>,
+    has_clipboard_cache: AtomicBool,
     state: Mutex<State>,
     // Request policy lookup must not wait for directory IO holding the journal lock.
     file_filters: Mutex<HashMap<DeviceId, bool>>,
@@ -288,6 +317,7 @@ impl SourceGrants {
                 .journal
                 .grants
                 .iter()
+                .chain(&state.session.grants)
                 .map(|grant| {
                     let snapshots: Vec<_> = grant
                         .snapshots
@@ -320,12 +350,13 @@ impl SourceGrants {
     pub fn load(directory: &Path, members: impl IntoIterator<Item = (DeviceId, [u8; 32])>) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
         let path = directory.join("source-links-v1.json");
+        let mut dirty = false;
         let mut journal = match File::open(&path) {
             Ok(file) => {
                 if file.metadata()?.len() > JOURNAL_BYTES {
                     return Err(unavailable(Unavailable::LimitExceeded));
                 }
-                let mut journal: Journal = match serde_json::from_reader(file) {
+                let mut journal = match Journal::read(file) {
                     Ok(journal) => journal,
                     Err(error) if error.is_data() => {
                         // Pre-release journal layouts are not migrated. Revoke
@@ -335,6 +366,7 @@ impl SourceGrants {
                             reason = "source_links_schema_reset",
                             "discarded obsolete source file authority"
                         );
+                        dirty = true;
                         Journal {
                             schema: 1,
                             grants: vec![],
@@ -344,6 +376,8 @@ impl SourceGrants {
                     Err(_) => return Err(unavailable(Unavailable::InvalidData)),
                 };
                 journal.validate()?;
+                dirty |=
+                    journal.clipboard.is_some() || journal.grants.iter().any(|g| !g.active || !g.snapshots.is_empty());
                 journal.grants.retain(|grant| grant.active);
                 journal
             }
@@ -358,8 +392,31 @@ impl SourceGrants {
         // User decision 2026-10-29: only real-file authority survives a sender
         // restart. F1 caches and clipboard fulfilment state are session-owned.
         journal.discard_one_shot();
+        // Keep legacy tokens and node IDs intact. Compact in memory only;
+        // ordinary reads never trigger a migration write.
+        for grant in &mut journal.grants {
+            for root in &grant.roots {
+                grant.nodes[root].location.validate_root()?;
+            }
+            grant.batch.compact();
+            let children: Vec<_> = grant
+                .nodes
+                .iter()
+                .filter_map(|(&id, node)| {
+                    node.entry
+                        .parent
+                        .map(|parent| (id, grant.nodes[&parent.0].location.followed.len()))
+                })
+                .collect();
+            for (id, guards) in children {
+                grant.nodes.get_mut(&id).unwrap().location.compact(guards)?;
+            }
+        }
         let store = Self(Arc::new(Inner {
             path,
+            limit: JOURNAL_BYTES,
+            deadline: tokio::sync::watch::channel(None).0,
+            has_clipboard_cache: AtomicBool::new(false),
             clock_epoch_ms: now,
             clock_started: std::time::Instant::now(),
             fulfilment: Mutex::new(()),
@@ -369,42 +426,19 @@ impl SourceGrants {
             state: Mutex::new(State {
                 journal,
                 members: HashMap::new(),
-                healthy: false,
-                clipboard_confirmed: false,
-                progress: HashMap::new(),
-                sent: HashSet::new(),
+                healthy: !dirty,
+                pending: HashSet::new(),
+                session: Session::default(),
             }),
         }));
         store.reconcile_members(members)?;
-        fulfilled::collect(&store.0.path, &store.0.state.lock().unwrap().journal)?;
+        fulfilled::collect(&store.0.path)?;
         Ok(store)
-    }
-    fn persist(&self, journal: &Journal) -> io::Result<()> {
-        journal.validate()?;
-        struct Bounded(Vec<u8>);
-        impl io::Write for Bounded {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if bytes.len() as u64 + self.0.len() as u64 > JOURNAL_BYTES {
-                    return Err(unavailable(Unavailable::LimitExceeded));
-                }
-                self.0.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut bytes = Bounded(Vec::new());
-        let mut durable = journal.clone();
-        durable.discard_one_shot();
-        serde_json::to_writer(&mut bytes, &durable).map_err(|_| unavailable(Unavailable::LimitExceeded))?;
-        oink_foundation::storage::atomic_write(&self.0.path, &bytes.0)
-            .map_err(|error| io::Error::new(error.kind(), format!("source link journal commit: {error}")))
     }
     pub fn reconcile_members(&self, members: impl IntoIterator<Item = (DeviceId, [u8; 32])>) -> io::Result<()> {
         let mut state = self.0.state.lock().unwrap();
         let members = members.into_iter().collect::<HashMap<_, _>>();
-        if state.healthy && state.members == members {
+        if state.healthy && state.members == members && (!members.is_empty() || state.journal.grants.is_empty()) {
             return Ok(());
         }
         state.members = members.clone();
@@ -423,28 +457,30 @@ impl SourceGrants {
             .lock()
             .unwrap()
             .retain(|peer, _| members.contains_key(peer));
-        let snapshots = state
-            .journal
+        let keep = |grant: &Grant| members.get(&grant.peer) == Some(&grant.membership);
+        let mut revoked_active = false;
+        state.journal.grants.retain(|grant| {
+            let retained = keep(grant);
+            revoked_active |= grant.active && !retained;
+            retained
+        });
+        let revoked = state
+            .session
             .grants
             .iter()
-            .flat_map(|grant| grant.snapshots.clone())
-            .collect::<Vec<_>>();
-        state
-            .journal
-            .grants
-            .retain(|grant| members.get(&grant.peer) == Some(&grant.membership));
+            .filter(|g| !keep(g))
+            .map(|g| g.token)
+            .collect::<HashSet<_>>();
+        state.session.retire(|grant, _| revoked.contains(&grant.token));
+        let cleanup = self.cleanup(&mut state);
         // Even a failed disk write revokes live readers immediately. Fail closed
         // until the roster can be persisted; reconnect cannot resurrect a token.
-        state.healthy = false;
-        self.persist(&state.journal)?;
-        state.healthy = true;
-        let tokens: HashSet<_> = state.journal.grants.iter().map(|grant| grant.token).collect();
-        state.progress.retain(|(token, _, _, _), _| tokens.contains(token));
-        drop(state);
-        let _fulfilment = self.0.fulfilment.lock().unwrap();
-        let state = self.0.state.lock().unwrap();
-        fulfilled::remove_unreferenced(&self.0.path, &snapshots, &state.journal)?;
-        Ok(())
+        if !state.healthy || revoked_active {
+            state.healthy = false;
+            self.persist(&mut state, None)?;
+            state.healthy = true;
+        }
+        cleanup
     }
     /// Configure the next grant from the authenticated request peer. Existing
     /// grants retain their view across setting changes, pagination and restart.
@@ -523,6 +559,17 @@ impl SourceGrants {
         requested: &[NodeId],
         demand: Demand,
     ) -> io::Result<LinkToken> {
+        self.issue_pinned(peer, offered, source, requested, demand)
+            .map(|(token, _)| token)
+    }
+    pub(super) fn issue_pinned(
+        &self,
+        peer: DeviceId,
+        offered: Option<oink_foundation::content::OfferId>,
+        source: &dyn Namespace,
+        requested: &[NodeId],
+        demand: Demand,
+    ) -> io::Result<(LinkToken, Arc<GrantPin>)> {
         if requested.is_empty() || requested.iter().collect::<HashSet<_>>().len() != requested.len() {
             return Err(unavailable(Unavailable::InvalidData));
         }
@@ -535,7 +582,7 @@ impl SourceGrants {
         let one_shot = source.one_shot_roots();
         // Native one-shot bodies cannot be acquired twice by racing receivers.
         // Ordinary persistent links do not wait for this potentially long work.
-        let _fulfilment = (!one_shot.is_empty()).then(|| self.0.fulfilment.lock().unwrap());
+        let _fulfilment = (!one_shot.is_empty()).then(|| self.begin_fulfilment(holder.is_none()));
         let omit_ds_store = self.0.file_filters.lock().unwrap().get(&peer).copied().unwrap_or(false);
         let safe_symlinks = self
             .0
@@ -549,11 +596,19 @@ impl SourceGrants {
         let previous = |state: &State| {
             offered.and_then(|offered| {
                 state
-                    .journal
+                    .session
                     .grants
                     .iter()
+                    .chain(
+                        state
+                            .journal
+                            .grants
+                            .iter()
+                            .filter(|g| !state.session.grants.iter().any(|s| s.token == g.token)),
+                    )
                     .find(|grant| {
-                        grant.peer == peer
+                        !grant.partial
+                            && grant.peer == peer
                             && grant.omit_ds_store == omit_ds_store
                             && grant.safe_symlinks == safe_symlinks
                             && grant.exec_bits == exec_bits
@@ -573,7 +628,7 @@ impl SourceGrants {
                     .map(|grant| grant.token)
             })
         };
-        let membership = {
+        let (membership, was_current) = {
             let mut state = self.0.state.lock().unwrap();
             if !state.healthy {
                 return Err(unavailable(Unavailable::Permission));
@@ -586,9 +641,17 @@ impl SourceGrants {
             // renamed. The already-authorized scope does not need recapturing.
             if let Some(token) = previous(&state) {
                 self.activate(&mut state, token, active)?;
-                return Ok(token);
+                return Ok((token, Self::admitted(&state, peer, token)?.pin.clone()));
             }
-            membership
+            (
+                membership,
+                holder.is_none()
+                    && state
+                        .session
+                        .clipboard
+                        .as_ref()
+                        .is_some_and(|c| Some(c.offer) == offered),
+            )
         };
         let scope = self.resolve_scope(offered, source, requested, holder.is_none())?;
         let roots = scope.roots.as_slice();
@@ -600,9 +663,8 @@ impl SourceGrants {
             let state = self.0.state.lock().unwrap();
             if holder.is_none()
                 && roots.iter().any(|id| one_shot.contains(id))
-                && state.clipboard_confirmed
                 && state
-                    .journal
+                    .session
                     .clipboard
                     .as_ref()
                     .is_some_and(|current| Some(current.offer) == offered)
@@ -616,9 +678,8 @@ impl SourceGrants {
             let state = self.0.state.lock().unwrap();
             let mut snapshots = BTreeMap::new();
             if holder.is_none()
-                && state.clipboard_confirmed
                 && let Some(clipboard) = state
-                    .journal
+                    .session
                     .clipboard
                     .as_ref()
                     .filter(|current| Some(current.offer) == offered)
@@ -634,7 +695,7 @@ impl SourceGrants {
             // fulfilment. Provisional grants belong to the live source lease;
             // abandoning one host does not end that source drag.
             if holder.is_some() {
-                for grant in state.journal.grants.iter().filter(|grant| grant.offered == offered) {
+                for grant in state.session.grants.iter().filter(|grant| grant.offered == offered) {
                     for snapshot in &grant.snapshots {
                         if !snapshot.retired && capture_roots.contains(&NodeId(snapshot.root)) {
                             snapshots.entry(snapshot.root).or_insert_with(|| {
@@ -659,9 +720,12 @@ impl SourceGrants {
         } else {
             source.source_roots()?
         };
+        // A mixed namespace can expose all roots through source_roots().
+        // Never include a temporary root in the persistent batch mappings.
+        captured.retain(|root| roots.contains(&root.entry.id) && !one_shot.contains(&root.entry.id));
         let mut batch = local::batch::Batch::default();
         captured.retain(|source| {
-            if !roots.contains(&source.entry.id) || source.entry.kind.symlink_target().is_some() {
+            if source.entry.kind.symlink_target().is_some() {
                 return true;
             }
             match source.location.resolve() {
@@ -676,7 +740,7 @@ impl SourceGrants {
             }
         });
         captured.retain_mut(|source| {
-            if !roots.contains(&source.entry.id) || source.entry.kind.symlink_target().is_none() {
+            if source.entry.kind.symlink_target().is_none() {
                 return true;
             }
             let mut classify = || -> io::Result<_> {
@@ -744,24 +808,37 @@ impl SourceGrants {
         if !state.healthy || state.members.get(&peer) != Some(&membership) {
             return Err(unavailable(Unavailable::Permission));
         }
-        // Retrying a lost grant reply must not exhaust a never-evicted journal.
+        if was_current
+            && !capture_roots.is_empty()
+            && state
+                .session
+                .clipboard
+                .as_ref()
+                .is_none_or(|c| Some(c.offer) != offered)
+        {
+            return Err(unavailable(Unavailable::Superseded));
+        }
+        // Concurrent retries of the same offer must share the same grant.
         // Offer identities already include the source's durable generation.
         if let Some(token) = previous(&state) {
             self.activate(&mut state, token, active)?;
-            return Ok(token);
+            return Ok((token, Self::admitted(&state, peer, token)?.pin.clone()));
         }
         let mut token = LinkToken([0; 32]);
         loop {
             getrandom::fill(&mut token.0).map_err(|_| io::Error::other("source link identity unavailable"))?;
-            if !state.journal.grants.iter().any(|g| g.token == token) {
+            if !state
+                .session
+                .grants
+                .iter()
+                .chain(&state.journal.grants)
+                .any(|g| g.token == token)
+            {
                 break;
             }
         }
         let mut nodes = BTreeMap::new();
-        for source in captured
-            .into_iter()
-            .filter(|root| roots.contains(&root.entry.id) && !one_shot.contains(&root.entry.id))
-        {
+        for source in captured {
             let id = source.entry.id.0;
             nodes.insert(
                 id,
@@ -794,18 +871,17 @@ impl SourceGrants {
             .checked_add(1)
             .ok_or_else(|| unavailable(Unavailable::LimitExceeded))?;
         let reused_roots: Vec<_> = reusable.keys().copied().map(NodeId).collect();
-        if state.clipboard_confirmed
-            && let Some(current) = state
-                .journal
-                .clipboard
-                .as_ref()
-                .filter(|current| Some(current.offer) == offered)
+        if let Some(current) = state
+            .session
+            .clipboard
+            .as_ref()
+            .filter(|current| Some(current.offer) == offered)
         {
             native.extend(&current.native.restricted(&reused_roots))?;
         }
         if let Some(offered) = offered {
             for grant in state
-                .journal
+                .session
                 .grants
                 .iter()
                 .filter(|grant| grant.offered == Some(offered))
@@ -814,26 +890,33 @@ impl SourceGrants {
             }
         }
         native.validate(&metadata_roots)?;
-        let mut journal = state.journal.clone();
         let clipboard = holder.is_none()
-            && state.clipboard_confirmed
-            && journal
+            && !capture_roots.is_empty()
+            && state
+                .session
                 .clipboard
                 .as_ref()
                 .is_some_and(|current| Some(current.offer) == offered);
+        let mut retained = None;
         if clipboard {
             let snapshots = builds
                 .iter()
                 .map(|build| &build.snapshot)
                 .chain(reusable.values().map(|(snapshot, _)| snapshot));
-            let current = journal.clipboard.as_mut().unwrap();
+            let mut current = state.session.clipboard.clone().unwrap();
             current.retain(snapshots, &nodes, &native)?;
             if clipboard_key.is_some() {
                 current.key = clipboard_key;
             }
+            current.validate()?;
+            retained = Some(current);
         }
         nodes.retain(|_, node| roots.contains(&NodeId(node.root)));
-        journal.grants.push(Grant {
+        let pin = Arc::new(GrantPin::default());
+        let grant = Grant {
+            pin: pin.clone(),
+            partial: false,
+            bytes: Default::default(),
             batch,
             native: native.restricted(roots),
             offered,
@@ -866,9 +949,27 @@ impl SourceGrants {
                     snapshot
                 })
                 .collect(),
-        });
-        self.persist(&journal)?;
-        state.journal = journal;
+        };
+        if grant.nodes.len() > crate::model::MAX_DISCOVERED_NODES {
+            return Err(unavailable(Unavailable::LimitExceeded));
+        }
+        if !grant.snapshots.is_empty() {
+            Journal::validate_grants(std::slice::from_ref(&grant))?;
+        }
+        let (real, temporary) = grant.split();
+        if let Some(real) = real {
+            self.commit(&mut state, real)?;
+            if !active && let Some(offer) = offered {
+                state.pending.insert(offer);
+            }
+        }
+        if let Some(current) = retained {
+            state.session.clipboard = Some(current);
+        }
+        if let Some(temporary) = temporary {
+            state.session.grants.push(temporary);
+            self.schedule(&state.session);
+        }
         for build in &mut builds {
             if clipboard || roots.contains(&NodeId(build.snapshot.root)) {
                 build.commit();
@@ -882,57 +983,43 @@ impl SourceGrants {
         if !durable.is_empty() {
             source.release_fulfilled(&durable);
         }
-        Ok(token)
+        Ok((token, pin))
     }
     fn activate(&self, state: &mut State, token: LinkToken, active: bool) -> io::Result<()> {
-        if active
-            && state
-                .journal
-                .grants
-                .iter()
-                .any(|grant| grant.token == token && !grant.active)
-        {
-            let mut journal = state.journal.clone();
-            let grant = journal.grants.iter_mut().find(|grant| grant.token == token).unwrap();
+        state.touch(token);
+        if !active {
+            return Ok(());
+        }
+        if let Some(real) = state.journal.grants.iter().find(|g| g.token == token && !g.active) {
+            let mut changed = real.clone();
+            changed.active = true;
+            self.commit(state, changed)?;
+        }
+        if let Some(grant) = state.session.grants.iter_mut().find(|g| g.token == token && !g.active) {
             grant.active = true;
-            // Hover time is not transfer time. The existing progress deadline
-            // starts when this holder actually commits a Drop.
+            // Hover time does not count against the Drop transfer.
             for snapshot in &mut grant.snapshots {
                 snapshot.deadline_ms = self.now_ms().saturating_add(crate::model::NO_PROGRESS_MS);
             }
-            // No reader can observe activation before the durable commit.
-            self.persist(&journal)?;
-            state.journal = journal;
+            self.schedule(&state.session);
         }
         Ok(())
     }
     pub(super) fn discard_pending(&self, offer: oink_foundation::content::OfferId) -> io::Result<()> {
         let mut state = self.0.state.lock().unwrap();
-        let snapshots = state
-            .journal
-            .grants
-            .iter()
-            .filter(|grant| !grant.active && grant.offered == Some(offer))
-            .flat_map(|grant| grant.snapshots.clone())
-            .collect::<Vec<_>>();
-        let before = state.journal.grants.len();
-        state
-            .journal
-            .grants
-            .retain(|grant| grant.active || grant.offered != Some(offer));
-        if state.journal.grants.len() != before {
-            // Revoke in memory even if the durable removal fails. Startup also
-            // discards every inactive record, so it cannot revive on restart.
-            if let Err(error) = self.persist(&state.journal) {
-                state.healthy = false;
-                return Err(error);
-            }
-            drop(state);
-            let _fulfilment = self.0.fulfilment.lock().unwrap();
-            let state = self.0.state.lock().unwrap();
-            fulfilled::remove_unreferenced(&self.0.path, &snapshots, &state.journal)?;
+        // Called on every source lease drop, including ordinary text copies.
+        let pending = |g: &Grant| !g.active && g.offered == Some(offer);
+        let cleanup = if state.session.grants.iter().any(pending) {
+            state.session.retire(|g, _| pending(g));
+            self.cleanup(&mut state)
+        } else {
+            Ok(())
+        };
+        if !state.pending.remove(&offer) {
+            return cleanup;
         }
-        Ok(())
+        state.journal.grants.retain(|g| !pending(g));
+        cleanup
     }
     pub fn fulfilled_roots(&self, peer: DeviceId, token: LinkToken) -> io::Result<Vec<FulfilledRoot>> {
         let state = self.0.state.lock().unwrap();
@@ -951,17 +1038,43 @@ impl SourceGrants {
         if !state.healthy || !state.members.contains_key(&peer) {
             return Err(unavailable(Unavailable::Permission));
         }
-        state
-            .journal
+        let grant = state
+            .session
             .grants
             .iter()
-            .find(|g| g.peer == peer && g.token == token && state.members.get(&peer) == Some(&g.membership))
-            .ok_or_else(|| unavailable(Unavailable::Permission))
+            .chain(&state.journal.grants)
+            .find(|g| g.token == token)
+            .ok_or_else(|| unavailable(Unavailable::NoSuchItem))?;
+        if grant.peer != peer || state.members.get(&peer) != Some(&grant.membership) {
+            return Err(unavailable(Unavailable::Permission));
+        }
+        Ok(grant)
+    }
+    fn admitted_node(state: &State, peer: DeviceId, token: LinkToken, id: NodeId) -> io::Result<&Grant> {
+        let grant = Self::admitted(state, peer, token)?;
+        if grant.nodes.contains_key(&id.0) {
+            return Ok(grant);
+        }
+        if !grant.snapshots.is_empty()
+            && let Some(real) = state
+                .journal
+                .grants
+                .iter()
+                .find(|g| g.token == token && g.nodes.contains_key(&id.0))
+        {
+            return Ok(real);
+        }
+        Err(unavailable(Unavailable::NoSuchItem))
     }
     /// A fresh read context survives offer/process generations, but cancellation
     /// of this context and member removal still revoke each individual reader.
     pub fn open(&self, peer: DeviceId, token: LinkToken) -> io::Result<Arc<dyn Namespace>> {
-        let state = self.0.state.lock().unwrap();
+        Ok(self.open_context(peer, token)?)
+    }
+    pub(super) fn open_context(&self, peer: DeviceId, token: LinkToken) -> io::Result<Arc<Context>> {
+        let mut state = self.0.state.lock().unwrap();
+        Self::admitted(&state, peer, token)?;
+        state.touch(token);
         let grant = Self::admitted(&state, peer, token)?;
         if grant.safe_symlinks
             && !self
@@ -978,16 +1091,20 @@ impl SourceGrants {
         if grant.exec_bits && !self.0.exec_peers.lock().unwrap().get(&peer).copied().unwrap_or(false) {
             return Err(unavailable(Unavailable::Unsupported));
         }
+        // touch() leaves the durable half of a mixed token at the tail.
+        let real = state.journal.grants.last().filter(|g| g.token == token);
         let roots: Vec<_> = grant
             .roots
             .iter()
-            .filter(|id| grant.safe_symlinks || grant.nodes[id].entry.kind.symlink_target().is_none())
-            .map(|id| file_filter::project(grant.nodes[id].entry.clone(), grant.exec_bits))
+            .filter_map(|id| grant.nodes.get(id).or_else(|| real.and_then(|g| g.nodes.get(id))))
+            .filter(|node| grant.safe_symlinks || node.entry.kind.symlink_target().is_none())
+            .map(|node| file_filter::project(node.entry.clone(), grant.exec_bits))
             .collect();
         if roots.is_empty() {
             return Err(unavailable(Unavailable::NoSuchItem));
         }
         Ok(Arc::new(Context {
+            pin: grant.pin.clone(),
             native: grant
                 .native
                 .restricted(&roots.iter().map(|root| root.id).collect::<Vec<_>>()),
@@ -1000,7 +1117,8 @@ impl SourceGrants {
     }
 }
 
-struct Context {
+pub(super) struct Context {
+    pub(super) pin: Arc<GrantPin>,
     native: NativeFileMetadata,
     store: SourceGrants,
     peer: DeviceId,
@@ -1046,27 +1164,10 @@ fn resolve(grant: &Grant, id: NodeId) -> io::Result<(PathBuf, local::Fingerprint
         }
         return Ok((path, node.location.fingerprint.clone()));
     }
+    if id.0 != node.root {
+        return node.location.resolve_descendant(grant, id);
+    }
     let path = node.location.resolve()?;
-    let root = &grant.nodes[&node.root];
-    let root_path = match node.location.followed.last() {
-        Some(guard) => guard.target().to_path_buf(),
-        None => root.location.resolve()?,
-    };
-    if path != root_path
-        && (!path.starts_with(&root_path)
-            || (node.location.followed.is_empty() && !root.location.fingerprint.directory))
-    {
-        return Err(unavailable(Unavailable::Permission));
-    }
-    // Check each scope component without following symlinks/reparse points.
-    let mut cursor = path.as_path();
-    loop {
-        local::inspect(cursor)?;
-        if cursor == root_path {
-            break;
-        }
-        cursor = cursor.parent().ok_or_else(|| unavailable(Unavailable::Permission))?;
-    }
     let fingerprint = local::inspect(&path)?;
     Ok((path, fingerprint))
 }
@@ -1091,7 +1192,8 @@ impl Namespace for Context {
             cursor.map_or(0, |value| value.offset as u64) + 1,
         )?;
         let mut state = self.store.0.state.lock().unwrap();
-        let grant = SourceGrants::admitted(&state, self.peer, self.token)?;
+        state.touch(self.token);
+        let grant = SourceGrants::admitted_node(&state, self.peer, self.token, id)?;
         let (path, before) = resolve(grant, id)?;
         if !before.directory {
             return Err(unavailable(Unavailable::NoSuchItem));
@@ -1156,9 +1258,13 @@ impl Namespace for Context {
                 )
             })
             .collect();
-        let mut remaining = JOURNAL_BYTES.saturating_sub(fs::metadata(&self.store.0.path)?.len());
-        let mut journal = state.journal.clone();
-        let grant = journal.grants.iter_mut().find(|g| g.token == self.token).unwrap();
+        let temporary = state
+            .session
+            .grants
+            .iter()
+            .find(|g| g.token == self.token)
+            .map_or(0, |g| g.nodes.len());
+        let mut grant = grant.clone();
         let root = grant.nodes[&id.0].root;
         for root in &grant.roots {
             let node = &grant.nodes[root];
@@ -1193,7 +1299,7 @@ impl Namespace for Context {
                 }
             };
             let target = item.link;
-            let location = Location::capture_followed(&item.path, item.followed)?;
+            let location = Location::child(&path, item.fingerprint, target.is_some(), item.followed)?;
             let existing = known
                 .get(&(
                     location.fingerprint.identity[1],
@@ -1204,16 +1310,10 @@ impl Namespace for Context {
             let child_id = match existing {
                 Some(id) => id,
                 None => {
-                    let metadata_size = serde_json::to_vec(&location)
-                        .map_err(|_| unavailable(Unavailable::InvalidData))?
-                        .len() as u64
-                        + name.len() as u64
-                        + target.as_ref().map_or(0, String::len) as u64
-                        + 512;
-                    remaining = remaining
-                        .checked_sub(metadata_size)
-                        .ok_or_else(|| unavailable(Unavailable::LimitExceeded))?;
-                    if grant.nodes.len() >= crate::model::MAX_DISCOVERED_NODES {
+                    // The node budget belongs to this token, not the journal.
+                    // Exact encoded bytes (including the view) are checked at
+                    // commit, after allowing eviction of unrelated older grants.
+                    if grant.nodes.len() + temporary >= crate::model::MAX_DISCOVERED_NODES {
                         return Err(unavailable(Unavailable::LimitExceeded));
                     }
                     let id = grant.next;
@@ -1252,17 +1352,18 @@ impl Namespace for Context {
             &entries,
             None,
         )?;
+        grant.batch.compact();
         let directory = grant.nodes.get_mut(&id.0).unwrap();
         directory.location = directory.location.refresh(&path)?;
         directory.view = Some(View { version, entries });
-        self.store.persist(&journal)?;
-        state.journal = journal;
+        self.store.commit(&mut state, grant)?;
         Ok(page)
     }
     fn select(&self, id: NodeId) -> io::Result<FileNode> {
         self.valid()?;
         let mut state = self.store.0.state.lock().unwrap();
-        let grant = SourceGrants::admitted(&state, self.peer, self.token)?;
+        state.touch(self.token);
+        let grant = SourceGrants::admitted_node(&state, self.peer, self.token, id)?;
         if grant
             .nodes
             .get(&id.0)
@@ -1285,19 +1386,11 @@ impl Namespace for Context {
             if location.fingerprint != fingerprint {
                 return Err(unavailable(Unavailable::Superseded));
             }
-            let mut journal = state.journal.clone();
-            let node = journal
-                .grants
-                .iter_mut()
-                .find(|g| g.token == self.token)
-                .unwrap()
-                .nodes
-                .get_mut(&id.0)
-                .unwrap();
+            let mut grant = grant.clone();
+            let node = grant.nodes.get_mut(&id.0).unwrap();
             node.location = location;
             node.entry = entry.clone();
-            self.store.persist(&journal)?;
-            state.journal = journal;
+            self.store.commit(&mut state, grant)?;
         }
         Ok(file_filter::project(entry, exec))
     }
@@ -1306,16 +1399,20 @@ impl Namespace for Context {
             return Err(unavailable(Unavailable::Superseded));
         }
         self.store.fetch_progress(self.peer, self.token, id, 0, 0)?;
-        let state = self.store.0.state.lock().unwrap();
-        let grant = SourceGrants::admitted(&state, self.peer, self.token)?;
+        let mut state = self.store.0.state.lock().unwrap();
+        let grant = SourceGrants::admitted_node(&state, self.peer, self.token, id)?;
         if !grant.active {
             return Err(unavailable(Unavailable::Permission));
         }
         let (path, selected) = resolve(grant, id)?;
         let node = &grant.nodes[&id.0];
-        let owned = grant.snapshots.iter().any(|snapshot| snapshot.root == node.root);
+        let snapshot = grant
+            .snapshots
+            .iter()
+            .find(|snapshot| snapshot.root == node.root)
+            .map(|snapshot| snapshot.id);
         if selected.directory
-            || if owned {
+            || if snapshot.is_some() {
                 node.entry.version != version
             } else {
                 selected.version() != version
@@ -1331,35 +1428,62 @@ impl Namespace for Context {
             return Err(unavailable(Unavailable::Superseded));
         }
         file.seek(SeekFrom::Start(offset))?;
+        let scope = (node.root != id.0 || !node.location.followed.is_empty()).then(|| node.location.clone());
+        let lease = snapshot.map(|id| {
+            *state.session.readers.entry(id).or_default() += 1;
+            SnapshotReader {
+                store: self.store.clone(),
+                id,
+            }
+        });
         Ok(super::terminal_reader(Box::new(Reader {
             file,
+            _snapshot: lease,
             selected,
             store: self.store.clone(),
             peer: self.peer,
             token: self.token,
-            root: node.root,
+            _pin: self.pin.clone(),
             node: id,
             position: offset,
-            scope: (grant.nodes[&id.0].root != id.0 || !node.location.followed.is_empty()).then(|| {
-                (
-                    grant.nodes[&id.0].location.clone(),
-                    grant.nodes[&grant.nodes[&id.0].root].location.clone(),
-                )
-            }),
+            scope,
             cancelled: self.cancelled.clone(),
         })))
     }
 }
+struct SnapshotReader {
+    store: SourceGrants,
+    id: [u8; 16],
+}
+impl Drop for SnapshotReader {
+    fn drop(&mut self) {
+        let mut state = self.store.0.state.lock().unwrap();
+        let readers = state.session.readers.get_mut(&self.id).unwrap();
+        *readers -= 1;
+        if *readers == 0 {
+            state.session.readers.remove(&self.id);
+            if !state.session.removals.is_empty()
+                && let Err(error) = self.store.cleanup(&mut state)
+            {
+                tracing::warn!(kind=?error.kind(), "source snapshot removal after reader close failed");
+            }
+        }
+    }
+}
+
 struct Reader {
+    // Field drop order matters. Windows may refuse to delete the snapshot
+    // directory until the last handle is closed, including after cancellation.
     file: File,
+    _snapshot: Option<SnapshotReader>,
     selected: local::Fingerprint,
     store: SourceGrants,
     peer: DeviceId,
     token: LinkToken,
-    root: u64,
+    _pin: Arc<GrantPin>,
     node: NodeId,
     position: u64,
-    scope: Option<(Location, Location)>,
+    scope: Option<Location>,
     cancelled: Arc<AtomicBool>,
 }
 impl Reader {
@@ -1368,36 +1492,20 @@ impl Reader {
             return Err(unavailable(Unavailable::Cancelled));
         }
         let state = self.store.0.state.lock().unwrap();
-        let grant = SourceGrants::admitted(&state, self.peer, self.token)?;
+        let grant = SourceGrants::admitted_node(&state, self.peer, self.token, self.node)?;
         if !grant.active {
             return Err(unavailable(Unavailable::Permission));
-        }
-        if grant
-            .snapshots
-            .iter()
-            .any(|snapshot| snapshot.root == self.root && (snapshot.retired))
-        {
-            return Err(unavailable(Unavailable::NoSuchItem));
         }
         // Authority is checked live, while version belongs to the opened handle,
         // not a later grant rebind caused by an editor's atomic replacement.
         if local::file_fingerprint(&self.file)? != self.selected {
             return Err(unavailable(Unavailable::Superseded));
         }
-        if let Some((location, root)) = &self.scope {
-            let path = location.resolve()?;
-            let selected_root = root.resolve()?;
-            let boundary = location
-                .followed
-                .last()
-                .map_or(selected_root.as_path(), |guard| guard.target());
-            if !path.starts_with(boundary) || (location.followed.is_empty() && path == boundary) {
-                return Err(unavailable(Unavailable::Permission));
-            }
-            let mut cursor = path.as_path();
-            while cursor != boundary {
-                local::inspect(cursor)?;
-                cursor = cursor.parent().ok_or_else(|| unavailable(Unavailable::Permission))?;
+        if let Some(location) = &self.scope {
+            if grant.snapshots.is_empty() && grant.nodes[&self.node.0].root != self.node.0 {
+                location.resolve_descendant(grant, self.node)?;
+            } else {
+                resolve(grant, self.node)?;
             }
         }
         Ok(())
@@ -1425,3 +1533,6 @@ mod ds_store_tests;
 
 #[cfg(all(test, debug_assertions))]
 mod drag_tests;
+
+#[cfg(test)]
+mod benchmark;

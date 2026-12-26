@@ -71,7 +71,7 @@ class VBCableBundle(unittest.TestCase):
 
     @staticmethod
     def restart_tables():
-        condition = 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE'
+        condition = 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval'
         return {'CustomAction': [['CleanupMicrophone', '3649', 'InstallerCA', 'CleanupMicrophone'],
                                  ['CheckMicrophoneRestart', '65', 'InstallerCA', 'CheckMicrophoneRestart']],
                 'ControlEvent': [['VerifyReadyDlg', 'Remove', '[REBOOT]', '{}', '1', '1'],

@@ -31,7 +31,12 @@ pub enum MainCommand {
         stream: oink_network::link::StreamId,
         epoch: u64,
     },
+    SyncLock {
+        permit: crate::auto_unlock::lock::Permit,
+        safety: oink_input::session_gate::InputSafety,
+    },
     UnlockAttempt {
+        valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
         epoch: u64,
         source: oink_foundation::DeviceId,
         initial_input_age_ms: Option<u32>,
@@ -42,6 +47,7 @@ pub enum MainCommand {
     },
     /// An admitted sync unlock request from an attached source.
     SyncUnlock {
+        valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
         source: oink_foundation::DeviceId,
         epoch: u64,
     },

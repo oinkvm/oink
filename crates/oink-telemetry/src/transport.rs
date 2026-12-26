@@ -297,7 +297,12 @@ mod consent_network_tests {
                     patch: 0,
                     build: 1,
                 },
-                os_version_class: OsVersionClass::Unknown,
+                os_version_class: OsVersionClass::WindowsBuild {
+                    major: 10,
+                    minor: 0,
+                    build: 26100,
+                    ubr: 2605,
+                },
             },
             Component::Agent,
             CrashKind::RustPanic,
@@ -314,7 +319,8 @@ mod consent_network_tests {
                 generation: 1,
             })
             .unwrap();
-        store.observe(1, crash, now(), now()).unwrap();
+        store.observe(1, crash.clone(), now(), now()).unwrap();
+        assert!(store.has_work());
         store
             .set_consent(ReportConsent {
                 choice: Choice::Denied,
@@ -322,6 +328,7 @@ mod consent_network_tests {
                 generation: 2,
             })
             .unwrap();
+        assert_eq!(store.observe(2, crash, now(), now()), Err(Error::Disabled));
         if let Ok(Some(submission)) = store.prepare(1, now()) {
             https.send(&submission).await;
         }

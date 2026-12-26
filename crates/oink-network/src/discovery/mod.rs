@@ -131,8 +131,10 @@ pub struct Discovery {
     socket: Mutex<Option<Arc<UdpSocket>>>,
     pending: Pending,
     refresh: mpsc::UnboundedSender<()>,
-    mdns: Mutex<Option<MdnsHandle>>,
+    mdns: Arc<Mutex<Option<MdnsHandle>>>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Keeps the mDNS registration equal to the current advert.
+    republish: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Discovery {
@@ -148,6 +150,15 @@ enum MdnsHandle {
 }
 
 impl MdnsHandle {
+    /// Replace the registered name and TXT values.
+    fn update(&self, advert: &Advert) {
+        match self {
+            #[cfg(target_os = "macos")]
+            MdnsHandle::System(m) => m.update(advert.clone()),
+            MdnsHandle::Builtin(m) => m.update(advert),
+        }
+    }
+
     fn refresh(&self) {
         match self {
             #[cfg(target_os = "macos")]
@@ -201,23 +212,32 @@ impl Discovery {
         let extra_targets: Arc<Mutex<Vec<SocketAddr>>> = Arc::default();
         let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
 
+        let published = advert.borrow().clone();
         let mdns = match cfg.mdns {
             MdnsMode::Off => None,
             #[cfg(target_os = "macos")]
-            MdnsMode::System => Some(MdnsHandle::System(dnssd::DnsSd::start(
-                advert.borrow().clone(),
-                out.clone(),
-            ))),
+            MdnsMode::System => Some(MdnsHandle::System(dnssd::DnsSd::start(published.clone(), out.clone()))),
             #[cfg(not(target_os = "macos"))]
-            MdnsMode::System => builtin::Builtin::start(&advert.borrow(), out.clone())
+            MdnsMode::System => builtin::Builtin::start(&published, out.clone())
                 .map_err(|e| tracing::warn!("mDNS 启动失败：{e}"))
                 .ok()
                 .map(MdnsHandle::Builtin),
-            MdnsMode::Builtin => builtin::Builtin::start(&advert.borrow(), out.clone())
+            MdnsMode::Builtin => builtin::Builtin::start(&published, out.clone())
                 .map_err(|e| tracing::warn!("mDNS 启动失败：{e}"))
                 .ok()
                 .map(MdnsHandle::Builtin),
         };
+
+        let republish = mdns.is_some();
+        let mdns = Arc::new(Mutex::new(mdns));
+        let republish = republish.then(|| {
+            let mdns = mdns.clone();
+            tokio::spawn(follow_advert(advert.clone(), published, move |advert| {
+                if let Some(mdns) = mdns.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    mdns.update(advert);
+                }
+            }))
+        });
 
         let task = socket.as_ref().map(|socket| {
             tokio::spawn(run(
@@ -234,8 +254,9 @@ impl Discovery {
             socket: Mutex::new(socket),
             pending,
             refresh: refresh_tx,
-            mdns: Mutex::new(mdns),
+            mdns,
             task: tokio::sync::Mutex::new(task),
+            republish: tokio::sync::Mutex::new(republish),
         })
     }
 
@@ -294,7 +315,10 @@ impl Discovery {
     }
 
     pub async fn stop(&self) {
-        if let Some(task) = self.task.lock().await.take() {
+        for task in [&self.republish, &self.task] {
+            let Some(task) = task.lock().await.take() else {
+                continue;
+            };
             task.abort();
             if let Err(error) = task.await
                 && !error.is_cancelled()
@@ -314,6 +338,27 @@ impl Discovery {
                 std::future::pending::<()>().await;
             }
             panic!("mDNS shutdown task panicked: {error}");
+        }
+    }
+}
+
+/// Report every advert that differs from the `published` one. UDP beacons and
+/// replies read the current advert per packet; an mDNS registration is a copy,
+/// so a rename, another group or a changed member count must replace it.
+async fn follow_advert(
+    mut advert: watch::Receiver<Advert>,
+    mut published: Advert,
+    mut publish: impl FnMut(&Advert) + Send,
+) {
+    loop {
+        // The configuration owner also sends unchanged adverts.
+        let current = advert.borrow_and_update().clone();
+        if current != published {
+            publish(&current);
+            published = current;
+        }
+        if advert.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -629,6 +674,36 @@ mod tests {
         );
         assert!(advert_from_txt(|key| if key == "idscheme" { None } else { get(key) }).is_some());
         assert!(advert_from_txt(|key| if key == "name" { Some("x".repeat(201)) } else { get(key) }).is_none());
+    }
+
+    #[tokio::test]
+    async fn changed_adverts_replace_the_mdns_registration() {
+        let first = advert();
+        let (advert_tx, advert_rx) = watch::channel(first.clone());
+        // Changed after the registration was made, before it is followed.
+        let mut renamed = first.clone();
+        renamed.name = "renamed".into();
+        advert_tx.send_replace(renamed.clone());
+        let (published, mut publications) = mpsc::unbounded_channel();
+        let task = tokio::spawn(follow_advert(advert_rx, first, move |advert| {
+            published.send(advert.clone()).unwrap();
+        }));
+        assert_eq!(publications.recv().await, Some(renamed.clone()));
+
+        // An unchanged advert is not registered again.
+        advert_tx.send_replace(renamed.clone());
+        tokio::task::yield_now().await;
+        let mut moved = renamed;
+        moved.group = GroupId([7; 16]);
+        advert_tx.send_replace(moved.clone());
+        assert_eq!(publications.recv().await, Some(moved.clone()));
+        moved.count += 1;
+        advert_tx.send_replace(moved.clone());
+        assert_eq!(publications.recv().await, Some(moved));
+
+        drop(advert_tx);
+        task.await.unwrap();
+        assert_eq!(publications.recv().await, None);
     }
 
     #[tokio::test]

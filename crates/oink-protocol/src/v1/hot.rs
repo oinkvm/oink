@@ -62,10 +62,11 @@ fn slot(key: u32) -> Option<usize> {
         _ => None,
     }
 }
+type Spans = [(u32, u32); 10];
 #[derive(Debug, PartialEq)]
 pub struct View<'a, T> {
     map: Map<'a>,
-    spans: [(u32, u32); 10],
+    spans: Spans,
     marker: PhantomData<T>,
 }
 impl<T> Copy for View<'_, T> {}
@@ -111,7 +112,7 @@ impl<'a, T: HotDto> View<'a, T> {
         }
         Self::checked(map, spans)
     }
-    fn checked(map: Map<'a>, spans: [(u32, u32); 10]) -> Result<Self> {
+    fn checked(map: Map<'a>, spans: Spans) -> Result<Self> {
         let view = Self {
             map,
             spans,
@@ -384,7 +385,7 @@ pub enum Value<'a> {
     Array(&'a [Self]),
     Encoded(Map<'a>),
 }
-fn write_value(value: Value<'_>, e: &mut Encoder<&mut [u8]>, depth: usize) -> Result<()> {
+fn write_value(value: Value<'_>, e: &mut Encoder<&mut [u8]>, depth: usize, spans: &mut Option<Spans>) -> Result<()> {
     if depth >= limits::DEPTH {
         return Err(ErrorCode::LimitExceeded.into());
     }
@@ -420,13 +421,14 @@ fn write_value(value: Value<'_>, e: &mut Encoder<&mut [u8]>, depth: usize) -> Re
         Value::Array(values) => {
             e.array(values.len() as u64).map_err(err)?;
             for value in values {
-                write_value(*value, e, depth + 1)?;
+                write_value(*value, e, depth + 1, spans)?;
             }
         }
         Value::Map(fields) => {
             if fields.len() > limits::MAP_KEYS {
                 return Err(ErrorCode::LimitExceeded.into());
             }
+            let capacity = e.writer().len();
             e.map(fields.len() as u64).map_err(err)?;
             let mut previous = 0;
             for (key, value) in fields {
@@ -435,10 +437,20 @@ fn write_value(value: Value<'_>, e: &mut Encoder<&mut [u8]>, depth: usize) -> Re
                 }
                 previous = *key;
                 e.u32(*key).map_err(err)?;
-                write_value(*value, e, depth + 1)?;
+                let start = capacity - e.writer().len();
+                write_value(*value, e, depth + 1, spans)?;
+                if depth == 0
+                    && let Some(spans) = spans
+                    && let Some(index) = slot(*key)
+                {
+                    spans[index] = (start as u32, (capacity - e.writer().len()) as u32);
+                }
             }
         }
         Value::Encoded(map) => {
+            // Spliced bytes were not written here. Preserve full frame validation
+            // even for maps nested in an array or an unknown field.
+            *spans = None;
             // Check cumulative depth when splicing a previously validated map.
             cbor::skip_profile(&mut Decoder::new(map.bytes()), depth)?;
             minicbor::encode::Write::write_all(e.writer_mut(), map.bytes()).map_err(|_| ErrorCode::LimitExceeded)?;
@@ -453,9 +465,20 @@ macro_rules! hot_messages {
         pub enum Message<'a> {$($name(View<'a,$name>),)*}
         impl<'a> Message<'a> {
             pub fn decode(frame:OpaqueFrame<'a>)->Result<Self> {
-                // Use the central registry's ids, not an independent allocation.
+                Self::project(frame, None)
+            }
+            // Only our own writer can supply spans. It checks key order, depth,
+            // and finite numbers. Spliced maps take the full parse path. Both paths run the same DTO checks.
+            fn project(frame:OpaqueFrame<'a>, spans:Option<Spans>)->Result<Self> {
                 let entry=super::registry::message(frame.header.type_id).ok_or(ErrorCode::UnknownMessage)?;
-                match entry.name {$(stringify!($name)=>View::parse(frame.payload(),frame.payload().len()).map(Self::$name),)*_=>Err(ErrorCode::UnsupportedValue.into())}
+                let bytes=frame.payload();
+                match entry.name {
+                    $(stringify!($name)=>match spans {
+                        Some(spans)=>View::<$name>::checked(Map {bytes},spans),
+                        None=>View::<$name>::parse(bytes,bytes.len()),
+                    }.map(Self::$name),)*
+                    _=>Err(ErrorCode::UnsupportedValue.into()),
+                }
             }
             pub fn raw(self)->Map<'a> {match self {$(Self::$name(v)=>v.raw(),)*}}
             pub fn type_id(self)->u16 {
@@ -497,7 +520,8 @@ pub fn encode_into(type_id: u16, fields: &[(u32, Value<'_>)], out: &mut [u8], ma
         return Err(ErrorCode::LimitExceeded.into());
     }
     let mut e = Encoder::new(&mut out[6..capacity]);
-    write_value(Value::Map(fields), &mut e, 0)?;
+    let mut spans = Some([(0, 0); 10]);
+    write_value(Value::Map(fields), &mut e, 0, &mut spans)?;
     let len = capacity - e.into_writer().len();
     out[..6].copy_from_slice(
         &FrameHeader {
@@ -506,6 +530,6 @@ pub fn encode_into(type_id: u16, fields: &[(u32, Value<'_>)], out: &mut [u8], ma
         }
         .bytes(),
     );
-    Message::decode(OpaqueFrame::parse_exact(&out[..len], maximum)?)?;
+    Message::project(OpaqueFrame::parse_exact(&out[..len], maximum)?, spans)?;
     Ok(len)
 }

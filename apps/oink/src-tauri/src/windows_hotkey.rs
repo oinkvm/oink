@@ -84,11 +84,62 @@ fn virtual_key(name: &str) -> Option<u32> {
         _ => return None,
     })
 }
+/// Tracks the shortcut actually registered on the lifetime owner HWND.
+/// A failed change must not be treated as a successful registration.
+#[derive(Default)]
+pub(crate) struct Registration(Option<(u32, u32)>);
+
+impl Registration {
+    pub(crate) fn configure<E>(
+        &mut self,
+        chord: Option<(u32, u32)>,
+        unregister: impl FnOnce() -> Result<(), E>,
+        register: impl FnOnce(u32, u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.0 == chord {
+            return Ok(());
+        }
+        if self.0.is_some() {
+            unregister()?;
+            self.0 = None;
+        }
+        if let Some((mods, key)) = chord {
+            register(mods, key)?;
+            self.0 = chord;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn parse(keys: &[&str]) -> Option<(u32, u32)> {
         chord(&keys.iter().map(|k| (*k).into()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn unchanged_chord_never_touches_the_system_registration() {
+        let mut state = Registration::default();
+        let first = parse(&["Ctrl", "Alt", "A"]);
+        let other = parse(&["Ctrl", "Alt", "B"]);
+        let unused = || -> Result<(), ()> { panic!("unexpected unregister") };
+        let unchanged = |_, _| -> Result<(), ()> { panic!("unexpected register") };
+        state.configure(None, unused, unchanged).unwrap();
+        state.configure(first, unused, |_, _| Ok(())).unwrap();
+        state
+            .configure(parse(&["Alt", "Ctrl", "A"]), unused, unchanged)
+            .unwrap();
+        assert!(state.configure(other, || Err(()), unchanged).is_err());
+        state.configure(first, unused, unchanged).unwrap();
+        assert!(state.configure(other, || Ok(()), |_, _| Err(())).is_err());
+        state
+            .configure(other, unused, |mods, key| {
+                assert_eq!((mods, key), (3, 66));
+                Ok(())
+            })
+            .unwrap();
+        state.configure(None, || Ok(()), unchanged).unwrap();
+        state.configure(None, unused, unchanged).unwrap();
     }
     #[test]
     fn native_hotkey_preserves_modifiers_and_rejects_invalid_chords() {

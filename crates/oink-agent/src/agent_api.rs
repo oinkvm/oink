@@ -8,7 +8,7 @@ use std::future::Future;
 use crate::config::SpeedMode;
 use crate::threads::input::InputCommand;
 use oink_display::layout as dl;
-use oink_foundation::input::PermissionState;
+use oink_foundation::input::{InputPermissions, PermissionState};
 use oink_foundation::{DeviceId, Point, Size};
 use oink_protocol::v1::{
     dto::{self, DeviceFacts},
@@ -395,8 +395,11 @@ fn permission_request_action(
 }
 
 pub(crate) fn permission_items(node: &Node) -> Vec<PermissionItem> {
+    permission_items_for(node, &node.input_backend().permissions())
+}
+
+fn permission_items_for(node: &Node, p: &InputPermissions) -> Vec<PermissionItem> {
     let (os, major) = local_permission_platform();
-    let p = node.input_backend().permissions();
     #[cfg(windows)]
     if os == Os::Windows {
         let observed = if node.inner.native_services {
@@ -485,7 +488,7 @@ fn missing_permission_alert(permissions: Vec<PermissionItem>, capture: Option<bo
     })
 }
 
-fn alerts(node: &Node) -> Vec<Alert> {
+fn alerts(node: &Node, input: &InputPermissions, capture: Option<bool>, items: Vec<PermissionItem>) -> Vec<Alert> {
     use crate::device_cards::{UserFacingCode as Code, UserFacingProblem};
     let problem = |code| {
         Some(UserFacingProblem {
@@ -497,7 +500,6 @@ fn alerts(node: &Node) -> Vec<Alert> {
     };
     let mut out = Vec::new();
     let now = now_ms();
-    let capture = node.input_backend().capture_active();
     if lock(&node.inner.group_unreadable).is_some() {
         out.push(Alert {
             id: "group-state-unreadable".into(),
@@ -507,7 +509,6 @@ fn alerts(node: &Node) -> Vec<Alert> {
             at_ms: now,
         });
     }
-    let input = node.input_backend().permissions();
     let mut permissions = vec![
         PermissionItem {
             kind: PermissionKind::Accessibility,
@@ -521,7 +522,7 @@ fn alerts(node: &Node) -> Vec<Alert> {
         },
     ];
     permissions.extend(
-        permission_items(node)
+        items
             .into_iter()
             .filter(|p| !matches!(p.kind, PermissionKind::Accessibility | PermissionKind::InputMonitoring)),
     );
@@ -602,15 +603,19 @@ fn display_failure_alert(
 pub(crate) fn overview(node: &Node) -> ApiResult<Overview> {
     let members = node.group_members();
     let settings = node.settings();
-    let perms = permission_items(node);
+    // One observation per overview. Separate permission requests still read live state.
+    let input = node.input_backend().permissions();
+    let perms = permission_items_for(node, &input);
+    let capture = node.input_backend().capture_active();
     // 截获没在运行、键鼠权限不全（含「未询问」）、或必需的权限被拒绝：部分不可用。
-    let degraded = !node.input_backend().capture_active().unwrap_or(false)
-        || !crate::node::capture_permitted(&node.input_backend().permissions())
+    let degraded = !capture.unwrap_or(false)
+        || !crate::node::capture_permitted(&input)
         || perms
             .iter()
             .any(|p| p.required && matches!(p.state, PermissionState::Denied));
     Ok(Overview {
         this_device: device_summary(node, node.id()),
+        computer_name: node.computer_name(),
         group: node.group_id().map(|id| GroupSummary {
             id: id.into(),
             member_count: members.len() as u32,
@@ -635,7 +640,7 @@ pub(crate) fn overview(node: &Node) -> ApiResult<Overview> {
             .map(|d| device_summary(node, d)),
         focus: node.focus(),
         onboarding_done: settings.onboarding_done,
-        alerts: alerts(node),
+        alerts: alerts(node, &input, capture, perms),
     })
 }
 
@@ -701,6 +706,7 @@ pub(crate) fn layout_api(node: &Node) -> ApiResult<Layout> {
             Source::Manual => LayoutSource::Manual,
         },
         geometry: geometry(node, &layout),
+        crossing_resistance: layout.settings.crossing_resistance,
     })
 }
 
@@ -765,6 +771,8 @@ pub(crate) fn input_settings(node: &Node) -> InputSettings {
         keyboard_release_keys: crate::api::keyboard_release_keys(),
         mac_caps_switches_input_source: node.input_backend().caps_lock_switches_input_source(),
         key_support: KeySupport::default(),
+        #[cfg(target_os = "macos")]
+        low_latency_network: s.low_latency_network,
         event_frequency: s.event_frequency,
         accept_contacts: s.routing.touchpad_injection && contacts_injection_available,
         touchpad_injection_enabled: s.routing.touchpad_injection,
@@ -776,6 +784,7 @@ pub(crate) fn input_settings(node: &Node) -> InputSettings {
         quicker_compat: s.routing.quicker_compat,
         forward_wheel_by_lines: s.routing.forward_wheel_by_lines,
         sync_unlock_others: s.sync_unlock_others,
+        sync_lock_others: s.sync_lock_others,
         emergency_hold_ms: s.emergency_hold_ms.get(),
         device_gain: s.screen_preferences.device_gain,
         scroll: ScrollSettings {
@@ -801,6 +810,7 @@ pub(crate) fn input_settings(node: &Node) -> InputSettings {
         return_pointer_on_display_sleep: r.return_pointer_on_display_sleep,
         wake_displays_on_input: r.wake_displays_on_input,
         cursor_trail: r.cursor_trail,
+        cursor_trail_always: s.routing.cursor_trail_always,
         cursor_trail_duration_ms: s.cursor_trail_duration_ms,
         gap_travel: layout_settings.gap_travel,
     }
@@ -1054,6 +1064,10 @@ impl AgentApi for Node {
         Ok(applied)
     }
 
+    fn set_device_name(&self, name: Option<String>) -> ApiResult<()> {
+        self.rename_device(name)
+    }
+
     fn submit_crash_capsule(
         &self,
         generation: u64,
@@ -1289,6 +1303,31 @@ impl AgentApi for Node {
         )
     }
 
+    fn set_corner_block(&self, percent: u8) -> ApiResult<()> {
+        if percent > dl::MAX_CORNER_BLOCK {
+            return Err(invalid("Corner block must be within 0–100"));
+        }
+        let device = self.id();
+        if Node::layout(self).0.device_transform(device).is_none() {
+            return Err(not_found("没有这块屏幕"));
+        }
+        self.commit_manual_layout(move |layout| {
+            layout.set_corner_block(device, percent);
+            Ok(())
+        })
+    }
+
+    fn preview_corner_block(&self, percent: Option<u8>) -> ApiResult<()> {
+        crate::projection::preview_corner_block(self, percent)
+    }
+
+    fn set_crossing_resistance(&self, level: CrossingResistance) -> ApiResult<()> {
+        self.commit_manual_layout(move |layout| {
+            layout.settings.crossing_resistance = level;
+            Ok(())
+        })
+    }
+
     fn set_screen_hidden(&self, screen: ScreenKey, hidden: bool) -> ApiResult<()> {
         let id = screen_id(&screen);
         if Node::layout(self).0.screen(&id).is_none() {
@@ -1450,6 +1489,7 @@ impl AgentApi for Node {
             "forward_wheel_by_lines",
             "take_foreground_on_leave",
             "quicker_compat",
+            "cursor_trail_always",
         ] {
             if let Some(value) = local_patch.as_object_mut().and_then(|p| p.remove(key)) {
                 let routing = local_patch
@@ -1495,10 +1535,16 @@ impl AgentApi for Node {
             routing.return_pointer_on_display_sleep = s.return_pointer_on_display_sleep;
             routing.wake_displays_on_input = s.wake_displays_on_input;
             routing.cursor_trail = s.cursor_trail;
+            routing.cursor_trail_always = s.cursor_trail_always;
             candidate.cursor_trail_duration_ms = s.cursor_trail_duration_ms;
+            #[cfg(target_os = "macos")]
+            {
+                candidate.low_latency_network = s.low_latency_network;
+            }
             candidate.event_frequency = s.event_frequency;
             candidate.emergency_hold_ms = emergency_hold;
             candidate.sync_unlock_others = s.sync_unlock_others;
+            candidate.sync_lock_others = s.sync_lock_others;
             candidate.screen_preferences.device_gain = s.device_gain;
             candidate.speed_mode = match s.pointer.scaling {
                 PointerScaling::Physical => SpeedMode::Physical,
@@ -1733,6 +1779,9 @@ impl AgentApi for Node {
             message: "diagnostics unavailable".into(),
         })?;
         let _owner = self.owner_gate();
+        d.recorder
+            .ensure_available()
+            .map_err(|e| ApiError::Unavailable { message: e.to_string() })?;
         {
             let mut config = lock(&self.inner.config);
             config
@@ -1742,11 +1791,17 @@ impl AgentApi for Node {
         let applied = d.recorder.set_enabled(enabled);
         #[cfg(target_os = "macos")]
         if self.inner.native_services {
-            crate::logs::set_native_exception_capture(d.recorder.enabled());
+            if enabled && applied.is_err() {
+                crate::logs::suspend_native_exception_capture();
+            } else {
+                crate::logs::set_native_exception_capture(d.recorder.enabled());
+            }
         }
         #[cfg(windows)]
         if self.inner.native_services {
-            self.inner.reports.set_local_capture(d.recorder.crash_target());
+            self.inner
+                .reports
+                .set_local_capture(d.recorder.crash_target(), !enabled);
         }
         // A filesystem failure can leave the durable preference enabled while
         // the recorder is safely off. Native observations follow actual state.

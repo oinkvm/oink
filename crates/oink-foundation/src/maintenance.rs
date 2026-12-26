@@ -2,11 +2,7 @@
 //! updater, IPC or wire policy; resource owners hold a lease through completion.
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
+    sync::{Arc, LazyLock, Mutex},
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ActivityKind {
@@ -22,29 +18,16 @@ struct State {
     closed: Option<u64>,
     active: BTreeMap<ActivityKind, usize>,
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Inner {
     state: Mutex<State>,
-    input_generation: AtomicU64,
-    last_input_ms: AtomicU64,
-    start: Instant,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Gate(Arc<Inner>);
 #[derive(Debug)]
 pub struct Lease {
     gate: Gate,
     kind: ActivityKind,
-}
-impl Default for Gate {
-    fn default() -> Self {
-        Self(Arc::new(Inner {
-            state: Mutex::default(),
-            input_generation: AtomicU64::new(0),
-            last_input_ms: AtomicU64::new(0),
-            start: Instant::now(),
-        }))
-    }
 }
 impl Gate {
     pub fn enter(&self, kind: ActivityKind) -> Option<Lease> {
@@ -58,8 +41,7 @@ impl Gate {
             kind,
         })
     }
-    /// Close admission before taking the busy snapshot. Existing owners continue;
-    /// the coordinator reopens on Busy, timeout, cancellation or changed input.
+    /// Close admission only when no existing owners are active.
     pub fn close(&self, generation: u64) -> Result<Vec<ActivityKind>, u64> {
         let mut s = self.0.state.lock().unwrap();
         if let Some(other) = s.closed
@@ -99,16 +81,6 @@ impl Gate {
     }
     pub fn busy(&self) -> Vec<ActivityKind> {
         self.0.state.lock().unwrap().active.keys().copied().collect()
-    }
-    /// Safe in input callbacks: only atomics, no queue, allocation, or mutex.
-    pub fn user_input(&self) {
-        self.0
-            .last_input_ms
-            .store(self.0.start.elapsed().as_millis() as u64, Ordering::Release);
-        self.0.input_generation.fetch_add(1, Ordering::AcqRel);
-    }
-    pub fn input_generation(&self) -> u64 {
-        self.0.input_generation.load(Ordering::Acquire)
     }
 }
 impl Drop for Lease {
@@ -166,12 +138,5 @@ mod tests {
         gate.reopen(7);
         assert!(gate.enter(ActivityKind::Promise).is_some());
         drop(leases);
-    }
-    #[test]
-    fn input_changes_invalidate_preparation_generation() {
-        let g = Gate::default();
-        let generation = g.input_generation();
-        g.user_input();
-        assert_ne!(generation, g.input_generation());
     }
 }

@@ -164,9 +164,9 @@ never accesses a Windows epoch or signing secret.
 
 `renew-windows-update-manifests.yml` runs daily at 03:17 UTC. Disabled Windows
 catalogs skip before entering the signing environment. An enabled catalog with
-missing trust fails. Renewal may only extend expiry and sequence of the unchanged
-Windows catalog. It never creates a Mac appcast; it renews Mac v2 manifests
-(see Feed v2) in a separate macOS job after the Windows deploy. TTL remains 30
+missing trust fails. Renewal preserves the approved records. It can change rules,
+visibility, expiry and sequence. The separate macOS job after the Windows
+deploy renews v2 manifests and updates v1 visibility from signed ZIP history. TTL remains 30
 days, with renewal at 21 days remaining. Daily successful readback refreshes the
 host heartbeat even when the signed Windows bytes do not need renewal. Mac v1
 appcasts have no TTL or sequence.
@@ -215,16 +215,19 @@ the stored parent and previous-feed artifact remain recovery inputs.
 `release.json` and `SHA256SUMS`. Its initial body comes from
 `.github/release-notes.txt`, which is a starting draft. Final update notes must
 be approved and committed **before** building the draft. Both platforms embed
-the `.github/update-notes.json` language map (all four UI languages) in the
-packages. New releases have no
+the `.github/update-notes.json` language map in the packages. English, Simplified
+and Traditional Chinese, Japanese and Korean are required. Brazilian Portuguese
+(`pt-BR`) is optional: without it, clients show the English notes. New releases have no
 `update.json` asset or notes binding in `release.json`/`SHA256SUMS`; installer
 hashes and provenance remain bound exactly as before.
 
 The release procedure is:
 
 1. K1 drafts the English and Simplified Chinese update notes in
-   `.github/update-notes.json`. Obtain user approval, translate Japanese and
-   Korean, validate and commit all four languages on the trusted default branch.
+   `.github/update-notes.json`. Obtain user approval, translate Traditional
+   Chinese (`zh-Hant`), Japanese and Korean, validate and commit all five
+   languages on the trusted default branch. Add `pt-BR` when a Portuguese text
+   is available.
    The file holds `severity: normal|critical` and `notes` only; the channel is
    the live release's prerelease flag (see Feed v2). Each newline separates a
    plain-text bullet. Include user-visible changes only. The unsigned-MSI
@@ -335,11 +338,32 @@ source files for this purpose.
 
 ## Feed v2 (clients from 0.3.6)
 
-v1 publication above is unchanged for 0.3.5 and older clients. `feed_v2.py`
+v1 publication for 0.3.5 and older clients excludes manual-check-only builds. `feed_v2.py`
 additionally writes one signed manifest per platform/epoch/architecture/channel
 (`windows/v2/<epoch>/x64/<channel>/manifest.json`,
 `mac/v2/mac-2026-01/{arm64,x64}/<channel>/manifest.json`) with the v1 envelope.
 Stable manifests carry stable releases only; beta manifests carry both.
+
+### Manual-check-only builds
+
+Follow the [release steps](../../docs/release/packaging.md#manual-check-only-updates)
+to add or remove build numbers in `packaging/manual-check-builds.json`.
+Publication and renewal read the same reviewed file. Only signed v2 releases
+use `minimumUpdaterSchema = 1000 + minimum`. Raw records keep their true minimum.
+Clients from 0.3.8 consider marked builds on manual checks only, including
+critical routes. 0.3.6 and 0.3.7 skip them entirely on normal and critical
+routes. Their release-page routes ignore the minimum, so a catalog with
+marked builds rejects `kind=manual` routes to `latest` or a marked target.
+
+Each platform's registry slot records the applied list so rollback and
+cross-platform verification use that snapshot's policy. Windows v1 filters
+verified records. Mac keeps the full qualified signed ZIP history under
+`records/mac/` outside the deployed site when filtering is needed. The merge
+checks qualification and build monotonicity against that history, verifies
+the public signature and compares its XML to the exact filtered history.
+Restoring visibility needs no ZIP or DMG rebuild.
+
+### Publication and renewal
 
 - Channel: the live release's prerelease flag, read by each publisher
   (`published_release.annotations`). A published prerelease is beta, a public

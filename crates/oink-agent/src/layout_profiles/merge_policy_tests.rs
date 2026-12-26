@@ -37,6 +37,7 @@ fn layout(first: u8, count: u8) -> ArrangementSnapshot {
                 shared: true,
             })
             .collect(),
+        corner_blocks: vec![],
         native: (first..first + count)
             .map(|n| NativeState {
                 device: device(n),
@@ -107,6 +108,7 @@ fn merge(
                 .chain(live.placements.iter().map(|p| p.device))
                 .collect(),
             live,
+            projected_origins: &live.placements.iter().map(|p| (p.device, p.origin)).collect(),
         },
     )
 }
@@ -703,4 +705,129 @@ fn imported_active_snapshot_cannot_override_current_owner_visibility() {
             );
         }
     }
+}
+
+#[test]
+fn active_profile_tracks_both_clusters_without_replacing_saved_desks() {
+    for (a, b) in [(2, 1), (1, 2), (2, 2)] {
+        let source = catalog(1, 1, a, 2);
+        let target = catalog(2, 10, b, 2);
+        let mut projected = live(&source, &target);
+        for p in &mut projected.placements {
+            let shift = if p.device < device(10) {
+                (520.0, 100.0)
+            } else {
+                (-100.0, -80.0)
+            };
+            p.origin.x += shift.0;
+            p.origin.y += shift.1;
+        }
+        let merged = merge(
+            &target,
+            &source,
+            roster(1, a),
+            roster(10, b),
+            &projected,
+            &"ab".repeat(32),
+            device(10),
+        )
+        .unwrap();
+        for p in &projected.placements {
+            assert!(merged.active().content.placements.contains(p));
+        }
+        for (old, own) in [(&source, roster(1, a)), (&target, roster(10, b))] {
+            for profile in &old.profiles {
+                if let Ok(retained) = merged.profile(&profile.id)
+                    && retained.id != merged.active_profile_id
+                {
+                    assert_own_content(profile, retained, &own);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn three_device_join_then_two_drags_and_restart_keep_the_untouched_screen_in_place() {
+    let source = catalog(1, 1, 2, 1);
+    let target = catalog(2, 10, 1, 1);
+    let mut joined = live(&source, &target);
+    for p in &mut joined.placements[..2] {
+        p.origin.x += 150.0;
+        p.origin.y -= 100.0;
+    }
+    let mut c = merge(
+        &target,
+        &source,
+        roster(1, 2),
+        roster(10, 1),
+        &joined,
+        &"bc".repeat(32),
+        device(10),
+    )
+    .unwrap();
+    // Only the two dragged computers get a manual delta. The untouched
+    // computer must already be in the projected coordinate frame.
+    assert_eq!(c.active().content.placements, joined.placements);
+    let mut current = joined;
+    for (id, origin) in [(10, Point::new(50.0, 0.0)), (2, Point::new(350.0, 10.0))] {
+        let mut after = current.clone();
+        after
+            .placements
+            .iter_mut()
+            .find(|p| p.device == device(id))
+            .unwrap()
+            .origin = origin;
+        c = c
+            .autosave_manual(device(2), &c.active_profile_id, &current, &after, &after, 30)
+            .unwrap();
+        current = after;
+    }
+    let saved = super::tests::physical(&current);
+    c.profiles[0].saved_topology = Some(saved.clone());
+    let dir = tempfile::tempdir().unwrap();
+    super::store::save(dir.path(), &c).unwrap();
+    let reloaded = super::store::load(dir.path(), c.group).unwrap().unwrap();
+    assert_eq!(reloaded.active().content.placements, current.placements);
+    let mut tracker = super::topology::RestoreTracker::default();
+    for observation in [Some(&saved), None, Some(&saved), Some(&saved)] {
+        assert!(!tracker.observe(reloaded.active(), observation));
+    }
+    let mut changed = saved.clone();
+    changed[2].screens[0].scale = 1.25;
+    assert!(!tracker.observe(reloaded.active(), Some(&changed)));
+    assert!(tracker.observe(reloaded.active(), Some(&saved)));
+    assert!(!tracker.observe(reloaded.active(), Some(&saved)));
+}
+
+#[test]
+fn delayed_handoff_uses_committed_origins_and_preserves_custom_offsets() {
+    let source = catalog(1, 1, 2, 1);
+    let target = catalog(2, 10, 1, 1);
+    let mut later = live(&source, &target);
+    later.placements[0].origin.y = -50.0;
+    let origins = BTreeMap::from([
+        (device(1), Point::new(120.0, 20.0)),
+        (device(2), Point::new(600.0, 20.0)),
+        (device(10), Point::default()),
+    ]);
+    let result = target
+        .merge_group_with_context(
+            &source,
+            &"bd".repeat(32),
+            device(10),
+            &super::composition::MergeContext {
+                source_members: &roster(1, 2),
+                target_members: &roster(10, 1),
+                current_members: &[device(1), device(2), device(10)].into(),
+                live: &later,
+                projected_origins: &origins,
+            },
+        )
+        .unwrap();
+    let placed = &result.active().content.placements;
+    assert_eq!(placed[0].origin, Point::new(120.0, 20.0));
+    // The saved desk's 300 unit offset survives a live-only rearrangement.
+    assert_eq!(placed[1].origin, Point::new(420.0, 20.0));
+    assert_eq!(placed[2].origin, Point::default());
 }

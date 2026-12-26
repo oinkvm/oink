@@ -181,10 +181,34 @@ pub fn subset(new: &Fingerprint, old: &Fingerprint) -> Result<(), Fresh> {
         }
         return Ok(());
     }
+    // Only repeated file comparisons need an index. Sort references, keeping
+    // every same-name candidate: size and time may be unknown on either side.
+    let files = content.iter().filter(|e| e.class == DigestClass::File).nth(1).map(|_| {
+        let mut files: Vec<_> = old.entries.iter().filter(|e| e.class == DigestClass::File).collect();
+        files.sort_unstable_by_key(|&e| (e.name.as_deref(), e.directory));
+        files
+    });
     let mut anchored = false;
     for entry in content {
         let class = entry.class;
-        let candidates: Vec<_> = old.entries.iter().filter(|o| o.class == class).collect();
+        let unindexed;
+        let candidates = if class == DigestClass::File
+            && let Some(files) = &files
+        {
+            if files.is_empty() {
+                return Err(Fresh::Missing(class));
+            }
+            let key = (entry.name.as_deref(), entry.directory);
+            let start = files.partition_point(|e| (e.name.as_deref(), e.directory) < key);
+            let end = files.partition_point(|e| (e.name.as_deref(), e.directory) <= key);
+            if start == end {
+                return Err(Fresh::Differs(class));
+            }
+            &files[start..end]
+        } else {
+            unindexed = old.entries.iter().filter(|o| o.class == class).collect::<Vec<_>>();
+            unindexed.as_slice()
+        };
         if candidates.is_empty() {
             return Err(Fresh::Missing(class));
         }
@@ -453,6 +477,47 @@ mod tests {
                 Err(Fresh::Differs(DigestClass::File))
             );
         }
+    }
+
+    #[test]
+    fn indexed_files_match_one_at_a_time_including_ambiguous_names() {
+        let file = |size, modified_ms, directory| Entry {
+            name: Some("same".into()),
+            size,
+            modified_ms,
+            directory,
+            ..Entry::new(0, DigestClass::File)
+        };
+        let first = file(Some(1), Some(0), false);
+        let old = fp(vec![
+            first.clone(),
+            file(Some(2), Some(10000), false),
+            file(Some(3), None, true),
+            Entry::new(0, DigestClass::File),
+        ]);
+        for next in [
+            file(Some(2), Some(12000), false),
+            file(Some(2), Some(12001), false),
+            file(None, Some(10000), false),
+            file(Some(3), None, false),
+            file(Some(3), Some(1), true),
+            Entry::new(0, DigestClass::File),
+        ] {
+            let expected = subset(&fp(vec![next.clone()]), &old);
+            assert_eq!(subset(&fp(vec![first.clone(), next]), &old), expected);
+        }
+        assert_eq!(subset(&old, &fp(vec![])), Err(Fresh::Missing(DigestClass::File)));
+        let many = fp((0..2000)
+            .map(|i| Entry {
+                name: Some(i.to_string()),
+                ..first.clone()
+            })
+            .collect());
+        let mut reversed = many.clone();
+        reversed.entries.reverse();
+        assert_eq!(subset(&reversed, &many), Ok(()));
+        reversed.entries[1999].name = Some("missing".into());
+        assert_eq!(subset(&reversed, &many), Err(Fresh::Differs(DigestClass::File)));
     }
 
     #[test]

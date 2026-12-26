@@ -60,6 +60,8 @@ pub enum InputMsg {
         phase: ScrollPhase,
         /// OFF-mode native wheel steps; dx/dy remain legacy Lines for older receivers.
         wheel_steps: Option<oink_foundation::Point>,
+        /// Source scroll polarity. The base deltas retain their v1 meaning.
+        inverted: Option<bool>,
     },
     /// 按键状态同步：源机认为在接收方仍按着的键和按钮（随心跳发送，仅在非空或刚变空时）。
     /// 接收方释放为该源按下、但不在列表中的键和按钮；从不据此按下。

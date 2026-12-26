@@ -292,6 +292,28 @@ impl Namespace for Local {
     fn real_clipboard_files(&self) -> bool {
         self.clipboard
     }
+    fn contains_local_destination(&self, directory: &Path) -> io::Result<bool> {
+        let mut roots = std::collections::HashSet::new();
+        {
+            let state = self.state.lock().unwrap();
+            for root in &self.roots {
+                if root.kind == NodeKind::Directory {
+                    roots.insert(state.nodes[&root.id].location.get()?.offered.identity);
+                }
+            }
+        }
+        if roots.is_empty() {
+            return Ok(false);
+        }
+        // Resolve links before walking parents. Compare with the same disk
+        // identities used by verify_chain, independent of case or path spelling.
+        for ancestor in directory.canonicalize()?.ancestors() {
+            if roots.contains(&directory_identity(ancestor)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn retain_files(&self, retention: super::super::transfer::FileRetention) {
         if !self.clipboard {
             return;
@@ -607,6 +629,25 @@ fn modified_ms(time: SystemTime) -> Option<i64> {
     match time.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_millis()).ok(),
         Err(e) => i64::try_from(e.duration().as_millis()).ok().map(|n| -n),
+    }
+}
+fn directory_identity(path: &Path) -> io::Result<[u64; 2]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = path.metadata()?;
+        Ok([metadata.dev(), metadata.ino()])
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
+        // Checking an ancestor must not require listing its contents.
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Ok(file_fingerprint(&file)?.identity)
     }
 }
 pub(in crate::content) fn inspect(path: &Path) -> io::Result<Fingerprint> {

@@ -69,9 +69,6 @@ impl State {
                     if pending & PENDING_CAPS_LEAVE != 0 && !s.keyboard_remote.load(Ordering::Acquire) {
                         s.caps_guard.leave_remote();
                     }
-                    if pending & PENDING_CAPS_ENTER != 0 && s.keyboard_remote.load(Ordering::Acquire) {
-                        s.caps_guard.snapshot_source();
-                    }
                     if s.keyboard_remote.load(Ordering::Acquire)
                         && (pending & PENDING_CAPS_GUARD != 0 || s.caps_guard.active())
                     {

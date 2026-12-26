@@ -12,6 +12,9 @@ const SNAPSHOT: u8 = 5;
 #[derive(Debug, Default)]
 pub(super) struct State {
     clock: u64,
+    // Only meaningful on the proposer. Windows already owns the hit and
+    // position for this claim, including any motion before the vote completes.
+    touch_epoch: Option<u64>,
     committed: Option<(u64, DeviceId, FocusScope)>,
     pending: BTreeMap<(u64, DeviceId), Proposal>,
     retired: BTreeMap<DeviceId, u64>,
@@ -21,6 +24,15 @@ pub(super) struct State {
 struct Proposal {
     scope: FocusScope,
     accepted: HashSet<DeviceId>,
+    // Only a fresh proposer's first local drag can precede the vote.
+    // Rejection, cancellation or a changed press discards this edge.
+    drag_edge: Option<DragEdge>,
+}
+#[derive(Debug)]
+pub(super) struct DragEdge {
+    pub(super) at: ScreenPos,
+    pub(super) dst: ScreenPos,
+    pub(super) delta: (f64, f64),
 }
 impl Router {
     pub(super) fn local_click_reset_peer(&mut self, peer: DeviceId) {
@@ -139,18 +151,33 @@ impl Router {
     pub(super) fn local_click_reserved(&self) -> bool {
         !self.local_click.pending.is_empty()
     }
-    pub(super) fn local_click_event(&mut self, ev: &CapturedEvent, woke: bool) {
-        if !self.mouse_local()
-            || !ev.physical
-            || !matches!(ev.event, InputEvent::Button { pressed: true, .. })
-            || (self.holder == self.me()
-                && self.claim == self.me()
-                && !self.fresh_join
-                && self.local_click.pending.is_empty())
-            || !self.local_click_available()
-            || self.dnd_pointer_active()
-            || self.local_click.pending.keys().any(|(_, holder)| *holder == self.me())
+    pub(super) fn local_click_drag_edge(&mut self, edge: Option<DragEdge>) {
+        let me = self.me();
+        if let Some((_, proposal)) = self
+            .local_click
+            .pending
+            .iter_mut()
+            .find(|((_, holder), _)| *holder == me)
         {
+            proposal.drag_edge = edge;
+        }
+    }
+    pub(super) fn local_click_event(&mut self, ev: &CapturedEvent, woke: bool) {
+        if !self.mouse_local() || !ev.physical {
+            return;
+        }
+        let request = match ev.event {
+            InputEvent::Button { pressed: true, .. } => true,
+            InputEvent::Scroll {
+                dx,
+                dy,
+                phase: ScrollPhase::None | ScrollPhase::Began | ScrollPhase::Changed,
+                ..
+            } => self.fresh_join && (dx != 0. || dy != 0.),
+            InputEvent::Gesture(g) => self.fresh_join && (g.starts() || !g.ends()),
+            _ => false,
+        };
+        if !request || self.pointer_in_gap() || !self.can_request_local_click(false) {
             return;
         }
         if !woke
@@ -159,6 +186,59 @@ impl Router {
         {
             self.local_cursor = Some(ScreenPos::new(ScreenId::new(self.me(), &display.key), at));
         }
+        // A wheel or trackpad gesture may be the first event on this seat
+        // and need not carry a cursor sample. No warp is issued on commit.
+        if self.fresh_join && self.local_cursor.is_none() {
+            self.local_cursor = self.pointer.clone().or_else(|| self.display_center());
+        }
+        self.request_local_click(false);
+    }
+
+    /// Observation only. Never route, rewrite or replay Windows' promoted
+    /// mouse stream, even while a peer is deciding whether a drag vetoes us.
+    pub fn observe_local_touch(&mut self, at: Point, down: bool) {
+        if self.paused || self.fully_paused || !self.capture_available || self.dnd_pointer_active() {
+            return;
+        }
+        let Some(display) = self.displays.iter().find(|d| d.bounds.contains(at)) else {
+            return;
+        };
+        if self.hidden_entry(self.me(), &display.key) || self.layout.source_requires_target(self.me()) {
+            return;
+        }
+        let pos = ScreenPos::new(ScreenId::new(self.me(), &display.key), at);
+        self.local_cursor = Some(pos.clone());
+        if self.has_pointer_focus() {
+            self.pointer = Some(pos);
+            self.resistance = None;
+        }
+        if self.mouse_local() && self.local_mouse_hidden {
+            self.local_mouse_hidden = false;
+            self.out.push(Output::SetMode(CaptureMode::Local));
+        }
+        if let Some(&(epoch, _)) = self.local_click.pending.keys().find(|(_, holder)| *holder == self.me()) {
+            // Also supersede an outstanding mouse click's native restore.
+            self.local_click.touch_epoch = Some(epoch);
+        } else if down && self.can_request_local_click(true) {
+            self.request_local_click(true);
+        }
+    }
+
+    fn can_request_local_click(&self, touch: bool) -> bool {
+        let settled_here = self.holder == self.me()
+            && self.claim == self.me()
+            && !self.fresh_join
+            && self.local_click.pending.is_empty();
+        // Clicking before the first input pair attaches must not pre-claim a
+        // future group or consume the initial wait while running standalone.
+        (!self.fresh_join || self.peers.values().any(|p| p.connected && p.sharing && p.focus_ready))
+            && (!settled_here || (touch && self.pointer_in_gap()))
+            && self.local_click_available()
+            && !self.dnd_pointer_active()
+            && !self.local_click.pending.keys().any(|(_, holder)| *holder == self.me())
+    }
+
+    fn request_local_click(&mut self, touch: bool) {
         let Some(at) = self.local_cursor.as_ref() else {
             return;
         };
@@ -169,6 +249,7 @@ impl Router {
             return;
         };
         self.local_click.clock = epoch;
+        self.local_click.touch_epoch = touch.then_some(epoch);
         let holder = self.me();
         let scope = self.local_click_scope();
         self.local_click.pending.insert(
@@ -176,6 +257,7 @@ impl Router {
             Proposal {
                 scope: scope.clone(),
                 accepted: HashSet::from([holder]),
+                drag_edge: None,
             },
         );
         self.broadcast(Message::Control(ControlMsg::LocalClick {
@@ -269,6 +351,7 @@ impl Router {
                         Proposal {
                             scope: scope.clone(),
                             accepted: HashSet::new(),
+                            drag_edge: None,
                         },
                     );
                 }
@@ -344,6 +427,15 @@ impl Router {
             phase: COMMIT,
         }));
         self.local_click_apply(epoch, holder, p.scope);
+        // A single fast push may be the only edge sample. Start probing
+        // only after the vote, at the same cursor and still-valid portal.
+        if let Some(DragEdge { at, dst, delta }) = p.drag_edge
+            && (self.epoch, self.holder) == key
+            && self.pointer.as_ref() == Some(&at)
+            && self.layout.exit_through_edge(&at, delta).as_ref() == Some(&dst)
+        {
+            self.dnd_push(self.me(), &at, dst, delta, at.local);
+        }
     }
     /// Reuse the existing reliable state repair envelope, without a new timer.
     pub(super) fn local_click_repair(&self, peer: DeviceId) -> Vec<Message> {
@@ -415,9 +507,28 @@ impl Router {
         self.focus_scope = Some(self.new_focus_scope());
         if holder == self.me() {
             self.focus_joined = true;
-            self.fresh_join = false;
             self.claim = holder;
-            self.become_holder(epoch, self.local_cursor.clone());
+            if self.fresh_join && !self.pointer_in_gap() {
+                // Still native throughout the vote. Never replay a stale click
+                // position over motion or cancel a pan in progress.
+                self.pointer = self.local_cursor.clone();
+                self.last_pointer_source = None;
+                self.exit_point = None;
+                self.forget_edge_pressure();
+                self.fresh_join = false;
+                self.follow_keyboard(epoch, holder);
+                self.restore_owner_pointer_lock();
+                return;
+            }
+            self.fresh_join = false;
+            if self.local_click.touch_epoch == Some(epoch) {
+                // No RestoreLocal/MoveTo: the system may already be processing
+                // the next touch. Only release the old remote capture mode.
+                self.pointer = self.local_cursor.clone();
+                self.become_holder(epoch, None);
+            } else {
+                self.become_holder(epoch, self.local_cursor.clone());
+            }
         } else {
             self.adopt_claim(epoch, holder);
         }
@@ -425,13 +536,17 @@ impl Router {
 }
 
 #[cfg(test)]
+#[path = "fresh_join_tests.rs"]
+mod fresh_join_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use oink_foundation::input::InputMode;
-    fn group() -> Vec<Router> {
+    pub(super) fn group() -> Vec<Router> {
         group_for(&[DeviceId([1; 32]), DeviceId([2; 32]), DeviceId([3; 32])])
     }
-    fn group_for(ids: &[DeviceId]) -> Vec<Router> {
+    pub(super) fn group_for(ids: &[DeviceId]) -> Vec<Router> {
         let mut layout = crate::SimpleLayout::new();
         for (i, id) in ids.iter().enumerate() {
             layout.add_screen(
@@ -490,7 +605,7 @@ mod tests {
             })
             .collect()
     }
-    fn click(r: &mut Router) -> Disposition {
+    pub(super) fn click(r: &mut Router) -> Disposition {
         r.on_local_event(
             &CapturedEvent {
                 event: InputEvent::Button {
@@ -505,7 +620,7 @@ mod tests {
             1,
         )
     }
-    fn pump(group: &mut [Router], reverse: bool) {
+    pub(super) fn pump(group: &mut [Router], reverse: bool) {
         for _ in 0..50 {
             let mut messages = vec![];
             for r in group.iter_mut() {
@@ -536,6 +651,121 @@ mod tests {
         }
         panic!("message loop");
     }
+    #[test]
+    fn touch_recalls_shared_keyboard_and_pointer_without_replaying_or_warping() {
+        for mode in [InputMode::Shared, InputMode::Disabled, InputMode::Local] {
+            let mut g = group();
+            let target = g[1].me();
+            g[1].cfg.settings.mouse_mode = mode;
+            let at = Point::new(401., 202.);
+            g[1].observe_local_touch(at, false);
+            assert!(g[1].out.is_empty());
+            g[1].observe_local_touch(at, true);
+            let epoch = g[1].local_click.clock;
+            // A swipe and a second rapid tap precede the votes. They cannot
+            // manufacture a second proposal or replay the first position.
+            g[1].observe_local_touch(Point::new(369., 217.), false);
+            let last = Point::new(307., 214.);
+            g[1].observe_local_touch(last, true);
+            assert_eq!(g[1].local_click.clock, epoch);
+            assert_eq!(g[1].local_click.pending.len(), 1);
+            let requests = std::mem::take(&mut g[1].out);
+            assert_eq!(requests.len(), 2);
+            for output in requests {
+                let Output::Send {
+                    to,
+                    msg:
+                        Message::Control(ControlMsg::LocalClick {
+                            epoch,
+                            holder,
+                            scope,
+                            phase: PREPARE,
+                        }),
+                    ..
+                } = output
+                else {
+                    panic!("touch must only propose focus");
+                };
+                g[1].local_click_receive(to, epoch, holder, scope, ACCEPT);
+            }
+            assert!(
+                g[1].out
+                    .iter()
+                    .any(|o| matches!(o, Output::SetMode(CaptureMode::Local)))
+            );
+            assert!(!g[1].out.iter().any(|o| matches!(
+                o,
+                Output::RestoreLocal { .. }
+                    | Output::Inject(_)
+                    | Output::Send {
+                        msg: Message::Input(_),
+                        ..
+                    }
+            )));
+            assert_eq!(g[1].holder, target);
+            assert_eq!(g[1].local_pointer(), Some(last));
+            assert_eq!(g[1].local_key(KeyCode::keyboard(4), true, 3), Disposition::Pass);
+            assert!(g[1].buttons.is_empty());
+            g[1].observe_local_touch(at, true);
+            assert_eq!(g[1].local_pointer(), Some(at));
+            assert_eq!(g[1].local_click.clock, epoch);
+        }
+    }
+
+    #[test]
+    fn touch_on_secondary_display_breaks_lock_and_game_but_not_pause() {
+        for game in [false, true] {
+            let mut g = group();
+            let target = g[1].me();
+            let mut display = g[1].displays[0].clone();
+            display.key = "secondary".into();
+            display.bounds = Rect::new(-1000., 0., 1000., 600.);
+            display.is_primary = false;
+            g[1].displays.push(display);
+            g[1].cfg.settings.mouse_mode = InputMode::Shared;
+            if game {
+                g[0].set_game_mode(GameMode::On);
+            } else {
+                g[0].set_locked(true);
+            }
+            pump(&mut g, false);
+            assert!(g[0].focus_pinned());
+            let at = Point::new(-400., 120.);
+            g[1].observe_local_touch(at, true);
+            pump(&mut g, true);
+            assert!(g.iter().all(|r| r.holder == target));
+            assert_eq!(g[1].pointer.as_ref().unwrap().screen.display, "secondary");
+            assert_eq!(g[1].local_pointer(), Some(at));
+        }
+        let mut g = group();
+        g[1].set_fully_paused(true);
+        g[1].out.clear();
+        g[1].observe_local_touch(Point::new(20., 20.), true);
+        assert!(g[1].out.is_empty());
+        assert!(!g[1].local_click_reserved());
+    }
+
+    #[test]
+    fn touch_does_not_interrupt_remote_drag_or_retry_on_move() {
+        let mut g = group();
+        let source = g[0].me();
+        g[0].cfg.settings.mouse_mode = InputMode::Shared;
+        g[0].set_dnd_available(true);
+        g[0].cfg.settings.dnd = true;
+        g[0].dnd_source_learned(
+            oink_foundation::content::ClipId { origin: source, seq: 1 },
+            source,
+            vec![],
+        );
+        g[0].out.clear();
+        g[1].observe_local_touch(Point::new(50., 50.), true);
+        pump(&mut g, true);
+        assert!(g.iter().all(|r| r.claim == source && !r.local_click_reserved()));
+        assert!(g[0].dnd_pointer_active());
+        g[1].observe_local_touch(Point::new(60., 80.), false);
+        assert!(g[1].out.is_empty());
+    }
+
     #[test]
     fn click_recalls_without_moving_cursor_and_breaks_lock() {
         let mut g = group();
@@ -607,6 +837,7 @@ mod tests {
                 unit: ScrollUnit::Line,
                 phase: ScrollPhase::None,
                 wheel_steps: None,
+                inverted: None,
             },
         ] {
             g[1].on_local_event(

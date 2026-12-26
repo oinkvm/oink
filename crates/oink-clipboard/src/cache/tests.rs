@@ -92,3 +92,33 @@ fn cache_clear_refuses_symlink_roots_and_linked_children() {
     assert!(usage(data.path(), KIND, true).2);
     assert!(outside.join("user").exists());
 }
+
+#[test]
+fn deep_trees_are_measured_on_a_small_stack() {
+    // The Mac path limit is 1024 bytes; Windows allows far deeper trees.
+    let depth = if cfg!(windows) { 1100 } else { 400 };
+    let temp = tempfile::tempdir().unwrap();
+    let mut leaf = temp.path().join("root");
+    fs::create_dir(&leaf).unwrap();
+    for _ in 0..depth {
+        leaf.push("d");
+        fs::create_dir(&leaf).unwrap();
+    }
+    fs::write(leaf.join("file"), vec![7; 9000]).unwrap();
+    let root = temp.path().join("root");
+    let measured = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn({
+            let root = root.clone();
+            move || tree_bytes(&root)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    fs::remove_file(leaf.join("file")).unwrap();
+    while leaf != temp.path() {
+        fs::remove_dir(&leaf).unwrap();
+        leaf.pop();
+    }
+    assert!(measured.unwrap() >= 9000);
+}

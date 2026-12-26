@@ -53,11 +53,38 @@ pub fn fatal_boundary<T>(run: impl FnOnce() -> T) -> T {
     })
 }
 pub use oink_telemetry::realtime::Stamp;
+// The 512 preallocated slots serve performance producers. Native crashes go
+// straight to Store. Keep the public submit API lossless for any Report without
+// reserving two full stacks in every slot or allocating for performance data.
+#[derive(Debug)]
+enum QueuedReport {
+    Interval(MeasuredInterval),
+    Distribution(PerformanceDistribution),
+    Crash(Box<SafeCrash>),
+}
+impl From<Report> for QueuedReport {
+    fn from(report: Report) -> Self {
+        match report {
+            Report::MeasuredInterval(interval) => Self::Interval(interval),
+            Report::PerformanceDistribution(distribution) => Self::Distribution(distribution),
+            Report::SafeCrash(crash) => Self::Crash(Box::new(crash)),
+        }
+    }
+}
+impl QueuedReport {
+    fn into_report(self) -> Report {
+        match self {
+            Self::Interval(interval) => Report::MeasuredInterval(interval),
+            Self::Distribution(distribution) => Report::PerformanceDistribution(distribution),
+            Self::Crash(crash) => Report::SafeCrash(*crash),
+        }
+    }
+}
 #[derive(Debug)]
 struct Observation {
     generation: u64,
     at: u64,
-    report: Report,
+    report: QueuedReport,
 }
 #[derive(Debug)]
 pub struct Ingress {
@@ -141,7 +168,15 @@ impl Ingress {
         if self.generation() != Some(generation) {
             return;
         }
-        if self.queue.push(Observation { generation, at, report }).is_ok() {
+        if self
+            .queue
+            .push(Observation {
+                generation,
+                at,
+                report: report.into(),
+            })
+            .is_ok()
+        {
             self.wake.notify_one();
         }
     }
@@ -283,7 +318,7 @@ impl Owner {
         owner
     }
     #[cfg(windows)]
-    pub(crate) fn set_local_capture(&self, target: Option<oink_crash::local::Target>) {
+    pub(crate) fn set_local_capture(&self, target: Option<oink_crash::local::Target>, erase_disabled: bool) {
         let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let previous = {
             let mut local = self.local_capture.lock().unwrap_or_else(|e| e.into_inner());
@@ -292,7 +327,8 @@ impl Owner {
         };
         // Stop the collector before erasing its local storage on diagnostic disable.
         self.collector.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if target.is_none()
+        if erase_disabled
+            && target.is_none()
             && let Some(previous) = previous
         {
             let _ = std::fs::remove_dir_all(&previous.root);
@@ -321,7 +357,7 @@ impl Owner {
                 &parent.join("oink-crash-collector.exe"),
                 &self.dir.join("raw"),
                 consent,
-                self.ingress.build,
+                projections::crash_build(self.ingress.build, consent),
                 manifest,
                 Component::Agent,
                 local,
@@ -524,7 +560,12 @@ impl Owner {
                         inbox.recover(consent, &manifest, store);
                     }
                     while let Some(observation) = ingress.queue.pop() {
-                        let _ = store.observe(observation.generation, observation.report, observation.at, now());
+                        let _ = store.observe(
+                            observation.generation,
+                            observation.report.into_report(),
+                            observation.at,
+                            now(),
+                        );
                     }
                     let _ = store.checkpoint();
                     let next = if ingress.busy() {
@@ -584,9 +625,10 @@ impl Owner {
         {
             let _ = store.observe(consent.generation, Report::SafeCrash(crash), at, now());
         }
+        let build = projections::crash_build(self.ingress.build, consent);
         let capture = oink_crash::capsule::Capture::install();
         if capture
-            .arm(&capsule, consent.generation, Component::Agent, self.ingress.build)
+            .arm(&capsule, consent.generation, Component::Agent, build)
             .is_ok()
         {
             *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
@@ -609,7 +651,7 @@ impl Owner {
                 component: Component::Agent,
                 image: ImageSlot::Agent,
                 debug_id: image.debug_id,
-                build: self.ingress.build,
+                build,
             };
             if let Ok(bytes) = serde_json::to_vec(&lifetime)
                 && oink_telemetry::store::atomic_write(&self.dir.join("capsules/lifetime.json"), &bytes).is_ok()
@@ -636,7 +678,12 @@ impl Owner {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut store) = state.store.take() {
                 while let Some(observation) = self.ingress.queue.pop() {
-                    let _ = store.observe(observation.generation, observation.report, observation.at, now());
+                    let _ = store.observe(
+                        observation.generation,
+                        observation.report.into_report(),
+                        observation.at,
+                        now(),
+                    );
                 }
                 let _ = store.checkpoint();
             }
@@ -701,6 +748,49 @@ fn native_consent(mut consent: ReportConsent, configured: bool) -> ReportConsent
 mod tests {
     use super::*;
     #[test]
+    fn small_slots_preserve_report_values_and_consent_generation() {
+        const { assert!(std::mem::size_of::<Observation>() < std::mem::size_of::<Report>() / 8) };
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Owner::offline(directory.path());
+        let ingress = &owner.ingress;
+        assert_eq!(ingress.queue.capacity(), 512);
+        let context = ingress.context(Metric::InputQueueWaitWindowMax);
+        for report in [
+            Report::MeasuredInterval(MeasuredInterval {
+                context,
+                elapsed_us: 123,
+            }),
+            Report::PerformanceDistribution(PerformanceDistribution {
+                context,
+                histogram: HistogramSchema::Duration14,
+                bins: [1; 14],
+                sample_count: 14,
+                missing: 1,
+                saturated: false,
+                window_us: Some(1000),
+                seal_us: 100,
+            }),
+            Report::SafeCrash(SafeCrash::empty(
+                ingress.build,
+                Component::Agent,
+                CrashKind::RustPanic,
+                ExceptionClass::Panic,
+            )),
+        ] {
+            ingress.submit(1, 42, report.clone());
+            assert!(ingress.queue.is_empty());
+            ingress.generation.store(1, Ordering::Release);
+            ingress.submit(1, 42, report.clone());
+            ingress.generation.store(0, Ordering::Release);
+            ingress.submit(1, 42, report.clone());
+            let observation = ingress.queue.pop().unwrap();
+            assert_eq!((observation.generation, observation.at), (1, 42));
+            assert_eq!(observation.report.into_report(), report);
+            assert!(ingress.queue.is_empty());
+        }
+    }
+
+    #[test]
     fn audio_profile_context_survives_distribution_and_realtime_handoff() {
         use oink_audio::negotiation::Profile;
         let directory = tempfile::tempdir().unwrap();
@@ -724,13 +814,13 @@ mod tests {
                 Metric::AudioReportedOutputLatency,
             ] {
                 projections::audio_distribution_value(ingress, 1, metric, profile, 100);
-                let report = ingress.queue.pop().unwrap().report;
+                let report = ingress.queue.pop().unwrap().report.into_report();
                 assert_eq!(report.context().unwrap().codec, Some(codec));
                 report.validate().unwrap();
             }
             for metric in [Metric::AudioReceiveDispatch, Metric::AudioDispatchInsert] {
                 projections::audio_histogram_for(ingress, metric, profile, [1; 8], 1);
-                let report = ingress.queue.pop().unwrap().report;
+                let report = ingress.queue.pop().unwrap().report.into_report();
                 assert_eq!(report.context().unwrap().codec, Some(codec));
                 report.validate().unwrap();
             }
@@ -743,7 +833,15 @@ mod tests {
             );
             ingress.drain_realtime();
             assert_eq!(
-                ingress.queue.pop().unwrap().report.context().unwrap().codec,
+                ingress
+                    .queue
+                    .pop()
+                    .unwrap()
+                    .report
+                    .into_report()
+                    .context()
+                    .unwrap()
+                    .codec,
                 Some(codec)
             );
         }
@@ -778,7 +876,7 @@ mod tests {
             .push(Observation {
                 generation: 1,
                 at: now(),
-                report: Report::MeasuredInterval(MeasuredInterval {
+                report: QueuedReport::Interval(MeasuredInterval {
                     context: owner.ingress.context(Metric::AudioPushToPresentationEstimate),
                     elapsed_us: 1000,
                 }),

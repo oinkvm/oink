@@ -43,7 +43,7 @@ struct Peer {
     supported: bool,
     opening: Vec<Message>,
     tail: Option<Message>,
-    received: Vec<Message>,
+    received: Option<Message>,
     operations: HashMap<u64, tokio::task::JoinHandle<()>>,
     // Payload already consumed; retain the Low handle until both ENDs arrive.
     finishing: Vec<tokio::task::JoinHandle<()>>,
@@ -218,6 +218,12 @@ impl ClipboardStreams {
     }
     /// Call on queue wake and at the earliest `deadline`. Only this module is serviced.
     pub fn poll(&mut self, now: Instant) -> Vec<(DeviceId, Message)> {
+        self.poll_with_delivery(now, true)
+    }
+
+    /// Keep servicing the link even when the actor cannot order offers yet.
+    /// Only the latest complete offer on each live inbound stream is retained.
+    pub(crate) fn poll_with_delivery(&mut self, now: Instant, ready: bool) -> Vec<(DeviceId, Message)> {
         for state in self.peers.values_mut() {
             if state.early_tail.as_ref().is_some_and(|tail| now >= tail.expires) {
                 state.early_tail.take(); // Dropping cancels the unadmitted Low operation.
@@ -257,6 +263,7 @@ impl ClipboardStreams {
                 self.stream_closed(stream, StreamClosed::Local);
             }
         }
+        let deliver = !self.paused && ready;
         let mut applied = Vec::new();
         for (peer, message) in delivered {
             let stream = self.peers.get(&peer).and_then(|p| p.rx.as_ref()).map(RecvStream::id);
@@ -277,7 +284,7 @@ impl ClipboardStreams {
                             let _ = self.send(peer, &reply, now);
                         }
                         if let Some(offer) = offer {
-                            self.record_offer(peer, offer, &mut applied);
+                            self.record_offer(peer, offer, deliver.then_some(&mut applied));
                         }
                     }
                     Err(_) => {
@@ -287,16 +294,26 @@ impl ClipboardStreams {
                 },
                 message => {
                     self.assemblies.clear(stream);
-                    self.record_offer(peer, message, &mut applied);
+                    self.record_offer(peer, message, deliver.then_some(&mut applied));
                 }
             }
         }
         for peer in self.peers.keys().copied().collect::<Vec<_>>() {
             self.accept_early_tail(peer);
         }
-        if !self.paused {
+        if deliver {
             for (peer, state) in &mut self.peers {
-                for message in state.received.drain(..) {
+                if let Some(message) = state.received.take() {
+                    // Resume cancels all old readers, including the binding made
+                    // when this offer arrived during pause. The inbound stream
+                    // stayed open, so the sender won't announce it again. Bind
+                    // the retained offer for this delivery before it can win
+                    // ordering. Existing cancelled readers stay cancelled.
+                    if let Message::ClipboardOffer(offer) = &message
+                        && let Ok(id) = offer.id().and_then(oink_clipboard::wire::local_offer_id)
+                    {
+                        self.files.accept(*peer, id.clip);
+                    }
                     applied.push((*peer, message));
                 }
             }
@@ -371,7 +388,7 @@ impl StreamModule for ClipboardStreams {
             supported,
             opening: Vec::new(),
             tail: None,
-            received: Vec::new(),
+            received: None,
             operations: HashMap::new(),
             finishing: Vec::new(),
             early_tail: None,
@@ -419,7 +436,7 @@ impl StreamModule for ClipboardStreams {
             // Outgoing attachment tails belong to our outbound stream, not this
             // independently replaceable inbound stream.
         }
-        state.received.clear();
+        state.received = None;
         let peer = stream.peer;
         let (mut rx, packets) = stream.accept(
             QueueSpec::reliable(StreamKind::Clipboard).1,
@@ -455,8 +472,7 @@ impl StreamModule for ClipboardStreams {
                 // precede a replacement stream while the old stream still lives.
                 // Retain it under the link until its matching head identifies
                 // the reliable ordinal; never bind it to whichever rx is current.
-                let bytes =
-                    v1::frame::encode(&operation.first, v1::limits::LOW_FRAME).map_or(usize::MAX, |frame| frame.len());
+                let bytes = crate::attachment::frame_len(&operation.first, v1::limits::LOW_FRAME).unwrap_or(usize::MAX);
                 let queued: usize = self
                     .peers
                     .values()
@@ -487,13 +503,7 @@ impl StreamModule for ClipboardStreams {
                         let _ = self.send(peer, &reply, Instant::now());
                     }
                     if let Some(offer) = offer {
-                        let mut received = vec![];
-                        self.record_offer(peer, offer, &mut received);
-                        self.peers
-                            .get_mut(&peer)
-                            .unwrap()
-                            .received
-                            .extend(received.into_iter().map(|(_, m)| m));
+                        self.record_offer(peer, offer, None);
                     }
                 }
                 Err(_) => {
@@ -524,7 +534,7 @@ impl StreamModule for ClipboardStreams {
                 self.assemblies.clear(stream);
                 state.rx = None;
                 state.packets_rx = None;
-                state.received.clear();
+                state.received = None;
                 // An unmatched Low tail belongs to the link, not this ordinal.
                 // A replacement stream can still carry its matching head.
                 self.closed.push((peer, stream));
@@ -642,7 +652,7 @@ impl ClipboardStreams {
         }
         let links = self.links.clone();
         let link = state.link;
-        let bytes = v1::frame::encode(&message, v1::limits::LOW_FRAME).map_or(0, |b| b.len());
+        let bytes = crate::attachment::frame_len(&message, v1::limits::LOW_FRAME).unwrap_or(0);
         let send_max = oink_foundation::transfer::LowOptions::message_bytes(bytes);
         let Message::AttachmentItems(items) = &message else {
             return;
@@ -664,7 +674,7 @@ impl ClipboardStreams {
             }),
         );
     }
-    fn record_offer(&mut self, peer: DeviceId, message: Message, applied: &mut Vec<(DeviceId, Message)>) {
+    fn record_offer(&mut self, peer: DeviceId, message: Message, applied: Option<&mut Vec<(DeviceId, Message)>>) {
         if let Message::ClipboardOffer(offer) = &message
             && let Ok(id) = offer.id().and_then(oink_clipboard::wire::local_offer_id)
         {
@@ -675,11 +685,12 @@ impl ClipboardStreams {
             );
             self.files.accept(peer, id.clip);
         }
-        if self.paused {
-            self.peers.get_mut(&peer).unwrap().received = vec![message];
-        } else {
-            self.peers.get_mut(&peer).unwrap().received.clear();
+        let received = &mut self.peers.get_mut(&peer).unwrap().received;
+        if let Some(applied) = applied {
+            *received = None;
             applied.push((peer, message));
+        } else {
+            *received = Some(message);
         }
     }
 }

@@ -79,11 +79,15 @@ pub trait Platform {
     fn verify_and_lock(&mut self, journal: &Journal) -> Result<(), Error>;
     /// Atomic protected replacement plus FlushFileBuffers, including parent metadata.
     fn persist(&mut self, journal: &Journal) -> Result<(), Error>;
+    /// Verify and durably register boot recovery before allowing session handover.
     fn arm_recovery(&mut self) -> Result<(), Error>;
     /// Require fresh authenticated backend ACKs and copied-old-worker handover.
     fn confirm_drain_and_handover(&mut self) -> Result<(), Error>;
     fn stop_owned_processes(&mut self) -> Result<(), Error>;
     fn replace_components_and_metadata(&mut self) -> Result<InstallOutcome, Error>;
+    /// A new boot interrupted replacement and only the verified candidate can repair it.
+    fn can_finish_interrupted_replacement(&mut self) -> Result<bool, Error>;
+    fn finish_interrupted_replacement(&mut self) -> Result<InstallOutcome, Error>;
     fn reboot_observed(&mut self) -> Result<bool, Error>;
     fn start_service_under_maintenance(&mut self) -> Result<(), Error>;
     fn health_check_original_sessions(&mut self) -> Result<(), Error>;
@@ -94,6 +98,7 @@ pub trait Platform {
     fn health_check_previous(&mut self) -> Result<(), Error>;
     fn quarantine_candidate(&mut self) -> Result<(), Error>;
     fn restore_failure_policy_and_cleanup(&mut self) -> Result<(), Error>;
+    fn finish_repair_required(&mut self, journal: &Journal) -> Result<(), Error>;
 }
 
 pub fn execute(platform: &mut impl Platform, journal: &mut Journal) -> Result<(), Error> {
@@ -143,14 +148,7 @@ pub fn execute(platform: &mut impl Platform, journal: &mut Journal) -> Result<()
             }
             InstallOutcome::Installed => {}
         }
-        advance(platform, journal, Stage::Starting)?;
-        platform.start_service_under_maintenance()?;
-        advance(platform, journal, Stage::HealthCheck)?;
-        platform.health_check_original_sessions()?;
-        // Commit marker is last. Recovery treats a crash before it as uncommitted,
-        // even if the candidate receipt was already written.
-        platform.commit_receipt()?;
-        advance(platform, journal, Stage::Committed)
+        verify_and_commit_candidate(platform, journal)
     })();
     if let Err(error) = result {
         if journal.stage == Stage::RolledBack {
@@ -183,12 +181,48 @@ fn finish_failure(platform: &mut impl Platform, journal: &mut Journal, error: Er
     platform.restore_failure_policy_and_cleanup()?;
     Err(error)
 }
+fn verify_and_commit_candidate(platform: &mut impl Platform, journal: &mut Journal) -> Result<(), Error> {
+    advance(platform, journal, Stage::Starting)?;
+    platform.start_service_under_maintenance()?;
+    advance(platform, journal, Stage::HealthCheck)?;
+    platform.health_check_original_sessions()?;
+    // Commit is last, after the installation and original sessions pass health.
+    platform.commit_receipt()?;
+    advance(platform, journal, Stage::Committed)
+}
+fn manual_repair(platform: &mut impl Platform, journal: &mut Journal) -> Result<(), Error> {
+    if journal.stage != Stage::RepairRequired {
+        journal.failure = Some(Error::RepairRequired);
+        advance(platform, journal, Stage::RepairRequired)?;
+    }
+    platform.finish_repair_required(journal)?;
+    Err(Error::RepairRequired)
+}
+fn finish_interrupted_replacement(platform: &mut impl Platform, journal: &mut Journal) -> Result<(), Error> {
+    // Persist departure from Replacing before this single forward repair.
+    // Another interruption can enter rollback, but cannot retry the candidate.
+    advance(platform, journal, Stage::Recovering)?;
+    let result = platform
+        .finish_interrupted_replacement()
+        .and_then(|outcome| match outcome {
+            InstallOutcome::Installed => verify_and_commit_candidate(platform, journal),
+            InstallOutcome::RebootRequired => advance(platform, journal, Stage::AwaitingReboot),
+            InstallOutcome::Busy => Err(Error::Busy),
+        });
+    if result.is_err() {
+        return manual_repair(platform, journal);
+    }
+    if journal.stage == Stage::Committed {
+        return platform.restore_failure_policy_and_cleanup();
+    }
+    Ok(())
+}
 fn recover_locked(platform: &mut impl Platform, journal: &mut Journal) -> Result<(), Error> {
     if matches!(journal.stage, Stage::Committed | Stage::RolledBack) {
         return platform.restore_failure_policy_and_cleanup();
     }
     if journal.stage == Stage::RepairRequired {
-        return Err(Error::RepairRequired);
+        return manual_repair(platform, journal);
     }
     if journal.stage == Stage::Prepared {
         // No product effect occurred. Do not shut down a user who never ACKed.
@@ -197,6 +231,13 @@ fn recover_locked(platform: &mut impl Platform, journal: &mut Journal) -> Result
     }
     if journal.stage == Stage::RollbackAwaitingReboot && !platform.reboot_observed()? {
         return Ok(());
+    }
+    if journal.stage == Stage::Replacing
+        && journal.failure.is_none()
+        && !journal.rollback_attempted
+        && platform.can_finish_interrupted_replacement()?
+    {
+        return finish_interrupted_replacement(platform, journal);
     }
     // Recovering is resumable after power loss; rollback is idempotent and targets
     // only this transaction's recorded previous successful build. It cannot loop
@@ -228,13 +269,15 @@ fn recover_locked(platform: &mut impl Platform, journal: &mut Journal) -> Result
         }
         platform.health_check_previous()?;
         platform.quarantine_candidate()?;
-        advance(platform, journal, Stage::RolledBack)?;
-        platform.restore_failure_policy_and_cleanup()
+        advance(platform, journal, Stage::RolledBack)
     })();
     if result.is_err() {
-        journal.failure = Some(Error::RepairRequired);
-        let _ = advance(platform, journal, Stage::RepairRequired);
-        return Err(Error::RepairRequired);
+        return manual_repair(platform, journal);
+    }
+    // Cleanup can fail after the old installation is healthy. Keep the terminal
+    // stage so the recovery task can retry cleanup (including the SCM flush).
+    if journal.stage == Stage::RolledBack {
+        return platform.restore_failure_policy_and_cleanup();
     }
     Ok(())
 }
@@ -250,6 +293,7 @@ mod tests {
         rollback_outcome: Option<InstallOutcome>,
         rebooted: bool,
         require_old_health_phase: bool,
+        finish_interrupted: bool,
     }
     impl Fake {
         fn action(&mut self, name: &'static str) -> Result<(), Error> {
@@ -281,9 +325,20 @@ mod tests {
             self.action("stop")
         }
         fn replace_components_and_metadata(&mut self) -> Result<InstallOutcome, Error> {
-            assert_eq!(self.saved.as_ref().unwrap().stage, Stage::Replacing);
+            assert!(matches!(
+                self.saved.as_ref().unwrap().stage,
+                Stage::Replacing | Stage::Recovering
+            ));
             self.action("replace")?;
             Ok(self.install_outcome.unwrap_or(InstallOutcome::Installed))
+        }
+        fn can_finish_interrupted_replacement(&mut self) -> Result<bool, Error> {
+            Ok(self.finish_interrupted && self.rebooted)
+        }
+        fn finish_interrupted_replacement(&mut self) -> Result<InstallOutcome, Error> {
+            self.action("verify_candidate")?;
+            self.stop_owned_processes()?;
+            self.replace_components_and_metadata()
         }
         fn reboot_observed(&mut self) -> Result<bool, Error> {
             Ok(self.rebooted)
@@ -318,6 +373,10 @@ mod tests {
         fn restore_failure_policy_and_cleanup(&mut self) -> Result<(), Error> {
             self.action("cleanup")
         }
+        fn finish_repair_required(&mut self, journal: &Journal) -> Result<(), Error> {
+            assert_eq!(self.saved.as_ref().unwrap_or(journal).stage, Stage::RepairRequired);
+            self.action("disarm")
+        }
     }
     fn journal() -> Journal {
         Journal::new("01".repeat(16), 1, 2, "ab".repeat(32)).unwrap()
@@ -349,6 +408,17 @@ mod tests {
         };
         assert!(execute(&mut p, &mut journal()).is_err());
         assert!(!p.events.contains(&"stop"));
+    }
+    #[test]
+    fn recovery_arm_failure_never_hands_over_or_stops_product() {
+        let mut p = Fake {
+            fail: Some("arm"),
+            ..Default::default()
+        };
+        let mut j = journal();
+        assert_eq!(execute(&mut p, &mut j), Err(Error::Transaction));
+        assert_eq!(j.stage, Stage::RolledBack);
+        assert_eq!(p.events, ["verify", "flush", "arm", "flush", "cleanup"]);
     }
     #[test]
     fn every_failure_recovers_exact_old_set() {
@@ -398,6 +468,20 @@ mod tests {
         assert!(p.events.contains(&"cleanup"));
     }
     #[test]
+    fn rolled_back_cleanup_failure_can_retry_without_repeating_product_changes() {
+        let mut j = journal();
+        j.stage = Stage::Replacing;
+        let mut p = Fake {
+            fail: Some("cleanup"),
+            ..Default::default()
+        };
+        assert_eq!(recover(&mut p, &mut j), Err(Error::Transaction));
+        assert_eq!(j.stage, Stage::RolledBack);
+        p.events.clear();
+        recover(&mut p, &mut j).unwrap();
+        assert_eq!(p.events, ["verify", "cleanup"]);
+    }
+    #[test]
     fn power_loss_recovery_is_idempotent_for_every_pending_stage() {
         for stage in [
             Stage::Prepared,
@@ -429,6 +513,99 @@ mod tests {
         assert_eq!(j.stage, Stage::RepairRequired);
         assert_eq!(execute(&mut p, &mut j), Err(Error::RepairRequired));
         assert!(!p.events.contains(&"start"));
+    }
+    #[test]
+    fn boot_recovery_can_finish_the_candidate_once_when_the_old_copy_is_unavailable() {
+        let mut j = journal();
+        j.stage = Stage::Replacing;
+        let mut p = Fake {
+            rebooted: true,
+            finish_interrupted: true,
+            ..Default::default()
+        };
+        execute(&mut p, &mut j).unwrap();
+        assert_eq!(j.stage, Stage::Committed);
+        assert_eq!(
+            p.events,
+            [
+                "verify",
+                "flush",
+                "verify_candidate",
+                "stop",
+                "replace",
+                "flush",
+                "start",
+                "flush",
+                "health",
+                "commit",
+                "flush",
+                "cleanup"
+            ]
+        );
+        assert!(!j.rollback_attempted);
+    }
+    #[test]
+    fn a_damaged_candidate_records_manual_repair_and_disarms_the_task_without_installing() {
+        let mut j = journal();
+        j.stage = Stage::Replacing;
+        let mut p = Fake {
+            rebooted: true,
+            finish_interrupted: true,
+            fail: Some("verify_candidate"),
+            ..Default::default()
+        };
+        assert_eq!(execute(&mut p, &mut j), Err(Error::RepairRequired));
+        assert_eq!(j.stage, Stage::RepairRequired);
+        assert_eq!(p.events, ["verify", "flush", "verify_candidate", "flush", "disarm"]);
+        p.events.clear();
+        assert_eq!(execute(&mut p, &mut j), Err(Error::RepairRequired));
+        assert_eq!(p.events, ["verify", "disarm"]);
+    }
+    #[test]
+    fn a_failed_forward_install_is_terminal_and_is_never_retried() {
+        let mut j = journal();
+        j.stage = Stage::Replacing;
+        let mut p = Fake {
+            rebooted: true,
+            finish_interrupted: true,
+            // For example, the Windows Installer rejecting its resumed MSI
+            // with 1603. Platform surfaces installer failure as Transaction.
+            fail: Some("replace"),
+            ..Default::default()
+        };
+        assert_eq!(execute(&mut p, &mut j), Err(Error::RepairRequired));
+        assert_eq!(j.stage, Stage::RepairRequired);
+        assert_eq!(
+            p.events,
+            [
+                "verify",
+                "flush",
+                "verify_candidate",
+                "stop",
+                "replace",
+                "flush",
+                "disarm"
+            ]
+        );
+        p.events.clear();
+        assert_eq!(execute(&mut p, &mut j), Err(Error::RepairRequired));
+        assert_eq!(p.events, ["verify", "disarm"]);
+    }
+    #[test]
+    fn candidate_is_never_retried_on_the_same_boot_or_after_forward_repair_began() {
+        for (stage, rebooted) in [(Stage::Replacing, false), (Stage::Recovering, true)] {
+            let mut j = journal();
+            j.stage = stage;
+            let mut p = Fake {
+                rebooted,
+                finish_interrupted: true,
+                ..Default::default()
+            };
+            execute(&mut p, &mut j).unwrap();
+            assert_eq!(j.stage, Stage::RolledBack);
+            assert!(!p.events.contains(&"replace"));
+            assert!(p.events.contains(&"restore"));
+        }
     }
     #[test]
     fn installer_busy_restores_previous_session_and_fails_without_a_candidate_retry() {
@@ -491,7 +668,7 @@ mod tests {
                 assert_eq!(j.stage, Stage::RepairRequired);
                 p.events.clear();
                 assert_eq!(recover(&mut p, &mut j), Err(Error::RepairRequired));
-                assert_eq!(p.events, ["verify"]);
+                assert_eq!(p.events, ["verify", "disarm"]);
                 continue;
             }
             p.rebooted = true;

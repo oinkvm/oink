@@ -49,8 +49,34 @@ struct Negotiated {
     generation: u64,
 }
 
+// Only the same forwarding session can hand an endpoint mute to its
+// replacement capture. Dropping an unadopted lease restores local playback.
+trait HeldMute: std::any::Any + Send {
+    fn sample_rate(&self) -> Result<u32, String>;
+    fn finish(self: Box<Self>) -> Option<String>;
+    fn takeover(&self) -> Option<oink_audio::ForwardingOffReason>;
+}
+#[cfg(target_os = "macos")]
+impl HeldMute for oink_audio::HeldSourceMute {
+    fn sample_rate(&self) -> Result<u32, String> {
+        oink_audio::HeldSourceMute::sample_rate(self)
+    }
+    fn finish(self: Box<Self>) -> Option<String> {
+        oink_audio::HeldSourceMute::finish(*self)
+    }
+    fn takeover(&self) -> Option<oink_audio::ForwardingOffReason> {
+        oink_audio::HeldSourceMute::takeover(self)
+    }
+}
+
 // Private seams keep lifecycle tests entirely independent of OS audio and sockets.
 trait CaptureStream {
+    fn format_change_pending(&self) -> bool {
+        false
+    }
+    fn finish_keep_mute(&mut self) -> (Option<String>, Option<Box<dyn HeldMute>>) {
+        (self.finish(), None)
+    }
     /// Native frames intentionally omitted from PCM delivery during digital silence.
     fn omitted_silent_frames(&self) -> u64 {
         0
@@ -77,6 +103,15 @@ trait CaptureStream {
     fn error(&self) -> Option<String>;
 }
 impl CaptureStream for Capture {
+    #[cfg(target_os = "macos")]
+    fn format_change_pending(&self) -> bool {
+        Capture::format_change_pending(self)
+    }
+    #[cfg(target_os = "macos")]
+    fn finish_keep_mute(&mut self) -> (Option<String>, Option<Box<dyn HeldMute>>) {
+        let (error, held) = Capture::finish_keep_mute(self);
+        (error, held.map(|lease| Box::new(lease) as Box<dyn HeldMute>))
+    }
     fn omitted_silent_frames(&self) -> u64 {
         #[cfg(target_os = "macos")]
         {
@@ -145,7 +180,11 @@ trait PlaybackStream: Send {
     fn idle_drained(&self) -> bool {
         true
     }
-    fn realtime_source(&mut self, _: dsp::Config) -> Result<Option<oink_audio::sink::Source>, String> {
+    fn realtime_source(
+        &mut self,
+        _: dsp::Config,
+        _: oink_audio::media::Kind,
+    ) -> Result<Option<oink_audio::sink::Source>, String> {
         Ok(None)
     }
     fn device_invalidated(&self) -> bool {
@@ -172,8 +211,12 @@ impl PlaybackStream for oink_audio::sink::Sink {
     fn cancel_idle_drain(&self) {
         self.cancel_idle_drain();
     }
-    fn realtime_source(&mut self, config: dsp::Config) -> Result<Option<oink_audio::sink::Source>, String> {
-        self.source(config).map(Some)
+    fn realtime_source(
+        &mut self,
+        config: dsp::Config,
+        kind: oink_audio::media::Kind,
+    ) -> Result<Option<oink_audio::sink::Source>, String> {
+        self.source_for(config, kind).map(Some)
     }
     fn device_invalidated(&self) -> bool {
         self.device_invalidated()
@@ -207,6 +250,7 @@ trait AudioPlatform: Send + Sync {
         _: oink_audio::source::Encoder,
         _: bool,
         _: CaptureScope,
+        _: Option<Box<dyn HeldMute>>,
     ) -> Result<Box<dyn CaptureStream>, String> {
         Err("real-time capture unsupported".into())
     }
@@ -282,7 +326,10 @@ impl AudioPlatform for SystemAudio {
         encoder: oink_audio::source::Encoder,
         mute_source: bool,
         scope: CaptureScope,
+        held: Option<Box<dyn HeldMute>>,
     ) -> Result<Box<dyn CaptureStream>, String> {
+        #[cfg(not(target_os = "macos"))]
+        debug_assert!(held.is_none());
         #[cfg(windows)]
         let capture = {
             if scope == CaptureScope::Global {
@@ -301,7 +348,16 @@ impl AudioPlatform for SystemAudio {
                 },
             };
             options.recovery_dir = Some(self.recovery_dir.clone());
-            Capture::start_encoded(encoder, mute_source, options)
+            if let Some(held) = held {
+                debug_assert!(mute_source);
+                let lease: Box<dyn std::any::Any + Send> = held;
+                let lease = lease
+                    .downcast::<oink_audio::HeldSourceMute>()
+                    .map_err(|_| "unexpected source mute backend")?;
+                Capture::continue_encoded(encoder, *lease, options)
+            } else {
+                Capture::start_encoded(encoder, mute_source, options)
+            }
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let capture: Result<Capture, String> = {

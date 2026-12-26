@@ -55,7 +55,7 @@ pub(super) fn open_path_in(service: &Arc<Service>, path: &Path) -> Option<io::Re
     None
 }
 
-pub(super) struct ReaderPin(Arc<AtomicUsize>);
+pub(super) struct ReaderPin(Arc<AtomicUsize>, Weak<Service>, u64);
 impl ReaderPin {
     pub(super) fn new(delivery: &Delivery) -> io::Result<Self> {
         let service = delivery.service.upgrade().ok_or(io::ErrorKind::NotConnected)?;
@@ -63,17 +63,25 @@ impl ReaderPin {
         Self::admit(delivery, &journal)
     }
     fn admit(delivery: &Delivery, journal: &received::Journal) -> io::Result<Self> {
-        if journal.cancelled.contains(&delivery.id) || journal.cleanup_inflight.iter().any(|(id, _)| *id == delivery.id)
+        if !journal.deliveries.contains_key(&delivery.id)
+            || journal.cancelled.contains(&delivery.id)
+            || journal.cleanup_inflight.iter().any(|(id, _)| *id == delivery.id)
         {
             return Err(io::ErrorKind::Interrupted.into());
         }
         delivery.readers.fetch_add(1, Ordering::AcqRel);
-        Ok(Self(delivery.readers.clone()))
+        Ok(Self(delivery.readers.clone(), delivery.service.clone(), delivery.id))
     }
 }
 impl Drop for ReaderPin {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if self.0.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(service) = self.1.upgrade()
+        {
+            service.queue.change(|work| {
+                work.batches.insert(self.2);
+            });
+        }
     }
 }
 struct NativeReader {
@@ -448,6 +456,9 @@ impl Delivery {
                 item.life.materialized = true;
                 item.length = size;
                 item.deleted |= moved;
+                if moved {
+                    journal.cleanup_complete.insert((self.id, index));
+                }
                 journal.save(&service.root)?;
             }
             drop(selected);

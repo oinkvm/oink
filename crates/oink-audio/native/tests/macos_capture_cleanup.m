@@ -21,6 +21,7 @@ static void test_free(void *);
 #define AudioObjectSetPropertyData test_set
 #define free test_free
 #include "../macos.m"
+void oink_audio_devices_wake(void) {}
 #undef free
 static OSStatus outcomes[6];
 static unsigned calls[6], frees;

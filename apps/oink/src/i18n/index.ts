@@ -5,6 +5,8 @@ import type { Catalog, Message, MessageKey } from './catalog';
 import { en } from './messages/en';
 import { ja } from './messages/ja';
 import { ko } from './messages/ko';
+import { ptBR } from './messages/pt-BR';
+import { zhHant } from './messages/zh-Hant';
 import { resolveLanguage } from './languages';
 import type { Language, LanguageChoice } from './languages';
 
@@ -14,7 +16,7 @@ export type { Catalog, Message, MessageKey, PluralMessage } from './catalog';
 export { problemText } from './problems';
 
 /** Translations of the Simplified Chinese source keys. */
-export const CATALOGS: { readonly [L in Exclude<Language, 'zh-Hans'>]: Catalog } = { en, ja, ko };
+export const CATALOGS: { readonly [L in Exclude<Language, 'zh-Hans'>]: Catalog } = { 'zh-Hant': zhHant, en, ja, ko, 'pt-BR': ptBR };
 
 declare global {
   interface Window { __OINK_SYSTEM_LANGUAGES__?: readonly string[] }
@@ -66,6 +68,10 @@ export function trNodes(key: MessageKey, ...values: ReactNode[]): ReactNode[] {
 export function formatNumber(value: number, options?: Intl.NumberFormatOptions): string {
   return new Intl.NumberFormat(language, options).format(value);
 }
+/** A number with exactly `digits` decimals and the active language's decimal separator. */
+export function formatFixed(value: number, digits: number): string {
+  return formatNumber(value, { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false });
+}
 /** A language's name in the active language, e.g. 日本語 → "Japanese" in English. */
 export function languageName(id: Language): string {
   return new Intl.DisplayNames(language, { type: 'language' }).of(id)!;
@@ -73,7 +79,8 @@ export function languageName(id: Language): string {
 /** The secondary name a language menu shows next to an autonym, omitted when both are the same. */
 export function secondaryName(entry: { id: Language; autonym: string }): string | undefined {
   const name = languageName(entry.id);
-  return name === entry.autonym ? undefined : name;
+  // Portuguese writes language names in lower case; the autonym is capitalized as a menu entry.
+  return name.toLowerCase() === entry.autonym.toLowerCase() ? undefined : name;
 }
 /** Join items as a list in the active language ("A, B and C", "A、B、C"). */
 export function formatList(items: readonly string[]): string {

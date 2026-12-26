@@ -13,6 +13,8 @@ mod audio_quality;
 pub mod auto_unlock;
 mod cache;
 pub mod clip;
+#[cfg(target_os = "macos")]
+mod computer_name;
 pub mod config;
 pub mod config_module;
 mod connection_quality;

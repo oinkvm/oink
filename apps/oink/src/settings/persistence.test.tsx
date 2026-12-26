@@ -253,6 +253,52 @@ it('reloads the DS_Store preference from the device clipboard settings without a
   expect(unavailable.result.current.canEdit('removeDsStore')).toBe(false);
 });
 
+it('defaults low-latency networking on and saves only that local field',async()=>{
+  mocks.input.mockImplementation(async patch=>{
+    mocks.state={...mocks.state,input:{...(mocks.state.input as object),...patch}};
+    mocks.listeners.forEach(listener=>listener());
+  });
+  const mounted=renderHook(usePreferences);
+  expect(mounted.result.current.prefs.lowLatencyNetwork).toBe(true);
+  expect(mounted.result.current.canEdit('lowLatencyNetwork')).toBe(true);
+  mounted.unmount();
+  for(const enabled of [false,true]) {
+    const editing=renderHook(usePreferences);
+    mocks.input.mockClear();
+    await act(async()=>editing.result.current.set('lowLatencyNetwork',enabled));
+    expect(mocks.input).toHaveBeenCalledExactlyOnceWith({low_latency_network:enabled});
+    editing.unmount();
+    const reloaded=renderHook(usePreferences);
+    expect(reloaded.result.current.prefs.lowLatencyNetwork).toBe(enabled);
+    reloaded.unmount();
+  }
+});
+
+it('maps the old trail switch to the three choices and keeps it readable by older versions',async()=>{
+  const input=mocks.state.input as object;
+  mocks.input.mockImplementation(async patch=>{
+    mocks.state={...mocks.state,input:{...(mocks.state.input as object),...patch}};
+    mocks.listeners.forEach(listener=>listener());
+  });
+  // Settings from 0.3.7 carry only the switch.
+  for(const [on,choice] of [[true,'circle'],[false,'never']] as const) {
+    mocks.state={...mocks.state,input:{...input,cursor_trail:on}};
+    const mounted=renderHook(usePreferences);
+    expect(mounted.result.current.prefs.pointerTrail).toBe(choice);
+    mounted.unmount();
+  }
+  for(const [choice,on,always] of [['always',true,true],['circle',true,false],['never',false,false]] as const) {
+    const editing=renderHook(usePreferences);
+    mocks.input.mockClear();
+    await act(async()=>editing.result.current.set('pointerTrail',choice));
+    expect(mocks.input).toHaveBeenCalledExactlyOnceWith({cursor_trail:on,cursor_trail_always:always});
+    editing.unmount();
+    const reloaded=renderHook(usePreferences);
+    expect(reloaded.result.current.prefs.pointerTrail).toBe(choice);
+    reloaded.unmount();
+  }
+});
+
 it('defaults Quicker compatibility off and saves only that local field',async()=>{
   mocks.input.mockImplementation(async patch=>{
     mocks.state={...mocks.state,input:{...(mocks.state.input as object),...patch}};
@@ -320,6 +366,27 @@ it('defaults sync unlock off and saves only that local input field',async()=>{
   }
 });
 
+it('defaults sync lock off and saves only that local input field',async()=>{
+  mocks.input.mockImplementation(async patch=>{
+    mocks.state={...mocks.state,input:{...(mocks.state.input as object),...patch}};
+    mocks.listeners.forEach(listener=>listener());
+  });
+  const mounted=renderHook(usePreferences);
+  expect(mounted.result.current.prefs.syncLock).toBe(false);
+  expect(mounted.result.current.canEdit('syncLock')).toBe(true);
+  mounted.unmount();
+  for(const enabled of [true,false]) {
+    const editing=renderHook(usePreferences);
+    mocks.input.mockClear();
+    await act(async()=>editing.result.current.set('syncLock',enabled));
+    expect(mocks.input).toHaveBeenCalledExactlyOnceWith({sync_lock_others:enabled});
+    editing.unmount();
+    const reloaded=renderHook(usePreferences);
+    expect(reloaded.result.current.prefs.syncLock).toBe(enabled);
+    reloaded.unmount();
+  }
+});
+
 it.each(['macos','windows'])('defaults source wheel lines on and persists only its local patch on %s', async platform => {
   mocks.state={...mocks.state,boot:{platform}};
   const {result,unmount}=renderHook(usePreferences);
@@ -381,4 +448,26 @@ it('saves Paste as File only through local preferences and restores its value',a
   mocks.state={...mocks.state,localPreferences:{...(mocks.state.localPreferences as object),paste_as_file:false}};
   const restored=renderHook(usePreferences);
   expect(restored.result.current.prefs.pasteAsFile).toBe(false);
+});
+
+it.each([false, true])('waits for a queued final gain even when a prior write fails (%s)', async fails => {
+  const { result } = renderHook(usePreferences);
+  let finishFirst!: () => void, finishLast!: () => void;
+  mocks.input.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+    finishFirst = fails ? () => reject(new Error('failed')) : resolve;
+  })).mockReturnValueOnce(new Promise<void>(resolve => { finishLast = resolve; }));
+  act(() => { result.current.set('pointerGain', 1.5); });
+  const saved = vi.fn();
+  let last!: Promise<void>;
+  act(() => {
+    result.current.set('pointerGain', 2);
+    last = Promise.resolve(result.current.set('pointerGain', 2.5)).then(saved);
+  });
+  expect(mocks.input).toHaveBeenCalledExactlyOnceWith({device_gain: 1.5});
+  await act(async () => { finishFirst(); });
+  expect(mocks.input).toHaveBeenCalledTimes(2);
+  expect(mocks.input).toHaveBeenLastCalledWith({device_gain: 2.5});
+  expect(saved).not.toHaveBeenCalled();
+  await act(async () => { finishLast(); await last; });
+  expect(saved).toHaveBeenCalledOnce();
 });

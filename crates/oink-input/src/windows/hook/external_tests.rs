@@ -7,7 +7,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONUP,
 };
 
-struct Owner(Arc<AtomicBool>);
+type TouchLog = Arc<Mutex<Vec<(Point, bool)>>>;
+struct Owner(Arc<AtomicBool>, TouchLog);
 impl crate::capture_loop::CaptureLoop for Owner {
     fn set_wake(&mut self, _: crate::capture_loop::Wake) {}
     fn event(&mut self, _: &CapturedEvent) -> Disposition {
@@ -19,12 +20,16 @@ impl crate::capture_loop::CaptureLoop for Owner {
     fn stopped(&self) -> bool {
         false
     }
+    fn local_touch(&mut self, at: Point, down: bool) {
+        self.1.lock().unwrap().push((at, down));
+    }
     fn forward_injected_input(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 }
 
 struct Fixture {
+    touches: TouchLog,
     forward: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<CapturedEvent>>>,
     _cursor: tests::TestCursor,
@@ -36,6 +41,7 @@ static PHYSICAL_SNAPSHOT: Mutex<()> = Mutex::new(());
 // hook is installed and no SendInput, desktop switch or real lock is performed.
 mod key_tail_tests;
 mod quicker_tests;
+mod touch_tests;
 impl Fixture {
     fn new() -> Self {
         let physical_snapshot = PHYSICAL_SNAPSHOT.lock().unwrap();
@@ -54,8 +60,10 @@ impl Fixture {
             assert!(slot.borrow_mut().replace(state).is_none());
         });
         let forward = Arc::new(AtomicBool::new(false));
-        crate::capture_loop::install(Box::new(Owner(forward.clone())), Arc::new(|| {}));
+        let touches = TouchLog::default();
+        crate::capture_loop::install(Box::new(Owner(forward.clone(), touches.clone())), Arc::new(|| {}));
         Self {
+            touches,
             forward,
             events,
             _cursor: cursor,
@@ -118,7 +126,7 @@ fn held_snapshot_excludes_external_and_own_keys_and_gap_cannot_rebuild_them() {
     assert_eq!(f.key(WM_KEYDOWN, 0), 1);
     assert_eq!(physical_keys(), vec![KeyCode::new(0x07, 0x04)]);
     assert_eq!(f.key(WM_KEYUP, LLKHF_INJECTED.0), 0);
-    assert_eq!(physical_keys(), vec![KeyCode::new(0x07, 0x04)]);
+    assert!(physical_keys().is_empty());
     external::gap();
     assert!(physical_keys().is_empty());
     assert_eq!(f.key(WM_KEYDOWN, LLKHF_INJECTED.0), 0);
@@ -198,7 +206,7 @@ fn right_shift_snapshot_and_routing_ignore_fake_shift_edges() {
 }
 
 #[test]
-fn external_buttons_and_keys_do_not_release_physical_remote_holds_in_either_order() {
+fn external_mouse_stays_isolated_but_matching_key_up_closes_both_holds_in_either_order() {
     for external_first in [false, true] {
         let f = Fixture::new();
         if external_first {
@@ -213,13 +221,20 @@ fn external_buttons_and_keys_do_not_release_physical_remote_holds_in_either_orde
         }
         assert_eq!(f.mouse(WM_LBUTTONUP, LLMHF_INJECTED), 0);
         assert_eq!(f.key(WM_KEYUP, LLKHF_INJECTED.0), 0);
-        assert_eq!(with_state(|s| s.keys.len()), Some(1));
-        assert_eq!(f.events.lock().unwrap().len(), 2);
+        assert_eq!(with_state(|s| s.keys.len()), Some(0));
+        assert_eq!(f.events.lock().unwrap().len(), 3);
         assert_eq!(f.mouse(WM_LBUTTONUP, 0), 1);
         assert_eq!(f.key(WM_KEYUP, 0), 1);
         let events = f.events.lock().unwrap();
         assert_eq!(events.len(), 4);
-        assert!(events.iter().all(|event| event.physical));
+        assert!(!events[2].physical);
+        assert_eq!(
+            events[2].event,
+            InputEvent::Key {
+                code: KeyCode::keyboard(4),
+                pressed: false
+            }
+        );
         assert_eq!(with_state(|s| s.keys.len()), Some(0));
         assert!(
             with_state(|s| s.continuity.transition(false, |_| false, 0))

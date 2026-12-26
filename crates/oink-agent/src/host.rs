@@ -4,6 +4,8 @@
 //! backend; the normal-user tray is an IPC client. Shutdown ends subscriptions
 //! before releasing native resources and process ownership.
 
+pub mod identity_recovery;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -140,6 +142,10 @@ impl AgentHost {
             };
             termination
         };
+        // The Mac provider must see the retired key before deciding whether
+        // to reset its old namespace. Node creates the new key only afterwards.
+        #[cfg(target_os = "macos")]
+        identity_recovery::prepare(&net.data_dir)?;
         // Persist the fresh/reset decision before identity creation and gate
         // provider workers. Native registration/recovery runs in the background;
         // IPC and the first window do not wait for File Provider timeouts.
@@ -244,7 +250,9 @@ impl AgentHost {
                         tracing::warn!(%error, "local IPC unavailable");
                         None
                     }
-                    Err(error) => return Err(anyhow::anyhow!("本机 IPC 无法监听：{error}")),
+                    Err(error) => {
+                        return Err(anyhow::anyhow!("本机 IPC 无法监听：{error}").context(StartupFault::Endpoint));
+                    }
                 }
             }
         };
@@ -285,7 +293,7 @@ impl AgentHost {
                         provider_startup: None,
                     }
                     .shutdown();
-                    return Err(anyhow::anyhow!("本机 IPC 无法监听：{e}"));
+                    return Err(e.context(StartupFault::Endpoint));
                 }
             },
         };
@@ -387,6 +395,28 @@ impl Drop for AgentHost {
 
 /// 服务进程的退出码：已有服务进程在同一数据目录上运行（本进程什么也没做就退出）。
 pub const EXIT_ALREADY_RUNNING: u8 = 3;
+pub const EXIT_BAD_IDENTITY: u8 = 4;
+pub const EXIT_IPC_PUBLICATION: u8 = 5;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StartupFault {
+    #[error("cannot read or save backend device identity")]
+    Identity,
+    #[error("cannot start local IPC")]
+    Endpoint,
+}
+
+#[test]
+fn permanent_startup_faults_reach_the_launcher() {
+    assert_eq!(
+        service_exit_code(Err(anyhow::anyhow!("bad key").context(StartupFault::Identity))),
+        EXIT_BAD_IDENTITY
+    );
+    assert_eq!(
+        service_exit_code(Err(anyhow::anyhow!("publish").context(StartupFault::Endpoint))),
+        EXIT_IPC_PUBLICATION
+    );
+}
 
 /// 独立服务进程的入口（Windows 上 `oink.exe --service`）：没有窗口，运行到经 IPC 收到 `stop`。
 /// 返回进程退出码。调用前先初始化日志（`logs::init_service`）。
@@ -449,7 +479,11 @@ pub(crate) fn service_exit_code(result: anyhow::Result<()>) -> u8 {
         }
         Err(e) => {
             tracing::error!("服务进程启动失败：{e:#}");
-            1
+            match e.downcast_ref::<StartupFault>() {
+                Some(StartupFault::Identity) => EXIT_BAD_IDENTITY,
+                Some(StartupFault::Endpoint) => EXIT_IPC_PUBLICATION,
+                None => 1,
+            }
         }
     }
 }
@@ -774,6 +808,7 @@ mod lifecycle_tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     #[ignore = "slow: real required IPC publication integration"]
     fn required_ipc_publication_recovers_without_restarting_host() {
         let _scenario = crate::test_watchdog::Scenario::new(

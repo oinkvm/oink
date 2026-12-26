@@ -5,6 +5,62 @@ use std::{
     os::windows::{ffi::OsStringExt, io::AsRawHandle},
 };
 
+/// Own a provider-initiated transfer through EOF. On Windows 10 22H2 a
+/// callback key alone gives ERROR_CLOUD_FILE_REQUEST_CANCELED after Explorer
+/// closes the last copying handle. CfGetTransferKey retains the same native
+/// transfer on our handle independently of the triggering IO.
+pub(super) struct TransferKey<'a> {
+    file: File,
+    api: &'a Api,
+    pub(super) key: i64,
+}
+impl<'a> TransferKey<'a> {
+    pub(super) fn acquire(work: &'a Work) -> io::Result<Self> {
+        use std::os::windows::{fs::OpenOptionsExt, io::FromRawHandle};
+        let hint = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&work.service.root)?;
+        let id = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 {
+                FileId: work.request.file_id,
+            },
+        };
+        // Open by ID to follow moves without recalling file data or binding
+        // to a replacement at the old path. WRITE_DAC authorizes CfGetTransferKey.
+        // SAFETY: hint and descriptor remain live for this synchronous call.
+        let handle = unsafe {
+            OpenFileById(
+                hint.as_raw_handle(),
+                &id,
+                WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: OpenFileById transferred a uniquely owned handle.
+        let file = unsafe { File::from_raw_handle(handle) };
+        let api = &work.service.api;
+        let mut key = 0;
+        // SAFETY: the file remains open through release of the acquired key.
+        hr(unsafe { (api.get_key)(file.as_raw_handle(), &mut key) })?;
+        Ok(Self { file, api, key })
+    }
+}
+impl Drop for TransferKey<'_> {
+    fn drop(&mut self) {
+        // SAFETY: release this key exactly once before closing its file.
+        unsafe { (self.api.release_key)(self.file.as_raw_handle(), &self.key) }
+    }
+}
+
 fn identity(handle: HANDLE) -> io::Result<(u32, u32, u32)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: live owned/referenced handle and fixed-size output.
@@ -128,7 +184,7 @@ impl Work {
     // range API uses the callback's native file identity and filter message
     // port instead. TRANSFER_DATA atomically preserves modified/unsynced ranges
     // even if an edit races this preflight (CF_CALLBACK_PARAMETERS contract).
-    pub(super) fn check_hydration_target(&self) -> io::Result<()> {
+    pub(super) fn check_hydration_target(&self, transfer_key: i64) -> io::Result<()> {
         let trace = self.trace();
         let file = self.delivery.file(self.index);
         if self.request.cancelled.load(Ordering::Acquire)
@@ -151,7 +207,7 @@ impl Work {
         let code = unsafe {
             query(
                 key,
-                self.request.transfer,
+                transfer_key,
                 self.request.file_id,
                 CF_PLACEHOLDER_RANGE_INFO_MODIFIED,
                 0,

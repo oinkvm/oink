@@ -7,26 +7,16 @@ impl Remote {
             self.valid()?;
             let result = async {
                 let mut channel = self.open_channel(receive_max).await?;
-                channel
-                    .send(&request.clone())
-                    .await?;
-                loop {
-                    match self.receive_content(channel.as_mut()).await? {
-                        ContentMsg::Preparing { offer, node }
-                            if offer == self.0.inventory.id
-                                && matches!(request, ContentMsg::ListDirectory { node: id, .. } if id == node) => {}
-                        ContentMsg::DirectoryFailed { offer, node, reason } | ContentMsg::FileFailed { offer, node, reason }
-                            if offer == self.0.inventory.id && matches!(request, ContentMsg::ListDirectory { node: id, .. } | ContentMsg::SelectFile { node: id, .. } if id == node) => {
-                            return Err(unavailable(reason));
-                        }
-                        ContentMsg::Failed { delivery, reason }
-                            if matches!(request, ContentMsg::BeginDelivery { delivery: id, .. } if id == delivery) => {
-                            return Err(unavailable(reason));
-                        }
-                        response => {
-                            self.end_channel(channel.as_mut()).await?;
-                            return Ok(response);
-                        }
+                channel.send(&request).await?;
+                match self.receive_content(channel.as_mut()).await? {
+                    ContentMsg::Failed { delivery, reason }
+                        if matches!(request, ContentMsg::BeginDelivery { delivery: id, .. } if id == delivery) =>
+                    {
+                        Err(unavailable(reason))
+                    }
+                    response => {
+                        self.end_channel(channel.as_mut()).await?;
+                        Ok(response)
                     }
                 }
             }

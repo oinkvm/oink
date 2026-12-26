@@ -43,9 +43,14 @@ pub struct Settings {
     pub audio: oink_audio::Settings,
     #[serde(skip)]
     pub microphone: oink_audio::microphone::Settings,
+    /// The effective name, published to the group and to nearby devices.
     #[serde(skip)]
     pub device_name: Option<String>,
+    /// The name set by the user; while absent, `device_name` follows the computer name.
+    pub custom_device_name: Option<String>,
     pub routing: RoutingSettings,
+    #[cfg(target_os = "macos")]
+    pub low_latency_network: bool,
     pub event_frequency: oink_display::layout::EventFrequency,
     pub onboarding_done: bool,
     /// Confirmation only; the operating system owns the actual login-item state.
@@ -66,6 +71,8 @@ pub struct Settings {
     pub emergency_hold_ms: EmergencyHoldMs,
     /// 同步解锁其它设备: device-local, never replicated; default off.
     pub sync_unlock_others: bool,
+    /// Manual lock propagation is a sender-only, local option.
+    pub sync_lock_others: bool,
     #[serde(skip)]
     pub clipboard_enabled: bool,
     #[serde(skip)]
@@ -96,7 +103,10 @@ impl Default for Settings {
             audio: Default::default(),
             microphone: Default::default(),
             device_name: None,
+            custom_device_name: None,
             routing: RoutingSettings::default(),
+            #[cfg(target_os = "macos")]
+            low_latency_network: true,
             event_frequency: Default::default(),
             onboarding_done: false,
             launch_at_login_configured: false,
@@ -115,6 +125,7 @@ impl Default for Settings {
             paste_as_file: true,
             emergency_hold_ms: EmergencyHoldMs::default(),
             sync_unlock_others: false,
+            sync_lock_others: false,
             clipboard_enabled: true,
             screen_shared: true,
             screen_preferences: ScreenPreferences::default(),
@@ -156,6 +167,23 @@ impl AgentConfig {
         Self::load_from_with_device_name(dir, system_device_name())
     }
 
+    pub(crate) fn load_at_startup(dir: &Path, initial_name: String) -> anyhow::Result<Self> {
+        store::load_rebuild(
+            &dir.join(SETTINGS_FILE),
+            || Self::load_from_with_device_name(dir, initial_name.clone()),
+            |error| {
+                error
+                    .downcast_ref::<store::StoreError>()
+                    .is_some_and(store::StoreError::malformed)
+                    || error.is::<base64::DecodeError>()
+                    || error
+                        .downcast_ref::<serde_json::Error>()
+                        .is_some_and(|error| error.is_data() || error.is_syntax() || error.is_eof())
+            },
+            Self::save,
+        )
+    }
+
     /// The network assembly can supply an initial name for a fresh isolated
     /// instance. An existing durable owner name always remains authoritative.
     pub(crate) fn load_from_with_device_name(dir: &Path, initial_name: String) -> anyhow::Result<Self> {
@@ -169,10 +197,7 @@ impl AgentConfig {
         let mut reader = read::Reader::default();
         let (mut envelope, mut settings, mut owner) = if let Some(bytes) = bytes {
             let mut envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
-            anyhow::ensure!(
-                envelope.get("schema").and_then(serde_json::Value::as_u64) == Some(1),
-                "unsupported settings schema"
-            );
+            store::json_schema(envelope.get("schema"))?;
             let mut local = envelope
                 .get("local")
                 .filter(|value| value.is_object())
@@ -242,18 +267,7 @@ impl AgentConfig {
                 extended |= local.remove(field).is_some();
             }
         }
-        for (option, value) in projection::values(&Settings::default())
-            .into_iter()
-            .filter(|(option, _)| {
-                matches!(
-                    option,
-                    oink_protocol::v1::dto::LocalOption::MicrophoneShareClaim
-                        | oink_protocol::v1::dto::LocalOption::MicrophoneControls
-                        | oink_protocol::v1::dto::LocalOption::MicrophoneReceiveMuted
-                        | oink_protocol::v1::dto::LocalOption::MicrophoneInput
-                )
-            })
-        {
+        for (option, value) in projection::microphone_values(&Default::default()) {
             extended |= owner.ensure_option(option, value)?;
         }
         projection::apply(&owner, &mut settings)?;
@@ -385,6 +399,9 @@ impl AgentConfig {
         let mut candidate = self.clone();
         let item = candidate.owner.edit(option, expected, patch)?;
         projection::apply(&candidate.owner, &mut candidate.settings).map_err(|_| ControlFailure::InvalidValue)?;
+        if option == oink_protocol::v1::dto::LocalOption::DeviceName {
+            candidate.settings.custom_device_name = candidate.settings.device_name.clone();
+        }
         candidate.persist().map_err(|_| ControlFailure::PersistenceFailed)?;
         *self = candidate;
         Ok(item)
@@ -426,32 +443,35 @@ impl AgentConfig {
     pub fn device_name(&self) -> String {
         self.settings.device_name.clone().unwrap_or_else(system_device_name)
     }
+    /// Store the user's own name, or follow `computer` again when `custom` is `None`.
+    pub(crate) fn set_custom_device_name(&mut self, custom: Option<String>, computer: &str) -> anyhow::Result<()> {
+        self.update(|settings| {
+            settings.device_name = Some(custom.clone().unwrap_or_else(|| computer.to_owned()));
+            settings.custom_device_name = custom;
+        })
+    }
+    /// Adopt a changed computer name unless the user set their own. Names stored
+    /// before 0.3.8 were always a copy of the computer name, never a user choice.
+    pub(crate) fn follow_computer_name(&mut self, computer: &str) -> anyhow::Result<bool> {
+        if self.settings.custom_device_name.is_some() || self.settings.device_name.as_deref() == Some(computer) {
+            return Ok(false);
+        }
+        self.set_custom_device_name(None, computer)?;
+        Ok(true)
+    }
 }
 
-/// The operating system's user-visible computer name.
+/// The computer name shown in the operating system's settings, limited to the
+/// 200 bytes that discovery and the link greeting can carry.
 pub fn system_device_name() -> String {
-    if let Some(n) = std::env::var_os("COMPUTERNAME").and_then(|s| s.into_string().ok()) {
-        return n;
-    }
     #[cfg(target_os = "macos")]
-    if let Some(n) = command_output("scutil", &["--get", "ComputerName"]) {
-        return n;
-    }
-    command_output("hostname", &[]).unwrap_or_else(|| "Oink device".to_string())
-}
-
-fn command_output(cmd: &str, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new(cmd);
-    command.args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // This fallback may run in a GUI/detached process without a console.
-        command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
-    }
-    let out = command.output().ok()?;
-    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
+    let mut name = crate::computer_name::current().unwrap_or_else(oink_network::default_device_name);
+    // Windows applies a new computer name at the next restart, so reading it
+    // once per backend start is enough there.
+    #[cfg(not(target_os = "macos"))]
+    let mut name = oink_network::default_device_name();
+    name.truncate(name.floor_char_boundary(200));
+    name
 }
 
 #[cfg(test)]
@@ -815,6 +835,33 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn low_latency_network_defaults_on_and_stays_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AgentConfig::load_from(dir.path()).unwrap();
+        assert!(config.settings.low_latency_network);
+        config.save().unwrap();
+        let old = stored(dir.path());
+        assert!(old["local"].get("low_latency_network").is_none());
+        let mut config = AgentConfig::load_from(dir.path()).unwrap();
+        assert!(config.settings.low_latency_network);
+        for enabled in [false, true] {
+            config
+                .update_local(&serde_json::json!({"low_latency_network":enabled}), |s| {
+                    s.low_latency_network = enabled;
+                })
+                .unwrap();
+            assert_eq!(
+                AgentConfig::load_from(dir.path()).unwrap().settings.low_latency_network,
+                enabled
+            );
+            let saved = stored(dir.path());
+            assert_eq!(saved["local"]["low_latency_network"], enabled);
+            assert_eq!(saved["device_options_cbor"], old["device_options_cbor"]);
+        }
+    }
+
     #[test]
     fn wheel_lines_default_on_and_persist_only_in_owner_local_settings() {
         let dir = tempfile::tempdir().unwrap();
@@ -941,6 +988,43 @@ mod tests {
             raw.as_object_mut().unwrap().remove("local");
             assert!(!raw.to_string().contains("quicker_compat"));
         }
+    }
+
+    #[test]
+    fn trail_choice_upgrades_from_the_old_switch_and_downgrades_to_it() {
+        // Files written by 0.3.7 carry only the switch.
+        for on in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = AgentConfig::load_from(dir.path()).unwrap();
+            config.update(|s| s.routing.cursor_trail = on).unwrap();
+            assert!(
+                stored(dir.path())["local"]["routing"]
+                    .get("cursor_trail_always")
+                    .is_none()
+            );
+            let upgraded = AgentConfig::load_from(dir.path()).unwrap();
+            assert_eq!(upgraded.settings.routing.cursor_trail, on);
+            assert!(!upgraded.settings.routing.cursor_trail_always);
+        }
+        // "Always" keeps the switch on for 0.3.7, which ignores and preserves the other key.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AgentConfig::load_from(dir.path()).unwrap();
+        config
+            .update_local(&serde_json::json!({"routing":{"cursor_trail_always":true}}), |s| {
+                s.routing.cursor_trail_always = true
+            })
+            .unwrap();
+        let reloaded = AgentConfig::load_from(dir.path()).unwrap();
+        assert!(reloaded.settings.routing.cursor_trail);
+        assert!(reloaded.settings.routing.cursor_trail_always);
+        assert_eq!(
+            reloaded.owner().value(LocalOption::CursorTrail),
+            Some(RawValue::Bool(true))
+        );
+        let mut raw = stored(dir.path());
+        assert_eq!(raw["local"]["routing"]["cursor_trail_always"], true);
+        raw.as_object_mut().unwrap().remove("local");
+        assert!(!raw.to_string().contains("cursor_trail_always"));
     }
 
     #[test]
@@ -1262,6 +1346,45 @@ mod tests {
         assert_eq!(reloaded.device_name(), "first");
     }
     #[test]
+    fn device_name_follows_the_computer_until_the_user_sets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = || AgentConfig::load_from_with_device_name(dir.path(), "unused".into()).unwrap();
+        let mut config = AgentConfig::load_from_with_device_name(dir.path(), "Old PC".into()).unwrap();
+        config.save().unwrap();
+        // An existing store holds a copy of the old computer name (#120).
+        let mut config = load();
+        assert!(config.follow_computer_name("New PC").unwrap());
+        assert!(!config.follow_computer_name("New PC").unwrap());
+        assert_eq!(load().device_name(), "New PC");
+
+        config.set_custom_device_name(Some("Studio".into()), "New PC").unwrap();
+        let mut config = load();
+        assert_eq!(config.settings.custom_device_name.as_deref(), Some("Studio"));
+        assert!(!config.follow_computer_name("Third PC").unwrap());
+        assert_eq!(config.device_name(), "Studio");
+        assert_eq!(
+            config.owner().value(LocalOption::DeviceName),
+            Some(RawValue::Text("Studio".into()))
+        );
+
+        config.set_custom_device_name(None, "Third PC").unwrap();
+        let mut config = load();
+        assert_eq!(config.device_name(), "Third PC");
+        assert!(config.follow_computer_name("Fourth PC").unwrap());
+    }
+    #[test]
+    fn a_name_edited_through_the_device_option_is_the_users_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AgentConfig::load_from_with_device_name(dir.path(), "PC".into()).unwrap();
+        let revision = config.owner().revision(LocalOption::DeviceName).unwrap();
+        config
+            .edit_owner(LocalOption::DeviceName, revision, RawValue::Text("Studio".into()))
+            .unwrap();
+        let mut reloaded = AgentConfig::load_from_with_device_name(dir.path(), "PC".into()).unwrap();
+        assert!(!reloaded.follow_computer_name("PC").unwrap());
+        assert_eq!(reloaded.device_name(), "Studio");
+    }
+    #[test]
     fn group_claim_projection_recovers_as_one_commit_and_retries_failed_switch() {
         use oink_foundation::{DeviceId, GroupId};
         use oink_protocol::v1::{dto, schema::WireValue};
@@ -1399,6 +1522,34 @@ mod tests {
         assert!(config.preview_preferences(&invalid).is_err());
         assert_eq!(config.owner(), &before);
     }
+    #[test]
+    fn upgrade_without_sync_lock_preserves_unlock_and_defaults_lock_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = || AgentConfig::load_from_with_device_name(dir.path(), "test".into()).unwrap();
+        let mut config = load();
+        config
+            .update_local(&serde_json::json!({"sync_unlock_others":true}), |s| {
+                s.sync_unlock_others = true
+            })
+            .unwrap();
+        let before = stored(dir.path());
+        assert!(before["local"].get("sync_lock_others").is_none());
+        let mut upgraded = load();
+        assert!(upgraded.settings.sync_unlock_others);
+        assert!(!upgraded.settings.sync_lock_others);
+        for enabled in [true, false] {
+            upgraded
+                .update_local(&serde_json::json!({"sync_lock_others":enabled}), |s| {
+                    s.sync_lock_others = enabled
+                })
+                .unwrap();
+            upgraded = load();
+            assert_eq!(upgraded.settings.sync_lock_others, enabled);
+            assert!(upgraded.settings.sync_unlock_others);
+            assert_eq!(stored(dir.path())["device_options_cbor"], before["device_options_cbor"]);
+        }
+    }
+
     #[test]
     fn open_window_hotkey_default_and_explicit_choices_survive_restart() {
         use crate::api::HotkeyAction;

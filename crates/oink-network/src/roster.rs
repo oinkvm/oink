@@ -40,6 +40,11 @@ pub struct Roster {
     records: BTreeMap<[u8; 32], Record>,
     members: BTreeMap<DeviceId, Member>,
 }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Roster {
     pub fn create(identity: &Identity, group: GroupId, name: &str, os: &str, now_ms: u64) -> Result<Self> {
         let record = sign(
@@ -67,6 +72,8 @@ impl Roster {
     /// Checks structure against a locally trusted anchor, not authenticity.
     /// Callers must authenticate network senders before accepting their content.
     pub fn verify(roster: dto::Roster, anchor: Anchor) -> Result<Self> {
+        #[cfg(test)]
+        VERIFY_CALLS.with(|n| n.set(n.get() + 1));
         if roster.group()?.0 != anchor.group.0 || roster.root_id()?.0 != anchor.root {
             return Err(v1::ErrorCode::AuthenticationFailed.into());
         }
@@ -191,10 +198,14 @@ impl Roster {
         self.members.contains_key(&id)
     }
     pub fn merge(&self, incoming: &dto::Roster) -> Result<Self> {
-        let other = Self::verify(incoming.clone(), self.anchor)?;
-        let mut records = self.records.clone();
-        records.extend(other.records);
-        let mut raw = retained::merge_extensions(self.wire.raw(), incoming.raw(), &[1, 2, 3])?;
+        self.merge_verified(&Self::verify(incoming.clone(), self.anchor)?)
+    }
+    pub(crate) fn merge_verified(&self, other: &Self) -> Result<Self> {
+        if other.anchor != self.anchor {
+            return Err(v1::ErrorCode::AuthenticationFailed.into());
+        }
+        let records = self.records.iter().chain(&other.records).collect::<BTreeMap<_, _>>();
+        let mut raw = retained::merge_extensions(self.wire.raw(), other.wire.raw(), &[1, 2, 3])?;
         raw.insert(
             3,
             RawValue::Array(records.values().map(|record| record.wire.write()).collect()),
@@ -217,6 +228,26 @@ impl Roster {
             return Err(v1::ErrorCode::StateConflict.into());
         }
         self.edit(signer, dto::RecordKind::Remove, subject, None, None, now_ms)
+    }
+    /// A two-device split must not strand an offline third device's revocation.
+    /// Check the entire history, including issuers, not just active members.
+    pub fn removed_only_peer(&self, local: DeviceId, peer: DeviceId) -> Result<bool> {
+        if !self.contains(local) || self.contains(peer) || local == peer {
+            return Ok(false);
+        }
+        let mut joined = false;
+        let mut removed = false;
+        for record in self.records.values() {
+            if ![local, peer].contains(&record.subject) || ![local, peer].contains(&record.issuer) {
+                return Ok(false);
+            }
+            match record.body.kind()? {
+                dto::RecordKind::Create | dto::RecordKind::Add => joined |= record.subject == peer,
+                dto::RecordKind::Remove => removed |= record.subject == peer && record.issuer == local,
+                _ => return Ok(false),
+            }
+        }
+        Ok(joined && removed)
     }
     pub fn next_epoch(&self, subject: DeviceId) -> Result<u64> {
         self.records

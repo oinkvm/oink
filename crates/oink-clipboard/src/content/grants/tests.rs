@@ -4,6 +4,31 @@ use crate::model::NodeKind;
 use namespace::Local;
 const PEER: DeviceId = DeviceId([1; 32]);
 
+#[test]
+fn journal_reads_in_blocks_across_buffer_boundaries() {
+    struct CountingReader<'a> {
+        bytes: &'a [u8],
+        calls: usize,
+    }
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.bytes.read(buf)
+        }
+    }
+
+    let mut bytes = vec![b' '; 128 * 1024];
+    bytes.extend_from_slice(br#"{"schema":1,"grants":[]}"#);
+    let mut reader = CountingReader {
+        bytes: &bytes,
+        calls: 0,
+    };
+    let journal = Journal::read(&mut reader).unwrap();
+    journal.validate().unwrap();
+    assert!(reader.bytes.is_empty());
+    assert!(reader.calls < 256, "journal required {} reads", reader.calls);
+}
+
 pub(super) struct OneShot(pub(super) Arc<Local>);
 impl Namespace for OneShot {
     fn one_shot_roots(&self) -> Vec<NodeId> {
@@ -37,7 +62,7 @@ fn one_shot_hover_cannot_read_or_receipt_and_cancel_cleans_snapshot() {
         .issue_for(PEER, Some(offer), &source, &[NodeId(1)], Demand::Hover(holder))
         .unwrap();
     let receipt = store.fulfilled_roots(PEER, token).unwrap().remove(0);
-    let snapshot = store.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&store.0.path);
+    let snapshot = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
     let files = store.open(PEER, token).unwrap();
     let entry = files.select(NodeId(1)).unwrap();
     assert_eq!(entry.size, crate::model::ContentSize::Known(0));
@@ -56,7 +81,7 @@ fn one_shot_replacement_is_never_adopted_and_membership_removal_cleans_bytes() {
     let source = OneShot(Local::new(vec![(NodeId(1), path)]).unwrap());
     let store = SourceGrants::load(&dir.path().join("journal"), [(PEER, [1; 32])]).unwrap();
     let token = store.issue(PEER, &source, &[NodeId(1)]).unwrap();
-    let snapshot = store.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&store.0.path);
+    let snapshot = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
     let files = store.open(PEER, token).unwrap();
     fs::rename(snapshot.join("root"), snapshot.join("moved")).unwrap();
     fs::write(snapshot.join("root"), b"replacement").unwrap();
@@ -98,6 +123,18 @@ fn mixed_real_and_one_shot_roots_keep_distinct_lifetimes() {
     let store = SourceGrants::load(&store_dir, [(PEER, [1; 32])]).unwrap();
     let token = store.issue(PEER, &source, &[NodeId(1), NodeId(2)]).unwrap();
     let receipts = store.fulfilled_roots(PEER, token).unwrap();
+    let files = store.open(PEER, token).unwrap();
+    assert_eq!(
+        files.roots().iter().map(|n| n.id).collect::<Vec<_>>(),
+        [NodeId(1), NodeId(2)]
+    );
+    assert!(files.select(NodeId(1)).is_ok());
+    assert!(files.select(NodeId(2)).is_ok());
+    let persisted = fs::read_to_string(&store.0.path).unwrap();
+    assert!(!persisted.contains("attachment"));
+    assert!(!persisted.contains(fulfilled::DIRECTORY));
+    assert!(!persisted.contains("snapshots"));
+    drop(files);
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].node, NodeId(2));
     fs::write(&real, b"edited real document").unwrap();
@@ -272,7 +309,7 @@ fn corrupted_local_authority_is_rejected_without_panics_or_partial_recovery() {
     store.issue(PEER, source.as_ref(), &[NodeId(1)]).unwrap();
     let mut journal = store.0.state.lock().unwrap().journal.clone();
     journal.grants[0].roots = vec![999];
-    assert!(store.persist(&journal).is_err());
+    assert!(journal.validate().is_err());
     fs::write(&store.0.path, serde_json::to_vec(&journal).unwrap()).unwrap();
     assert!(SourceGrants::load(dir.path(), [(PEER, [1; 32])]).is_err());
 }
@@ -573,6 +610,10 @@ fn hover_grants_allow_metadata_but_require_the_same_drop_before_bytes() {
         .issue_for(PEER, Some(offer), source.as_ref(), &[NodeId(1)], Demand::Drop(other))
         .unwrap();
     assert_ne!(other_token, token);
+    // An unrelated Drop must not persist the first holder's preview.
+    let saved = Journal::read(File::open(&store.0.path).unwrap()).unwrap();
+    assert_eq!(saved.grants.len(), 1);
+    assert_eq!(saved.grants[0].token, other_token);
     assert!(namespace.open(NodeId(1), selected.version, 0).is_err());
     assert_eq!(
         token,
@@ -600,8 +641,9 @@ fn hover_grants_allow_metadata_but_require_the_same_drop_before_bytes() {
 fn provisional_grants_are_discarded_on_cancel_and_source_restart() {
     use crate::{content::Provider, model::Demand};
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("file");
-    fs::write(&path, b"payload").unwrap();
+    let path = dir.path().join("folder");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("child"), b"payload").unwrap();
     let source = Local::new(vec![(NodeId(1), path)]).unwrap();
     let journal = dir.path().join("journal");
     let store = SourceGrants::load(&journal, [(PEER, [1; 32])]).unwrap();
@@ -611,7 +653,12 @@ fn provisional_grants_are_discarded_on_cancel_and_source_restart() {
         .issue_for(PEER, Some(offer), source.as_ref(), &[NodeId(1)], Demand::Hover(holder))
         .unwrap();
     let namespace = store.open(PEER, token).unwrap();
+    assert!(!store.0.path.exists());
+    let child = namespace.list(NodeId(1), None).unwrap().entries[0].id;
+    namespace.select(child).unwrap();
+    assert!(!store.0.path.exists());
     store.discard_pending(offer).unwrap();
+    assert!(!store.0.path.exists());
     assert!(namespace.select(NodeId(1)).is_err());
     let token = store
         .issue_for(PEER, Some(offer), source.as_ref(), &[NodeId(1)], Demand::Hover(holder))
@@ -623,6 +670,43 @@ fn provisional_grants_are_discarded_on_cancel_and_source_restart() {
         store.open(PEER, token).is_err(),
         "restart discards unactivated authority"
     );
+}
+
+#[test]
+fn preview_checks_capacity_and_drop_persists_the_preview_tree() {
+    use crate::{content::Provider, model::Demand};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("folder");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("child"), b"payload").unwrap();
+    let source = Local::new(vec![(NodeId(1), root)]).unwrap();
+    let journal = dir.path().join("journal");
+    let mut store = SourceGrants::load(&journal, [(PEER, [1; 32])]).unwrap();
+    let offer = crate::content::tests::fixture().inventory().id;
+    let holder = oink_foundation::content::Holder { device: PEER, epoch: 1 };
+    let issue =
+        |store: &SourceGrants, demand| store.issue_for(PEER, Some(offer), source.as_ref(), &[NodeId(1)], demand);
+    Arc::get_mut(&mut store.0).unwrap().limit = 32;
+    assert_eq!(
+        super::super::reason(&issue(&store, Demand::Hover(holder)).unwrap_err()),
+        Unavailable::LimitExceeded
+    );
+    Arc::get_mut(&mut store.0).unwrap().limit = JOURNAL_BYTES;
+    let token = issue(&store, Demand::Hover(holder)).unwrap();
+    let page = store.open(PEER, token).unwrap().list(NodeId(1), None).unwrap();
+    let child = &page.entries[0];
+    assert!(!store.0.path.exists());
+    assert_eq!(issue(&store, Demand::Drop(holder)).unwrap(), token);
+    let restored = SourceGrants::load(&journal, [(PEER, [1; 32])]).unwrap();
+    let mut bytes = Vec::new();
+    restored
+        .open(PEER, token)
+        .unwrap()
+        .open(child.id, child.version, 0)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"payload");
 }
 
 #[test]
@@ -640,7 +724,7 @@ fn failed_activation_commit_does_not_enable_body_reads() {
         .unwrap();
     let files = store.open(PEER, token).unwrap();
     let selected = files.select(NodeId(1)).unwrap();
-    fs::remove_file(&store.0.path).unwrap();
+    assert!(!store.0.path.exists());
     fs::create_dir(&store.0.path).unwrap();
     assert!(
         store
@@ -901,7 +985,7 @@ fn sender_restart_clears_one_shot_cache_and_authority() {
     let store_dir = dir.path().join("journal");
     let store = SourceGrants::load(&store_dir, [(PEER, [1; 32])]).unwrap();
     let token = store.issue(PEER, &source, &[NodeId(1)]).unwrap();
-    let snapshot = store.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&store.0.path);
+    let snapshot = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
     assert!(snapshot.exists());
     drop(store);
     let store = SourceGrants::load(&store_dir, [(PEER, [1; 32])]).unwrap();
@@ -918,7 +1002,7 @@ fn non_clipboard_cache_is_released_on_complete_send_or_failure_without_ack() {
         let source = OneShot(Local::new(vec![(NodeId(1), path.clone())]).unwrap());
         let store = SourceGrants::load(&dir.path().join("journal"), [(PEER, [1; 32])]).unwrap();
         let token = store.issue(PEER, &source, &[NodeId(1)]).unwrap();
-        let snapshot = store.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&store.0.path);
+        let snapshot = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
         let files = store.open(PEER, token).unwrap();
         let entry = files.select(NodeId(1)).unwrap();
         let mut bytes = Vec::new();
@@ -936,11 +1020,10 @@ fn non_clipboard_cache_is_released_on_complete_send_or_failure_without_ack() {
         assert!(!snapshot.exists());
         assert!(files.select(entry.id).is_err());
         assert_eq!(fs::read(path).unwrap(), b"payload");
-        let journal: serde_json::Value = serde_json::from_slice(&fs::read(&store.0.path).unwrap()).unwrap();
-        assert!(
-            journal["grants"].as_array().unwrap().is_empty(),
-            "F1 send authority is never persisted"
-        );
+        assert!(!store.0.path.exists(), "F1 send authority is never persisted");
+        let state = store.0.state.lock().unwrap();
+        assert!(state.session.grants.is_empty());
+        assert!(state.session.sent.is_empty() && state.session.progress.is_empty());
     }
 }
 #[test]
@@ -958,7 +1041,7 @@ fn current_clipboard_cache_survives_send_and_failure_for_late_receivers_until_re
         .issue_for(PEER, Some(offer), &source, &[NodeId(1)], Demand::Clipboard)
         .unwrap();
     let root = store.fulfilled_roots(PEER, first).unwrap()[0].clone();
-    let snapshot = store.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&store.0.path);
+    let snapshot = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
     fs::remove_file(path).unwrap();
     store.sent(PEER, first, root.node).unwrap();
     assert!(snapshot.exists());
@@ -997,7 +1080,7 @@ fn directory_send_waits_for_every_visible_file_and_empty_directory() {
     let source = OneShot(Local::new(vec![(NodeId(1), path)]).unwrap());
     let store = SourceGrants::load(&dir.path().join("journal"), [(PEER, [1; 32])]).unwrap();
     let token = store.issue(PEER, &source, &[NodeId(1)]).unwrap();
-    let snapshot = store.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&store.0.path);
+    let snapshot = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
     let files = store.open(PEER, token).unwrap();
     let children = files.list(NodeId(1), None).unwrap().entries;
     store.sent(PEER, token, NodeId(1)).unwrap();
@@ -1008,6 +1091,11 @@ fn directory_send_waits_for_every_visible_file_and_empty_directory() {
     let empty = children.iter().find(|entry| entry.kind == NodeKind::Directory).unwrap();
     store.sent(PEER, token, empty.id).unwrap();
     assert!(!snapshot.exists());
+    let state = store.0.state.lock().unwrap();
+    assert!(state.journal.grants.is_empty());
+    assert!(state.session.grants.is_empty());
+    assert!(state.session.sent.is_empty() && state.session.progress.is_empty());
+    assert!(store.0.deadline.borrow().is_none());
 }
 
 #[test]
@@ -1023,11 +1111,359 @@ fn sender_restart_discards_even_the_current_clipboard_cache() {
     let token = store
         .issue_for(PEER, Some(offer), &source, &[NodeId(1)], Demand::Clipboard)
         .unwrap();
-    let path = store.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&store.0.path);
+    let path = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
     store.sent(PEER, token, NodeId(1)).unwrap();
     assert!(path.exists());
     drop(store);
     let store = SourceGrants::load(&journal, [(PEER, [1; 32])]).unwrap();
     assert!(!path.exists());
     assert!(store.open(PEER, token).is_err());
+}
+
+#[test]
+fn ten_thousand_children_share_one_root_locator() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("tree");
+    fs::create_dir(&root).unwrap();
+    for index in 0..10_000 {
+        File::create(root.join(format!("file-{index}"))).unwrap();
+    }
+    let source = Local::new(vec![(NodeId(1), root)]).unwrap();
+    let store = SourceGrants::load(&dir.path().join("journal"), [(PEER, [1; 32])]).unwrap();
+    let token = store.issue(PEER, source.as_ref(), &[NodeId(1)]).unwrap();
+    store.open(PEER, token).unwrap().list(NodeId(1), None).unwrap();
+    let bytes = fs::read_to_string(&store.0.path).unwrap();
+    assert_eq!(store.0.state.lock().unwrap().journal.grants[0].nodes.len(), 10_001);
+    assert!(bytes.len() < 9 * 1024 * 1024, "{} bytes", bytes.len());
+    #[cfg(target_os = "macos")]
+    assert_eq!(bytes.matches("\"bookmark\"").count(), 1);
+    #[cfg(windows)]
+    assert_eq!(bytes.matches("\"volume\"").count(), 1);
+}
+
+#[test]
+fn old_and_compact_children_follow_a_moved_root_but_cannot_leave_it() {
+    for legacy in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let path = root.join("sub/body");
+        fs::write(&path, b"original").unwrap();
+        let source = Local::new(vec![(NodeId(1), root.clone())]).unwrap();
+        let journal = dir.path().join("journal");
+        let store = SourceGrants::load(&journal, [(PEER, [1; 32])]).unwrap();
+        let token = store.issue(PEER, source.as_ref(), &[NodeId(1)]).unwrap();
+        let files = store.open(PEER, token).unwrap();
+        let sub = files.list(NodeId(1), None).unwrap().entries[0].id;
+        let id = files.list(sub, None).unwrap().entries[0].id;
+        drop(files);
+        if legacy {
+            let mut old = store.0.state.lock().unwrap().journal.clone();
+            let nodes = &mut old.grants[0].nodes;
+            nodes.get_mut(&sub.0).unwrap().location = Location::capture(&root.join("sub")).unwrap();
+            nodes.get_mut(&id.0).unwrap().location = Location::capture(&path).unwrap();
+            fs::write(&store.0.path, serde_json::to_vec(&old).unwrap()).unwrap();
+        }
+        drop(store);
+        let moved = dir.path().join("moved");
+        fs::rename(&root, &moved).unwrap();
+        let store = SourceGrants::load(&journal, [(PEER, [1; 32])]).unwrap();
+        let files = store.open(PEER, token).unwrap();
+        let entry = files.select(id).unwrap();
+        let mut bytes = Vec::new();
+        files
+            .open(id, entry.version, 0)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"original");
+        fs::rename(moved.join("sub/body"), moved.join("renamed")).unwrap();
+        assert!(files.select(id).is_ok());
+        fs::rename(moved.join("renamed"), dir.path().join("outside")).unwrap();
+        fs::write(moved.join("sub/body"), b"replacement").unwrap();
+        assert!(files.select(id).is_err());
+    }
+}
+
+#[test]
+fn least_recent_grants_go_first_and_live_reads_and_clipboard_are_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source");
+    fs::write(&path, b"x").unwrap();
+    let source = Local::new(vec![(NodeId(1), path)]).unwrap();
+    let mut store = SourceGrants::load(&dir.path().join("journal"), [(PEER, [1; 32])]).unwrap();
+    let offer = crate::content::tests::fixture().inventory().id;
+    store.observe_clipboard(Some((offer, None))).unwrap();
+    let issue = |store: &SourceGrants, seq| {
+        let mut id = offer;
+        id.clip.seq = seq;
+        store.issue_for(PEER, Some(id), source.as_ref(), &[NodeId(1)], Demand::Clipboard)
+    };
+    let current = issue(&store, offer.clip.seq).unwrap();
+    let base = offer.clip.seq + 1;
+    let reading = issue(&store, base).unwrap();
+    let hot = issue(&store, base + 1).unwrap();
+    let cold = issue(&store, base + 2).unwrap();
+    Arc::get_mut(&mut store.0).unwrap().limit = fs::metadata(&store.0.path).unwrap().len() + 256;
+    let files = store.open(PEER, reading).unwrap();
+    let entry = files.select(NodeId(1)).unwrap();
+    let mut reader = files.open(entry.id, entry.version, 0).unwrap();
+    drop(files);
+    drop(store.open(PEER, cold).unwrap());
+    drop(store.open(PEER, hot).unwrap());
+    let new = issue(&store, base + 3).unwrap();
+    assert_eq!(
+        super::super::reason(&store.open(PEER, cold).err().unwrap()),
+        Unavailable::NoSuchItem
+    );
+    for token in [current, reading, hot, new] {
+        assert!(store.open(PEER, token).is_ok());
+    }
+    reader.read_exact(&mut [0]).unwrap();
+    drop(reader);
+    let before = fs::read(&store.0.path).unwrap();
+    Arc::get_mut(&mut store.0).unwrap().limit = 128;
+    assert_eq!(
+        super::super::reason(&issue(&store, base + 4).unwrap_err()),
+        Unavailable::LimitExceeded
+    );
+    assert_eq!(fs::read(&store.0.path).unwrap(), before);
+}
+
+#[test]
+fn pause_releases_the_unwatched_clipboard_and_keeps_drop_deadlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("body");
+    fs::write(&path, b"body").unwrap();
+    let source = OneShot(Local::new(vec![(NodeId(1), path)]).unwrap());
+    let store = SourceGrants::load(&dir.path().join("grants"), [(PEER, [1; 32])]).unwrap();
+    let mut offer = crate::content::tests::fixture().inventory().id;
+    store.observe_clipboard(Some((offer, Some([7; 32])))).unwrap();
+    let token = store
+        .issue_for(PEER, Some(offer), &source, &[NodeId(1)], Demand::Clipboard)
+        .unwrap();
+    let path = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
+    store.sent(PEER, token, NodeId(1)).unwrap();
+    assert!(path.exists());
+    assert!(store.0.deadline.borrow().is_none());
+    offer.clip.seq += 1;
+    let holder = oink_foundation::content::Holder { device: PEER, epoch: 1 };
+    let token = store
+        .issue_for(PEER, Some(offer), &source, &[NodeId(1)], Demand::Drop(holder))
+        .unwrap();
+    let first = (*store.0.deadline.borrow()).unwrap();
+    store
+        .fetch_progress_at(PEER, token, NodeId(1), 0, 1, first - 1)
+        .unwrap();
+    let last = first - 1 + crate::model::NO_PROGRESS_MS;
+    store
+        .fetch_progress_at(PEER, token, NodeId(1), 0, 1, first + 1)
+        .unwrap();
+    // This is the same transition the actor makes when it disables the watch.
+    store.observe_clipboard(None).unwrap();
+    assert!(!path.exists());
+    assert!(!store.has_clipboard_cache());
+    assert_eq!(*store.0.deadline.borrow(), Some(last));
+    store.check_clipboard(|| panic!("paused clipboard probe")).unwrap();
+    let mut state = store.0.state.lock().unwrap();
+    store.expire_locked(&mut state, first).unwrap();
+    assert_eq!(state.session.grants.len(), 1);
+    let drop_path = state.session.grants[0].snapshots[0].path(&store.0.path);
+    assert!(drop_path.exists());
+    store.expire_locked(&mut state, last).unwrap();
+    assert!(!drop_path.exists());
+    assert!(state.session.grants.is_empty());
+    assert!(state.session.progress.is_empty());
+    assert!(store.0.deadline.borrow().is_none());
+    assert!(!store.0.path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_node_cannot_follow_a_replaced_parent_link_or_dotdot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("body"), b"body").unwrap();
+    let source = Local::new(vec![(NodeId(1), root)]).unwrap();
+    let store = SourceGrants::load(dir.path(), [(PEER, [1; 32])]).unwrap();
+    let token = store.issue(PEER, source.as_ref(), &[NodeId(1)]).unwrap();
+    let files = store.open(PEER, token).unwrap();
+    let folder = files.list(NodeId(1), None).unwrap().entries[0].id;
+    let file = files.list(folder, None).unwrap().entries[0].id;
+    let entry = files.select(file).unwrap();
+    let mut reader = files.open(file, entry.version, 0).unwrap();
+    let outside = dir.path().join("outside");
+    fs::rename(&sub, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &sub).unwrap();
+    assert!(files.select(file).is_err());
+    assert!(reader.read(&mut [0]).is_err());
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&store.0.path).unwrap()).unwrap();
+    value["grants"][0]["nodes"][folder.0.to_string()]["location"]["path"] = "../outside".into();
+    fs::write(&store.0.path, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(SourceGrants::load(dir.path(), [(PEER, [1; 32])]).is_err());
+}
+
+#[test]
+fn listing_at_capacity_evicts_whole_grants_and_rolls_back_an_oversize_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("tree");
+    fs::create_dir(&root).unwrap();
+    for i in 0..30 {
+        File::create(root.join(format!("child-{i}"))).unwrap();
+    }
+    let source = Local::new(vec![(NodeId(1), root)]).unwrap();
+    let mut store = SourceGrants::load(&dir.path().join("journal"), [(PEER, [1; 32])]).unwrap();
+    let issue = |store: &SourceGrants| store.issue(PEER, source.as_ref(), &[NodeId(1)]).unwrap();
+    let first = issue(&store);
+    // Measure a listing of the same directory on this filesystem. Bookmark
+    // lengths vary with volume and path, so use the actual encoded size.
+    store.open(PEER, first).unwrap().list(NodeId(1), None).unwrap();
+    let listing = fs::metadata(&store.0.path).unwrap().len();
+    let second = issue(&store);
+    let last = issue(&store);
+    let capacity = fs::metadata(&store.0.path).unwrap().len();
+    Arc::get_mut(&mut store.0).unwrap().limit = capacity;
+    let files = store.open(PEER, last).unwrap();
+    assert_eq!(files.list(NodeId(1), None).unwrap().entries.len(), 30);
+    assert!(store.open(PEER, first).is_err());
+    assert!(store.open(PEER, second).is_ok());
+    drop(files);
+    let before = fs::read(&store.0.path).unwrap();
+    Arc::get_mut(&mut store.0).unwrap().limit = listing / 2;
+    let files = store.open(PEER, second).unwrap();
+    assert_eq!(
+        super::super::reason(&files.list(NodeId(1), None).unwrap_err()),
+        Unavailable::LimitExceeded
+    );
+    assert_eq!(fs::read(&store.0.path).unwrap(), before);
+    assert!(store.open(PEER, last).is_ok());
+}
+
+#[tokio::test]
+async fn one_shot_timer_wakes_from_idle_and_disarms_after_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data");
+    fs::write(&file, b"data").unwrap();
+    let source = OneShot(Local::new(vec![(NodeId(1), file)]).unwrap());
+    let store = SourceGrants::load(&dir.path().join("grants"), [(PEER, [1; 32])]).unwrap();
+    let worker = store.clone();
+    let task = tokio::spawn(async move { worker.run_expiry().await });
+    tokio::task::yield_now().await;
+    let token = store.issue(PEER, &source, &[NodeId(1)]).unwrap();
+    let mut deadlines = store.0.deadline.subscribe();
+    {
+        let mut state = store.0.state.lock().unwrap();
+        state.session.grants[0].snapshots[0].deadline_ms = store.now_ms();
+        store.schedule(&state.session);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), deadlines.wait_for(Option::is_none))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        super::super::reason(&store.open(PEER, token).err().unwrap()),
+        Unavailable::NoSuchItem
+    );
+    task.abort();
+}
+#[test]
+fn text_and_idle_never_replace_copy_or_sweep_the_file_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source");
+    fs::write(&path, b"text").unwrap();
+    let source = Local::new(vec![(NodeId(1), path)]).unwrap();
+    let store = SourceGrants::load(&dir.path().join("journal"), [(PEER, [1; 32])]).unwrap();
+    store.issue(PEER, source.as_ref(), &[NodeId(1)]).unwrap();
+    let before = store.0.state.lock().unwrap().journal.grants.as_ptr();
+    // Any atomic write, even of identical bytes, recreates this file.
+    fs::rename(&store.0.path, dir.path().join("saved")).unwrap();
+    let orphan = dir
+        .path()
+        .join("journal")
+        .join(fulfilled::DIRECTORY)
+        .join("a".repeat(32));
+    fs::create_dir_all(&orphan).unwrap();
+    let mut offer = crate::content::tests::fixture().inventory().id;
+    for seq in 1..=100 {
+        offer.clip.seq = seq;
+        store.observe_clipboard(Some((offer, Some([seq as u8; 32])))).unwrap();
+        store.check_clipboard(|| panic!("idle clipboard probe")).unwrap();
+        assert_eq!(store.0.state.lock().unwrap().journal.grants.as_ptr(), before);
+        assert!(orphan.exists());
+        assert!(!store.0.path.exists());
+    }
+    store
+        .reconcile_members([(PEER, [1; 32]), (DeviceId([2; 32]), [2; 32])])
+        .unwrap();
+    assert!(!store.0.path.exists());
+    assert!(store.0.deadline.borrow().is_none());
+}
+
+#[test]
+fn loading_touching_and_retiring_snapshots_leave_an_unchanged_journal_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("real");
+    fs::write(&path, b"content").unwrap();
+    let source = Local::new(vec![(NodeId(1), path)]).unwrap();
+    let journal = dir.path().join("journal");
+    let members = [(PEER, [1; 32])];
+    let store = SourceGrants::load(&journal, members).unwrap();
+    let token = store.issue(PEER, source.as_ref(), &[NodeId(1)]).unwrap();
+    store.issue(PEER, source.as_ref(), &[NodeId(1)]).unwrap();
+    let saved = local::inspect(&store.0.path).unwrap();
+    drop(store);
+    let store = SourceGrants::load(&journal, members).unwrap();
+    let files = store.open(PEER, token).unwrap();
+    files.select(NodeId(1)).unwrap();
+    let offer = crate::content::tests::fixture().inventory().id;
+    store.observe_clipboard(Some((offer, Some([7; 32])))).unwrap();
+    let temporary = OneShot(source);
+    for sent in [true, false] {
+        let token = store
+            .issue_for(PEER, Some(offer), &temporary, &[NodeId(1)], Demand::Clipboard)
+            .unwrap();
+        store.fetch_progress(PEER, token, NodeId(1), 0, 1).unwrap();
+        if sent {
+            store.sent(PEER, token, NodeId(1)).unwrap();
+        } else {
+            store.abandon(PEER, token).unwrap();
+        }
+    }
+    store.check_clipboard(|| Ok([8; 32])).unwrap();
+    assert!(store.0.state.lock().unwrap().session.clipboard.is_none());
+    assert!(local::inspect(&store.0.path).unwrap() == saved);
+}
+
+#[test]
+fn cancellation_frees_the_tree_but_unlinks_only_after_the_last_handle_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tree");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("body"), b"body").unwrap();
+    let source = OneShot(Local::new(vec![(NodeId(1), path)]).unwrap());
+    let store = SourceGrants::load(&dir.path().join("journal"), [(PEER, [1; 32])]).unwrap();
+    let token = store.issue(PEER, &source, &[NodeId(1)]).unwrap();
+    let snapshot = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
+    let files = store.open(PEER, token).unwrap();
+    let child = files.list(NodeId(1), None).unwrap().entries.remove(0);
+    store.sent(PEER, token, NodeId(1)).unwrap();
+    let first = files.open(child.id, child.version, 0).unwrap();
+    let mut second = files.open(child.id, child.version, 0).unwrap();
+    store.abandon(PEER, token).unwrap();
+    {
+        let state = store.0.state.lock().unwrap();
+        assert!(state.session.grants.is_empty());
+        assert!(state.session.sent.is_empty());
+        assert!(state.session.progress.is_empty());
+    }
+    drop(first);
+    assert!(snapshot.exists());
+    assert!(second.read(&mut [0]).is_err());
+    drop(second);
+    assert!(!snapshot.exists());
+    let state = store.0.state.lock().unwrap();
+    assert!(state.session.readers.is_empty());
+    assert!(state.session.removals.is_empty());
 }

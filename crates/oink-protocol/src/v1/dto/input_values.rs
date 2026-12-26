@@ -13,7 +13,7 @@ open_enum!(GestureKind {DockSwipe=0,Magnify=1,Rotate=2,SmartMagnify=3});
 open_enum!(GesturePhase {Began=0,Changed=1,Ended=2,Cancelled=3});
 open_enum!(SwipeAxis {Horizontal=0,Vertical=1,Pinch=2});
 hot_map!(DockSwipe,no_validation,{
-    1=>axis:SwipeAxis=required;2=>phase:GesturePhase=required;3=>progress:f64=required;4=>velocity:f64=required;
+    1=>axis:SwipeAxis=required;2=>phase:GesturePhase=required;3=>progress:f64=required;4=>velocity:f64=required;5=>inverted:Option<bool>=optional;
 });
 hot_map!(Magnify,no_validation,{1=>phase:GesturePhase=required;2=>amount:f64=required;});
 hot_map!(Rotate,no_validation,{1=>phase:GesturePhase=required;2=>degrees:f64=required;});

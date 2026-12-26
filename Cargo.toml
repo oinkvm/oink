@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/tao-0.37.1"]
 members = [
     "crates/oink-foundation",
     "crates/oink-input",
@@ -21,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 rust-version = "1.99.0"
 license = "GPL-3.0-only"
@@ -68,3 +69,7 @@ undocumented_unsafe_blocks = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Tauri 2.12 requires tao 0.37. Remove with the upgrade to tao >=0.38.
+[patch.crates-io]
+tao = { path = "vendor/tao-0.37.1" }

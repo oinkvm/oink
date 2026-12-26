@@ -5,6 +5,7 @@ fn main() {
             .file("native/permissions.m")
             .file("native/local-update.m")
             .file("native/startup-alert.m")
+            .file("native/computer-name.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .flag("-mmacosx-version-min=14.2")
@@ -12,8 +13,10 @@ fn main() {
             .compile("oink_permissions");
         println!("cargo:rerun-if-changed=native/local-update.m");
         println!("cargo:rerun-if-changed=native/startup-alert.m");
+        println!("cargo:rerun-if-changed=native/computer-name.m");
         println!("cargo:rustc-link-lib=framework=Security");
         println!("cargo:rustc-link-lib=framework=Network");
+        println!("cargo:rustc-link-lib=framework=SystemConfiguration");
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
     println!("cargo:rerun-if-env-changed=OINK_RELEASE_BUILD");

@@ -704,6 +704,7 @@ mod tests {
             phase,
             progress,
             velocity: 0.0,
+            inverted: None,
         }
     }
 

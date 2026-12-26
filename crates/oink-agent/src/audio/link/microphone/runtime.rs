@@ -47,6 +47,7 @@ pub(super) struct Runtime {
     revision: Option<u64>,
     service: Option<u64>,
     discovered: bool,
+    inputs_unknown: bool,
     inputs: Vec<mic::InputDevice>,
     candidates: Vec<mic::InputCandidate>,
     default_inputs: mic::DefaultInputHistory,
@@ -62,6 +63,23 @@ pub(super) struct Runtime {
     published: Option<(dto::MicrophoneObservation, Option<dto::AudioExitClaim>)>,
 }
 impl Runtime {
+    fn accept_inputs(
+        &mut self,
+        inputs: Result<(Vec<mic::InputCandidate>, Option<mic::InputDevice>), String>,
+        current_revision: bool,
+    ) {
+        self.inputs_unknown = true;
+        match inputs {
+            Ok((candidates, current)) if current_revision => {
+                self.inputs_unknown = false;
+                self.candidates = candidates;
+                self.inputs = self.candidates.iter().map(|c| c.input.clone()).collect();
+                self.default_inputs.observe(current, &self.candidates);
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "microphone input discovery failed"),
+        }
+    }
     pub(super) fn selectable_inputs(&self) -> Vec<mic::InputDevice> {
         self.candidates
             .iter()
@@ -291,22 +309,20 @@ impl Runtime {
         let previous_default = self.default_inputs.current.as_ref().map(|i| i.id.clone());
         let devices_changed = !self.discovered || revision != self.revision;
         if devices_changed {
-            self.candidates = mic::input_candidates().unwrap_or_default();
-            self.inputs = self.candidates.iter().map(|c| c.input.clone()).collect();
-            match mic::default_input() {
-                Ok(current) => self.default_inputs.observe(current, &self.candidates),
-                Err(error) => {
-                    self.default_inputs.observe(None, &self.candidates);
-                    tracing::warn!(%error, "microphone default input inspection failed");
-                }
+            // Mac inputs and outputs share one HAL snapshot. An unreadable
+            // snapshot proves neither removal nor a default-input change.
+            let inputs = mic::input_candidates().and_then(|c| mic::default_input().map(|d| (c, d)));
+            self.accept_inputs(inputs, owner.platform.device_revision() == revision);
+            #[cfg(target_os = "macos")]
+            if let Ok(output) = mic::virtual_output() {
+                self.update_output(
+                    owner,
+                    match output {
+                        mic::VirtualOutput::Ready { render_id, .. } => Some(render_id),
+                        _ => None,
+                    },
+                );
             }
-            #[cfg(target_os = "macos")]
-            let output = match mic::virtual_output() {
-                Ok(mic::VirtualOutput::Ready { render_id, .. }) => Some(render_id),
-                _ => None,
-            };
-            #[cfg(target_os = "macos")]
-            self.update_output(owner, output);
             self.revision = revision;
             self.discovered = true;
         }
@@ -350,10 +366,11 @@ impl Runtime {
             mic::Permission::Granted | mic::Permission::SystemControlled
         );
         let local_claim = resolution.stamp().filter(|stamp| stamp.owner == owner.links.id());
-        let selected_missing = self
-            .selected
-            .as_ref()
-            .is_some_and(|id| !self.inputs.iter().any(|i| &i.id == id));
+        let selected_missing = !self.inputs_unknown
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|id| !self.inputs.iter().any(|i| &i.id == id));
         if selected_missing && let Some(capture) = &mut self.capture {
             capture.stop_after_device_invalidation();
         }
@@ -363,7 +380,7 @@ impl Runtime {
             || selected_missing
             || (devices_changed && local_claim.is_some() && self.selected.is_none())
             || (settings.input.is_none() && default_changed)
-            || (local_claim.is_some() && self.selected.is_none() && self.fault.is_none())
+            || (!self.inputs_unknown && local_claim.is_some() && self.selected.is_none() && self.fault.is_none())
         {
             // Follow-default means observing actual default-input changes, not
             // freezing the first UID forever. Explicit selections stay pinned.
@@ -371,7 +388,7 @@ impl Runtime {
             self.fault = None;
             self.selected_claim = local_claim;
             self.selected = None;
-            if local_claim.is_some() {
+            if local_claim.is_some() && !self.inputs_unknown {
                 self.select_input(settings.input.as_deref(), permitted, now, mic::switch_default_input);
             }
         }
@@ -392,6 +409,7 @@ impl Runtime {
             owner.streams.report_closed_source(Kind::Microphone, burst, now);
         }
         if gate == Gate::Open
+            && !self.inputs_unknown
             && self.capture.is_none()
             && self.fault.is_none()
             && let Some(input) = &self.selected
@@ -406,23 +424,24 @@ impl Runtime {
                 self.publish(owner);
                 return;
             }
-            let result = oink_audio::source::channel(StreamFormat::Opus5ms.config(), settings.volume_percent, false)
-                .and_then(|(encoder, encoded)| {
-                    encoded.continue_after(self.burst);
-                    encoded.set_muted(settings.muted);
-                    let writer =
-                        ForwardTable::source_writer_kind(owner.streams.microphone_table(), now, Kind::Microphone);
-                    let links = owner.links.clone();
-                    encoded.set_packet_writer(Arc::new(move |packet| {
-                        let accepted = writer(packet);
-                        if accepted && !packet.silent && !packet.sleep {
-                            links.audio_activity();
-                        }
-                        accepted
-                    }));
-                    let capture = mic::Capture::start(input, permit, encoder)?;
-                    Ok((capture, encoded))
-                });
+            let result =
+                oink_audio::source::microphone_channel(StreamFormat::Opus5ms.config(), settings.volume_percent)
+                    .and_then(|(encoder, encoded)| {
+                        encoded.continue_after(self.burst);
+                        encoded.set_muted(settings.muted);
+                        let writer =
+                            ForwardTable::source_writer_kind(owner.streams.microphone_table(), now, Kind::Microphone);
+                        let links = owner.links.clone();
+                        encoded.set_packet_writer(Arc::new(move |packet| {
+                            let accepted = writer(packet);
+                            if accepted && !packet.silent && !packet.sleep {
+                                links.audio_activity();
+                            }
+                            accepted
+                        }));
+                        let capture = mic::Capture::start(input, permit, encoder)?;
+                        Ok((capture, encoded))
+                    });
             match result {
                 Ok((capture, encoded)) => {
                     self.capture_watchdog.opened(now.max(Instant::now()));
@@ -447,12 +466,10 @@ impl Runtime {
                 self.healthy();
             }
         }
-        if let Some(encoded) = &mut self.encoded {
+        if let Some(encoded) = &self.encoded {
             owner.streams.report_media(Kind::Microphone, encoded, now);
             encoded.set_percent(settings.volume_percent);
             encoded.set_muted(settings.muted);
-            while encoded.observation().is_some() {}
-            let _ = encoded.levels();
         }
         let remote = resolution
             .owner()
@@ -616,7 +633,7 @@ impl Runtime {
                     .and_then(|mut playback| {
                         playback.set_output_quality_counters(self.output_quality.clone());
                         let port = playback
-                            .realtime_source(StreamFormat::Opus5ms.config())?
+                            .realtime_source(StreamFormat::Opus5ms.config(), Kind::Microphone)?
                             .ok_or("realtime microphone receiver unavailable")?;
                         let reader = Arc::new(MediaReader::new_kind(
                             table.clone(),
@@ -911,6 +928,31 @@ impl Runtime {
 mod health_tests {
     use super::*;
     #[test]
+    fn failed_or_superseded_enumeration_cannot_remove_the_selected_mic() {
+        let mut runtime = Runtime::default();
+        let input = mic::InputDevice {
+            id: "synthetic-input".into(),
+            name: "Test".into(),
+        };
+        let candidate = mic::InputCandidate {
+            input: input.clone(),
+            physical: true,
+            built_in: false,
+            forwarding_loopback: false,
+        };
+        runtime.accept_inputs(Ok((vec![candidate], Some(input.clone()))), true);
+        runtime.selected = Some(input.id.clone());
+        runtime.accept_inputs(Err("device query failed".into()), true);
+        runtime.accept_inputs(Ok((vec![], None)), false);
+        assert!(runtime.inputs_unknown);
+        assert_eq!(runtime.selectable_inputs()[0].id, input.id);
+        assert_eq!(runtime.default_inputs.current.as_ref().unwrap().id, input.id);
+        runtime.accept_inputs(Ok((vec![], None)), true);
+        assert!(!runtime.inputs_unknown);
+        assert!(runtime.inputs.is_empty());
+    }
+
+    #[test]
     fn loopback_default_is_an_input_selection_fault_before_capture_opens() {
         let mut runtime = Runtime {
             selected: Some(format!("coreaudio:{}", mic::MAC_INPUT_UID)),
@@ -1062,7 +1104,7 @@ mod health_tests {
         };
         // Stands in for a successful open in tick(): Capture itself needs hardware.
         let open = |runtime: &mut Runtime| {
-            let (_, encoded) = oink_audio::source::channel(StreamFormat::Opus5ms.config(), 100, false).unwrap();
+            let (_, encoded) = oink_audio::source::microphone_channel(StreamFormat::Opus5ms.config(), 100).unwrap();
             encoded.continue_after(runtime.burst);
             let burst = encoded.burst();
             runtime.encoded = Some(encoded);

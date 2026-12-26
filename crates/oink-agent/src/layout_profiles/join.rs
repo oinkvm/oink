@@ -27,6 +27,10 @@ pub(super) struct Join {
     pub source_members: std::collections::BTreeSet<DeviceKey>,
     #[serde(default)]
     pub target_members: std::collections::BTreeSet<DeviceKey>,
+    // The acceptor can receive the source catalog long after the merge.
+    // Sample origins from the committed projection, never from later edits.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub projected_origins: std::collections::BTreeMap<DeviceKey, oink_foundation::Point>,
 }
 fn failure(e: impl std::fmt::Display) -> ProfileError {
     ProfileError::new(ErrorCode::PersistenceFailed, format!("Profile join: {e}"))
@@ -135,7 +139,12 @@ pub(super) fn awaiting_catalog(root: &Path, group: GroupKey) -> Result<Option<Ca
     Err(failure("cyclic retained catalog handoff"))
 }
 impl Node {
-    pub(crate) fn prepare_profile_join(&self, intent: &dto::MergeIntent, target_base: &dto::GroupState) -> Result<()> {
+    pub(crate) fn prepare_profile_join(
+        &self,
+        intent: &dto::MergeIntent,
+        target_base: &dto::GroupState,
+        projected: &dto::GroupState,
+    ) -> Result<()> {
         let id = intent
             .merge_id()
             .map_err(wire::invalid)?
@@ -199,6 +208,11 @@ impl Node {
                 acceptor,
                 joining_member,
                 catalog,
+                projected_origins: if acceptor.0 == self.id() {
+                    wire::projected_origins(projected).map_err(wire::invalid)?
+                } else {
+                    Default::default()
+                },
                 source_members: intent
                     .members()
                     .map_err(wire::invalid)?
@@ -229,17 +243,19 @@ impl Node {
 
     pub(super) fn pending_profile_joins(&self, peer: oink_foundation::DeviceId) -> Result<Vec<Join>> {
         let group = self.group_id().ok_or_else(|| failure("group unavailable"))?.into();
-        let current = lock(&self.inner.profiles.data).catalog.clone();
         let mut pending = Vec::new();
         let mut cached = lock(&self.inner.profiles.joins);
         for join in cached.load(&self.inner.data_dir, group)? {
             if join.initiator.0 != self.id() || join.acceptor.0 != peer || join.catalog.is_none() {
                 continue;
             }
-            if current
+            // Only outstanding bindings need a lookup. Release the catalog
+            // before persisting a completion or copying the pending payload.
+            let completed = lock(&self.inner.profiles.data)
+                .catalog
                 .as_ref()
-                .is_some_and(|c| c.group == group && c.completed_joins.contains_key(&join.id))
-            {
+                .is_some_and(|c| c.group == group && c.completed_joins.contains_key(&join.id));
+            if completed {
                 let mut completed = join.clone();
                 completed.catalog = None;
                 save(&self.inner.data_dir, &completed)?;
@@ -286,6 +302,7 @@ mod tests {
             catalog: None,
             source_members: Default::default(),
             target_members: Default::default(),
+            projected_origins: Default::default(),
         };
         let mut raw = serde_json::to_value(&old).unwrap();
         raw.as_object_mut().unwrap().remove("source_members");
@@ -297,5 +314,6 @@ mod tests {
         assert!(joins[0].catalog.is_none());
         assert!(joins[0].source_members.is_empty());
         assert!(joins[0].target_members.is_empty());
+        assert!(joins[0].projected_origins.is_empty());
     }
 }

@@ -4,11 +4,12 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use oink_display::projection::Projection;
+use oink_display::projection::{BlockedSpan, Projection};
 use oink_foundation::Rect;
 
 use crate::raster::{Canvas, Color, over};
 mod annotation;
+mod blocked;
 use crate::text::{self, Pen, TextRaster};
 use annotation::raster;
 
@@ -33,9 +34,19 @@ pub struct NamedProjection {
     pub screen: Rect,
 }
 
+/// The red stretches along one local screen's edges, shown while the corner block is adjusted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockedEdges {
+    pub spans: Vec<BlockedSpan>,
+    pub pixels_per_unit: f64,
+    /// Complete physical monitor bounds in native desktop coordinates.
+    pub screen: Rect,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     pub projections: Vec<NamedProjection>,
+    pub blocked: Vec<BlockedEdges>,
     /// Accent resolved by the rendering device, including its effective appearance.
     pub accent: [u8; 3],
 }
@@ -70,7 +81,8 @@ impl ProjectionOverlay {
     }
 
     pub fn update(&self, view: View) {
-        self.health.intent(u64::from(!view.projections.is_empty()));
+        self.health
+            .intent(u64::from(!view.projections.is_empty() || !view.blocked.is_empty()));
         let (state, cv) = &*self.shared;
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         state.view = Some(view);
@@ -161,7 +173,7 @@ fn render_thread(shared: Arc<(Mutex<State>, Condvar)>, health: Arc<crate::diagno
             && last_view.as_ref() != Some(&view)
         {
             let mut next_cache = Vec::new();
-            let next: Vec<_> = view
+            let mut next: Vec<_> = view
                 .projections
                 .iter()
                 .filter_map(|p| {
@@ -176,7 +188,9 @@ fn render_thread(shared: Arc<(Mutex<State>, Condvar)>, health: Arc<crate::diagno
                     Some(frame)
                 })
                 .collect();
-            let counts = (view.projections.len(), next.len());
+            next.extend(view.blocked.iter().flat_map(blocked::raster));
+            let bands = view.blocked.iter().map(|b| b.spans.len()).sum::<usize>();
+            let counts = (view.projections.len() + bands, next.len());
             if reported_frames != Some(counts) {
                 tracing::info!(requested = counts.0, frames = counts.1, "projection render visibility");
                 reported_frames = Some(counts);

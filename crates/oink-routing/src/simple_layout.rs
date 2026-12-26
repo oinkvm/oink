@@ -72,6 +72,7 @@ pub struct SimpleLayout {
     pub bridge_reach: f64,
     /// 吸附：传送门端点离本边端点不到这么远（plane）时延伸到端点。
     pub portal_snap: f64,
+    pub crossing_resistance: oink_display::layout::CrossingResistance,
 }
 
 impl Default for SimpleLayout {
@@ -82,6 +83,7 @@ impl Default for SimpleLayout {
             maximum_gap: 60.0 / 686.0,
             bridge_reach: 40.0 / 686.0,
             portal_snap: 8.0 / 686.0,
+            crossing_resistance: Default::default(),
         }
     }
 }
@@ -255,6 +257,9 @@ impl LayoutQuery for SimpleLayout {
 
     fn contains_device(&self, device: DeviceId) -> bool {
         self.screens.iter().any(|s| s.id.device == device)
+    }
+    fn crossing_resistance(&self) -> oink_display::layout::CrossingResistance {
+        self.crossing_resistance
     }
     fn to_plane(&self, pos: &ScreenPos) -> Option<Point> {
         self.find(&pos.screen)

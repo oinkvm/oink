@@ -151,6 +151,11 @@ pub trait Namespace: Send + Sync + 'static {
     fn real_clipboard_files(&self) -> bool {
         false
     }
+    /// Paste as File checks the whole selection before creating any output.
+    /// Remote and virtual roots have no local source directory to recurse into.
+    fn contains_local_destination(&self, _directory: &std::path::Path) -> io::Result<bool> {
+        Ok(false)
+    }
     fn retain_files(&self, _retention: super::transfer::FileRetention) {}
     fn roots(&self) -> Vec<FileNode>;
     fn list(&self, node: NodeId, cursor: Option<DirectoryCursor>) -> io::Result<DirectoryPage>;
@@ -160,6 +165,11 @@ pub trait Namespace: Send + Sync + 'static {
     /// Every reader checks the selected version, including after the last byte.
     /// Offset is a verified block boundary owned by the target's cache.
     fn open(&self, node: NodeId, version: u64, offset: u64) -> io::Result<FileReader>;
+    /// Start at zero after select on this namespace. The selected metadata
+    /// can size a request, but the source must still enforce its version.
+    fn open_selected(&self, entry: &FileNode) -> io::Result<FileReader> {
+        self.open(entry.id, entry.version, 0)
+    }
     fn cancel(&self) {}
     fn preparing(&self) {}
     fn in_use(&self) -> bool {
@@ -391,17 +401,28 @@ pub(crate) fn page(
     entries: &[FileNode],
     cursor: Option<DirectoryCursor>,
 ) -> io::Result<DirectoryPage> {
+    page_from(directory, version, entries.iter(), cursor)
+}
+
+/// Borrow ordered children, including non-contiguous nodes in a descriptor tree.
+pub(crate) fn page_from<'a>(
+    directory: NodeId,
+    version: u64,
+    entries: impl ExactSizeIterator<Item = &'a FileNode>,
+    cursor: Option<DirectoryCursor>,
+) -> io::Result<DirectoryPage> {
+    let count = entries.len();
     use crate::model::{DIRECTORY_PAGE_BYTES, DIRECTORY_PAGE_ENTRIES};
     if cursor.is_some_and(|c| c.version != version) {
         return Err(unavailable(Unavailable::Superseded));
     }
     let start = cursor.map_or(0, |c| c.offset as usize);
-    if start > entries.len() {
+    if start > count {
         return Err(unavailable(Unavailable::InvalidData));
     }
     let mut bytes = 64;
     let mut selected = Vec::new();
-    for entry in entries.iter().skip(start).take(DIRECTORY_PAGE_ENTRIES) {
+    for entry in entries.skip(start).take(DIRECTORY_PAGE_ENTRIES) {
         let length = crate::wire::node(entry)
             .and_then(|value| oink_protocol::v1::schema::WireDto::encode(&value, DIRECTORY_PAGE_BYTES))
             .map_err(|_| unavailable(Unavailable::InvalidData))?
@@ -417,7 +438,7 @@ pub(crate) fn page(
         directory,
         version,
         entries: selected,
-        next: (end < entries.len()).then_some(DirectoryCursor {
+        next: (end < count).then_some(DirectoryCursor {
             version,
             offset: end as u32,
         }),

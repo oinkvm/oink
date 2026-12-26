@@ -150,6 +150,16 @@ pub enum ControlMsg {
         scope: Option<FocusScope>,
         pointer_source: Option<DeviceId>,
     },
+    /// Current target generation, its ordered acknowledgement, and a single-use request.
+    LockFence {
+        epoch: u64,
+    },
+    LockAck {
+        epoch: u64,
+    },
+    SyncLock {
+        epoch: u64,
+    },
 }
 
 /// Bounded continuation. On the wire positions/direction are reference-plane offsets from

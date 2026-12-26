@@ -48,6 +48,95 @@ const SNAPSHOT: [&str; 5] = [
     "detached-screens.json",
 ];
 
+fn copy_snapshot(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for name in SNAPSHOT {
+        let from = source.join(name);
+        if from.exists() {
+            std::fs::copy(from, destination.join(name)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn prelogin_display_observation_does_not_fork_the_users_layout_version() {
+    common::watchdog::run(
+        module_path!(),
+        "prelogin_display_observation_does_not_fork_the_users_layout_version",
+        Some(4),
+        async {
+            let root = tempfile::tempdir().unwrap();
+            let a = Node::start_with_fake_platform(options(root.path(), "a", 0))
+                .await
+                .unwrap();
+            let b = Node::start_with_fake_platform(options(root.path(), "b", 0))
+                .await
+                .unwrap();
+            common::pair(&a, &b).await;
+            let device = b.id();
+            let port = b.links().unwrap().local_addr().port();
+            let config = a.link_config().unwrap();
+            // Seed the visibility record before exporting, so the old code's
+            // only next layout revision comes from observing the display.
+            b.link_config()
+                .unwrap()
+                .edit_layout(
+                    Box::new(move |layout| {
+                        for screen in layout.screens.iter_mut().filter(|screen| screen.id.device == device) {
+                            screen.device_visibility_known = true;
+                        }
+                    }),
+                    oink_protocol::v1::dto::LayoutSource::Manual,
+                )
+                .unwrap();
+            common::until("the user's display layout replicates", || {
+                let applied = config.applied();
+                applied.version == b.link_config().unwrap().applied().version
+                    && applied.layout.screens.iter().any(|screen| screen.id.device == device)
+            })
+            .await;
+            let before = config.applied();
+            b.shutdown().await;
+            drop(b);
+            copy_snapshot(&root.path().join("b"), &root.path().join("work"));
+
+            let mut login = options(root.path(), "work", port);
+            login.displays[0].key = "WinDisc".into();
+            login.displays[0].name = "Display 1".into();
+            let prelogin = Node::start_prelogin_with_fake_platform(login).await.unwrap();
+            common::active(&[&a, &prelogin]).await;
+            let prelogin_config = prelogin.link_config().unwrap();
+            assert_eq!(prelogin_config.local_displays().displays[0].key, "WinDisc");
+            common::until("the login desktop's current layout state replicates", || {
+                config.applied().version == prelogin_config.applied().version
+            })
+            .await;
+            assert_eq!(config.applied().version, before.version);
+            assert_eq!(config.applied().layout, before.layout);
+
+            prelogin.shutdown().await;
+            drop(prelogin);
+            let mut user = options(root.path(), "b", port);
+            user.displays[0].key = "physical".into();
+            let b = Node::start_with_fake_platform(user).await.unwrap();
+            assert_eq!(b.id(), device);
+            common::active(&[&a, &b]).await;
+            common::until("the signed-in user's new geometry replicates", || {
+                let applied = config.applied();
+                applied.version.counter().unwrap() > before.version.counter().unwrap()
+                    && applied
+                        .layout
+                        .screens
+                        .iter()
+                        .any(|screen| screen.id.device == device && screen.id.display == "physical")
+            })
+            .await;
+            b.shutdown().await;
+            a.shutdown().await;
+        },
+    );
+}
+
 #[test]
 fn a_prelogin_working_copy_rejoins_as_the_same_device_and_refuses_pairing() {
     common::watchdog::run(
@@ -71,13 +160,7 @@ fn a_prelogin_working_copy_rejoins_as_the_same_device_and_refuses_pairing() {
             b.shutdown().await;
             drop(b);
             let work = root.path().join("work");
-            std::fs::create_dir_all(&work).unwrap();
-            for name in SNAPSHOT {
-                let source = root.path().join("b").join(name);
-                if source.exists() {
-                    std::fs::copy(&source, work.join(name)).unwrap();
-                }
-            }
+            copy_snapshot(&root.path().join("b"), &work);
             let prelogin = Node::start_prelogin_with_fake_platform(options(root.path(), "work", port))
                 .await
                 .unwrap();

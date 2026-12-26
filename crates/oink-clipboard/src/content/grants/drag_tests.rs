@@ -166,10 +166,16 @@ fn recross(kind: Kind, cancel_previous: bool) {
             assert_eq!(bytes, b"promised image");
             store.sent(peer, token, selected.id).unwrap();
             let state = store.0.state.lock().unwrap();
-            for snapshot in state.journal.grants.iter().flat_map(|g| &g.snapshots) {
+            assert!(
+                state.session.grants.is_empty(),
+                "completed send retires old hover references too"
+            );
+            if !matches!(kind, Kind::RealFile) {
                 assert!(
-                    !snapshot.path(&store.0.path).exists(),
-                    "completed send releases old hover references too"
+                    fs::read_dir(dir.path().join(fulfilled::DIRECTORY))
+                        .unwrap()
+                        .next()
+                        .is_none()
                 );
             }
         } else if cancel_previous {
@@ -205,12 +211,12 @@ fn provisional_fulfilment_ends_with_source_but_committed_delivery_keeps_its_own_
         let token = store
             .issue_for(peer, Some(offer), &source, &[NodeId(1)], Demand::Hover(holder))
             .unwrap();
-        let snapshot = store.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&store.0.path);
+        let snapshot = store.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&store.0.path);
         store.open(peer, token).unwrap().cancel();
         {
             let mut state = store.0.state.lock().unwrap();
             // No amount of time spent hovering is a failed transfer.
-            state.journal.grants[0].snapshots[0].deadline_ms = 0;
+            state.session.grants[0].snapshots[0].deadline_ms = 0;
             store.expire_locked(&mut state, store.now_ms()).unwrap();
         }
         assert!(snapshot.exists());
@@ -234,7 +240,7 @@ fn provisional_fulfilment_ends_with_source_but_committed_delivery_keeps_its_own_
                     .state
                     .lock()
                     .unwrap()
-                    .journal
+                    .session
                     .grants
                     .iter()
                     .find(|g| g.token == token)
@@ -257,7 +263,7 @@ fn provisional_fulfilment_ends_with_source_but_committed_delivery_keeps_its_own_
             } else {
                 let mut state = store.0.state.lock().unwrap();
                 state
-                    .journal
+                    .session
                     .grants
                     .iter_mut()
                     .find(|g| g.token == token)
@@ -265,7 +271,6 @@ fn provisional_fulfilment_ends_with_source_but_committed_delivery_keeps_its_own_
                     .snapshots[0]
                     .deadline_ms = 0;
                 store.expire_locked(&mut state, store.now_ms()).unwrap();
-                fulfilled::collect(&store.0.path, &state.journal).unwrap();
             }
         }
         assert!(

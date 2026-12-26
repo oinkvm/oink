@@ -51,6 +51,8 @@ export const api = {
 
   setInputTransform: (device: T.DeviceKey, settings: T.InputTransform) => call<null>("set_input_transform", { device, settings }),
   overview: () => call<T.Overview>("overview"),
+  /** `null` follows the computer name. */
+  setDeviceName: (name: string | null) => call<null>("set_device_name", { name }),
   setLocalPaused: (requestId:string,paused:boolean) => call<import('./cards').DeviceControlReply>('set_local_paused',{requestId,paused}),
   setDevicePaused: (requestId:string,token:string,paused:boolean) => call<import('./cards').DeviceControlReply>('set_device_paused',{requestId,token,paused}),
   pauseAll: (requestId:string) => call<import('./cards').PauseAllAccepted>('pause_all',{requestId}),
@@ -64,6 +66,12 @@ export const api = {
     call<null>('preview_layout_projection', { gesture, placements, affected, ended, arrangement }),
   layout: () => call<T.Layout>("layout").then(requireLayout),
   setScreenRemoteGain: (screen: T.ScreenKey, gain: number) => call<null>("set_screen_remote_gain", { screen, gain }),
+  /** This device only; saved with the current layout. */
+  setCornerBlock: (percent: number) => call<null>('set_corner_block', { percent }),
+  /** Red stretches on this device's real screens; `null` hides them. */
+  previewCornerBlock: (percent: number | null) => call<null>('preview_corner_block', { percent }),
+  /** The whole group; saved with the current layout. */
+  setCrossingResistance: (level: T.CrossingResistance) => call<null>('set_crossing_resistance', { level }),
 
   wallpapers: (refresh: boolean) => call<T.ScreenWallpaper[]>("wallpapers", { refresh }),
 
@@ -119,14 +127,14 @@ export const api = {
 
 export const shell = {
   uninstall: (messages: {title:string;failure:string;done:string;processes:string;privacy:string;data:string;trash:string}) => transport.shell<void>('shell_uninstall', {messages}),
-  open: (view: 'main' | 'panel' | 'about' | 'quit') => transport.shell<void>('shell_open', { view }),
+  open: (view: 'main' | 'about' | 'quit') => transport.shell<void>('shell_open', { view }),
   close: () => transport.shell<void>('shell_close'),
+  mainCaption: (action: 'minimize' | 'toggle_maximize') => transport.shell<void>('shell_main_caption', { action }),
   ready: () => transport.shell<void>('shell_ready', { generation: (window as Window & { __OINK_WINDOW_GENERATION__?: number }).__OINK_WINDOW_GENERATION__ ?? 0 }),
-  titlebarCenter: () => transport.shell<number | null>('shell_titlebar_center'),
+  titlebarCenter: (touch: { width: number; top: number; bottom: number; blocked: number[][] } | null) =>
+    transport.shell<number | null>('shell_titlebar_center', { touch }),
   startTitleDrag: () => transport.shell<void>('shell_start_title_drag'),
   quit: () => transport.shell<void>('shell_quit'),
-  resizePanel: (width: number, height: number) => transport.shell<void>('shell_resize_panel', { width, height }),
-  showPanel: () => transport.shell<void>('shell_show_panel'),
   openUrl: (url: string) => transport.shell<void>('shell_open_url', { url }),
   attribution: (path: string) => transport.shell<string>('read_attribution', { path }),
   setLanguage: (language: import('../i18n').LanguageChoice) => transport.shell<void>('shell_set_language', {language}),

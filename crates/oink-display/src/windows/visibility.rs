@@ -1,7 +1,10 @@
 //! Session-only target removal and exact-mode reconnection.
-use super::arrangement::*;
+use super::{
+    arrangement::*,
+    modes::{Indices, ModeFormat},
+};
 use crate::{
-    DisplayError, DisplayInfo,
+    DisplayError, DisplayInfo, DisplayReconnections,
     arrangement::{NativeConfiguration, NativeOrigin, enabled_targets},
 };
 use serde::{Deserialize, Serialize};
@@ -9,11 +12,14 @@ use std::{collections::BTreeMap, path::Path};
 use windows::Win32::{
     Devices::Display::*,
     Foundation::{POINTL, RECTL},
+    Graphics::Gdi::DISPLAYCONFIG_PATH_ACTIVE,
 };
 
 // Stable values only: mode-array indices belong to one QueryDisplayConfig result.
 #[derive(Clone, Serialize, Deserialize)]
 struct Packet {
+    // Legacy packets recorded a capability bit here. Keep the field for
+    // compatibility. It never controls encoding or the fresh path's flags.
     virtual_mode: bool,
     // width, height, pixel format, x, y.
     source: [i64; 5],
@@ -27,33 +33,18 @@ struct Packet {
     refresh: [u32; 2],
     scanline: i32,
 }
-fn target_index(p: &DISPLAYCONFIG_PATH_INFO) -> u32 {
-    // SAFETY: both views of this initialized union are u32.
-    let v = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
-    if p.flags & windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 {
-        v >> 16
-    } else {
-        v
-    }
-}
-fn desktop_index(p: &DISPLAYCONFIG_PATH_INFO) -> Option<u32> {
-    // SAFETY: both views of this initialized union are u32.
-    let v = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
-    (p.flags & windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 && v & 0xffff != 0xffff)
-        .then_some(v & 0xffff)
-}
 fn invalid() -> DisplayError {
     crate::arrangement::ArrangementError::Changed.into()
 }
 impl Packet {
-    fn capture(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Result<Self, DisplayError> {
-        let source = modes.get(source_index(p) as usize).ok_or_else(invalid)?;
-        let target = modes.get(target_index(p) as usize).ok_or_else(invalid)?;
-        if source.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-            || target.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
-        {
-            return Err(invalid());
-        }
+    fn capture(
+        format: ModeFormat,
+        p: &DISPLAYCONFIG_PATH_INFO,
+        modes: &[DISPLAYCONFIG_MODE_INFO],
+    ) -> Result<Self, DisplayError> {
+        let indices = format.checked(p, modes)?;
+        let source = &modes[indices.source];
+        let target = &modes[indices.target];
         // SAFETY: tags checked before union access; signal's anonymous member is a u32 bitfield.
         let (s, t) = unsafe {
             (
@@ -62,36 +53,28 @@ impl Packet {
             )
         };
         let mut desktop_source = false;
-        let desktop = desktop_index(p)
-            .map(|idx| {
-                let m = modes.get(idx as usize).ok_or_else(invalid)?;
-                if m.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE {
-                    return Err(invalid());
-                }
-                desktop_source = m.id == p.sourceInfo.id && m.adapterId == p.sourceInfo.adapterId;
-                if !desktop_source && (m.id != p.targetInfo.id || m.adapterId != p.targetInfo.adapterId) {
-                    return Err(invalid());
-                }
-                // SAFETY: desktop-image tag was checked.
-                let d = unsafe { m.Anonymous.desktopImageInfo };
-                Ok([
-                    d.PathSourceSize.x,
-                    d.PathSourceSize.y,
-                    d.DesktopImageRegion.left,
-                    d.DesktopImageRegion.top,
-                    d.DesktopImageRegion.right,
-                    d.DesktopImageRegion.bottom,
-                    d.DesktopImageClip.left,
-                    d.DesktopImageClip.top,
-                    d.DesktopImageClip.right,
-                    d.DesktopImageClip.bottom,
-                ])
-            })
-            .transpose()?;
+        let desktop = indices.desktop.map(|idx| {
+            let m = &modes[idx];
+            desktop_source = m.id == p.sourceInfo.id && m.adapterId == p.sourceInfo.adapterId;
+            // SAFETY: desktop-image tag was checked.
+            let d = unsafe { m.Anonymous.desktopImageInfo };
+            [
+                d.PathSourceSize.x,
+                d.PathSourceSize.y,
+                d.DesktopImageRegion.left,
+                d.DesktopImageRegion.top,
+                d.DesktopImageRegion.right,
+                d.DesktopImageRegion.bottom,
+                d.DesktopImageClip.left,
+                d.DesktopImageClip.top,
+                d.DesktopImageClip.right,
+                d.DesktopImageClip.bottom,
+            ]
+        });
         // SAFETY: both signal-union representations are initialized u32 bitfields.
         let standard = unsafe { t.Anonymous.videoStandard };
         Ok(Self {
-            virtual_mode: p.flags & windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0,
+            virtual_mode: format == ModeFormat::Split,
             source: [
                 s.width.into(),
                 s.height.into(),
@@ -122,12 +105,23 @@ impl Packet {
     }
     fn append(
         &self,
+        format: ModeFormat,
         mut p: DISPLAYCONFIG_PATH_INFO,
         modes: &mut Vec<DISPLAYCONFIG_MODE_INFO>,
-    ) -> Result<DISPLAYCONFIG_PATH_INFO, DisplayError> {
-        let start = modes.len() as u32;
+    ) -> Result<(DISPLAYCONFIG_PATH_INFO, usize), DisplayError> {
+        if (!self.virtual_mode && self.desktop.is_some()) || (self.desktop.is_none() && self.desktop_source) {
+            return Err(error("inconsistent saved desktop image"));
+        }
+        if self.source[..2].iter().any(|&v| v <= 0 || u32::try_from(v).is_err())
+            || self.source[2..].iter().any(|&v| i32::try_from(v).is_err())
+            || self.signal[1..10].iter().any(|&v| u32::try_from(v).is_err())
+            || i32::try_from(self.signal[10]).is_err()
+        {
+            return Err(error("saved mode value out of range"));
+        }
+        let start = modes.len();
         if start > 1020 {
-            return Err(invalid());
+            return Err(error("restored mode table too large"));
         }
         let mut src = DISPLAYCONFIG_MODE_INFO {
             infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
@@ -183,14 +177,14 @@ impl Packet {
             let (a, b) = unsafe { (modes[index].Anonymous.sourceMode, src.Anonymous.sourceMode) };
             if a.width != b.width || a.height != b.height || a.pixelFormat != b.pixelFormat || a.position != b.position
             {
-                return Err(invalid());
+                return Err(error("inconsistent shared source mode"));
             }
-            index as u32
+            index
         } else {
             modes.push(src);
             start
         };
-        let target_index = modes.len() as u32;
+        let target_index = modes.len();
         modes.push(target);
         let desktop = if let Some(d) = self.desktop {
             let mut m = DISPLAYCONFIG_MODE_INFO {
@@ -222,25 +216,23 @@ impl Packet {
                     bottom: d[9],
                 },
             };
-            let index = modes.len() as u32;
+            let index = modes.len();
             modes.push(m);
-            index
+            Some(index)
         } else {
-            0xffff
+            None
         };
-        p.flags &= !windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
-        if self.virtual_mode {
-            p.flags |= windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
-            p.sourceInfo.Anonymous.modeInfoIdx = (source << 16) | 0xffff;
-            p.targetInfo.Anonymous.modeInfoIdx = (target_index << 16) | desktop;
-        } else {
-            if self.desktop.is_some() {
-                return Err(DisplayError::Unsupported);
-            }
-            p.sourceInfo.Anonymous.modeInfoIdx = source;
-            p.targetInfo.Anonymous.modeInfoIdx = target_index;
-        }
-        p.flags |= 1;
+        // Inactive paths may have partial or invalid indices. Replace both
+        // words and leave all capabilities from the current query untouched.
+        format.encode(
+            &mut p,
+            Indices {
+                source,
+                target: target_index,
+                desktop,
+            },
+        )?;
+        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
         p.targetInfo.rotation = DISPLAYCONFIG_ROTATION(self.rotation);
         p.targetInfo.scaling = DISPLAYCONFIG_SCALING(self.scaling);
         p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
@@ -248,18 +240,33 @@ impl Packet {
             Denominator: self.refresh[1],
         };
         p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING(self.scanline);
-        Ok(p)
+        format.checked(&p, modes)?;
+        Ok((p, source))
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
     released: bool,
+    #[serde(default)]
+    fallback: bool,
     native: crate::arrangement::NativeDisplay,
     info: Option<DisplayInfo>,
     source_adapter: (i32, u32),
     source_id: u32,
     packet: Packet,
+}
+impl Saved {
+    fn verify(&self, key: &str) -> Result<(), DisplayError> {
+        if key != self.native.key || self.info.as_ref().is_some_and(|info| info.key != key) {
+            return Err(error("saved monitor identity mismatch"));
+        }
+        let [width, height, _, x, y] = self.packet.source;
+        if self.native.bounds != oink_foundation::Rect::new(x as f64, y as f64, width as f64, height as f64) {
+            return Err(error("saved source geometry mismatch"));
+        }
+        Ok(())
+    }
 }
 type Store = BTreeMap<String, Saved>;
 fn path(root: &Path) -> std::path::PathBuf {
@@ -269,22 +276,39 @@ fn error(e: impl std::fmt::Display) -> DisplayError {
     DisplayError::Platform(format!("Windows disabled displays: {e}"))
 }
 fn load(root: &Path) -> Result<Store, DisplayError> {
-    use std::io::Read;
+    Ok(read_store(root).map_err(error)?.unwrap_or_default())
+}
+fn read_store(root: &Path) -> std::io::Result<Option<Store>> {
+    use std::io::{Error, ErrorKind, Read};
     let file = match std::fs::File::open(path(root)) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::new()),
-        Err(e) => return Err(error(e)),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    file.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(error)?;
+    file.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > 2 * 1024 * 1024 {
-        return Err(error("file too large"));
+        return Err(Error::new(ErrorKind::InvalidData, "file too large"));
     }
-    let store: Store = serde_json::from_slice(&bytes).map_err(error)?;
+    let store: Store = serde_json::from_slice(&bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
     if store.len() > 256 {
-        return Err(error("too many targets"));
+        return Err(Error::new(ErrorKind::InvalidData, "too many targets"));
     }
-    Ok(store)
+    Ok(Some(store))
+}
+pub(super) fn rebuild_at_startup(root: &Path) -> Result<(), DisplayError> {
+    let path = path(root);
+    match read_store(root) {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            oink_foundation::storage::preserve_invalid(&path, &e).map_err(error)?;
+        }
+        Err(e) => return Err(error(e)),
+    }
+    save(root, &Store::new())?;
+    tracing::info!(path = %path.display(), "rebuilt local state with defaults");
+    Ok(())
 }
 fn save(root: &Path, store: &Store) -> Result<(), DisplayError> {
     if store.len() > 256 {
@@ -293,9 +317,6 @@ fn save(root: &Path, store: &Store) -> Result<(), DisplayError> {
     std::fs::create_dir_all(root).map_err(error)?;
     oink_foundation::storage::atomic_write(&path(root), &serde_json::to_vec(store).map_err(error)?).map_err(error)
 }
-fn returned_keys<T>(store: &BTreeMap<String, T>, active: &[String]) -> Vec<String> {
-    store.keys().filter(|k| active.contains(k)).cloned().collect()
-}
 // A known successful release ends Oink's ownership, even if another actor has
 // since disabled that target again. Never reclaim an externally disabled path.
 fn reconcile_releases(store: &mut Store) -> bool {
@@ -303,16 +324,13 @@ fn reconcile_releases(store: &mut Store) -> bool {
     store.retain(|_, saved| !saved.released);
     count != store.len()
 }
-pub(super) fn returned(root: &Path) -> Result<Vec<String>, DisplayError> {
+pub(super) fn returned(root: &Path) -> Result<DisplayReconnections, DisplayError> {
     let mut store = load(root)?;
-    if store.is_empty() {
-        return Ok(Vec::new());
-    }
     if reconcile_releases(&mut store) {
         save(root, &store)?;
     }
     if store.is_empty() {
-        return Ok(Vec::new());
+        return Ok(DisplayReconnections::default());
     }
     let active = read()?
         .configuration
@@ -320,15 +338,38 @@ pub(super) fn returned(root: &Path) -> Result<Vec<String>, DisplayError> {
         .into_iter()
         .map(|d| d.key)
         .collect::<Vec<_>>();
-    let mut keys = returned_keys(&store, &active);
-    for key in keys.clone() {
+    classify_reconnections(root, &mut store, &active)
+}
+
+fn classify_reconnections(
+    root: &Path,
+    store: &mut Store,
+    active: &[String],
+) -> Result<DisplayReconnections, DisplayError> {
+    let owned = store.keys().cloned().collect::<Vec<_>>();
+    let mut fallback = store
+        .iter()
+        .filter(|(_, s)| s.fallback)
+        .map(|(k, _)| k.clone())
+        .collect::<Vec<_>>();
+    let mut result = DisplayReconnections::observe(active, &owned, &mut fallback);
+    let mut changed = false;
+    for (key, saved) in store.iter_mut() {
+        let temporary = fallback.contains(key);
+        changed |= saved.fallback != temporary;
+        saved.fallback = temporary;
+    }
+    if changed {
+        save(root, store)?;
+    }
+    for key in result.external.clone() {
         if let Some(leader) = store[&key].native.mirror_of.as_ref() {
-            keys.push(leader.clone());
+            result.external.push(leader.clone());
         }
     }
-    keys.sort();
-    keys.dedup();
-    Ok(keys)
+    result.external.sort();
+    result.external.dedup();
+    Ok(result)
 }
 pub(super) fn acknowledge(root: &Path, keys: &[String]) -> Result<(), DisplayError> {
     let mut store = load(root)?;
@@ -368,18 +409,44 @@ fn choose_path(
     if matching.is_empty() {
         return Ok(None);
     }
+    if matching.iter().any(|(_, p)| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0) {
+        return Err(error("saved target already active in available paths"));
+    }
+    let target = &matching[0].1.targetInfo;
+    if matching
+        .iter()
+        .any(|(_, p)| p.targetInfo.id != target.id || p.targetInfo.adapterId != target.adapterId)
+    {
+        return Err(error("ambiguous monitor identity in available paths"));
+    }
     matching
         .into_iter()
         .filter(|(_, p)| assigned.map_or_else(|| !reserved.contains(&source_id(p)), |source| source == source_id(p)))
         .min_by_key(|(_, p)| source_id(p) != preferred)
         .map(|(_, p)| Some(*p))
-        .ok_or(DisplayError::Unsupported)
+        .ok_or_else(|| error("no compatible free source for saved monitor"))
 }
 fn merge(snapshot: &mut Snapshot, store: &Store, available: &[DISPLAYCONFIG_PATH_INFO]) -> Result<(), DisplayError> {
+    if store.is_empty() {
+        return Ok(());
+    }
+    // A bad index in the active table must never become valid by appending
+    // a saved mode at that index.
+    for path in &snapshot.paths {
+        snapshot.format.checked(path, &snapshot.modes)?;
+    }
     let candidates = available
         .iter()
-        .filter_map(|p| target_name(p, available.len()).ok().map(|key| (key, *p)))
-        .collect::<Vec<_>>();
+        .map(|p| target_name(p, available.len()).map(|key| (key, *p)))
+        .collect::<Result<Vec<_>, _>>()?;
+    merge_candidates(snapshot, store, &candidates)
+}
+
+fn merge_candidates(
+    snapshot: &mut Snapshot,
+    store: &Store,
+    candidates: &[(String, DISPLAYCONFIG_PATH_INFO)],
+) -> Result<(), DisplayError> {
     let mut reserved = snapshot
         .paths
         .iter()
@@ -405,21 +472,16 @@ fn merge(snapshot: &mut Snapshot, store: &Store, available: &[DISPLAYCONFIG_PATH
         // unused source from this query's paths for the stable target key, and
         // reuse that choice only for followers that originally shared a source.
         let preferred = (saved.source_adapter.0, saved.source_adapter.1, saved.source_id);
-        let Some(path) = choose_path(
-            key,
-            preferred,
-            assigned.get(&preferred).copied(),
-            &reserved,
-            &candidates,
-        )?
-        else {
+        let Some(path) = choose_path(key, preferred, assigned.get(&preferred).copied(), &reserved, candidates)? else {
             continue;
         };
-        let rebuilt = saved.packet.append(path, &mut snapshot.modes)?;
+        saved.verify(key)?;
+        let (rebuilt, index) = saved.packet.append(snapshot.format, path, &mut snapshot.modes)?;
         let source = source_id(&rebuilt);
         assigned.insert(preferred, source);
         reserved.insert(source);
-        snapshot.sources.insert(key.clone(), source_index(&rebuilt) as usize);
+        snapshot.sources.insert(key.clone(), index);
+        snapshot.keys.push(key.clone());
         let mut native = saved.native.clone();
         native.primary = false;
         native.mode = format!(
@@ -483,6 +545,36 @@ fn visibility_plan(
     let changed = active != enabled.as_slice();
     (keys, changed)
 }
+// Windows can top-align the emergency display on wake. Preserve its previous
+// disabled position only when still valid, using the fresh CCD modes and paths.
+// Never move a retained active source or override an explicit origin edit.
+fn retain_fallback_origins(target: &mut NativeConfiguration, retained: &[String], store: &Store) {
+    if !store.values().any(|s| s.fallback) {
+        return;
+    }
+    let mut candidate = target.clone();
+    let mut changed = false;
+    for d in &mut candidate.displays {
+        let Some(saved) = store.get(&d.key) else { continue };
+        let old = saved.native.bounds;
+        if saved.fallback
+            && !retained.contains(&d.key)
+            && saved.native.mirror_of == d.mirror_of
+            && old.w == d.bounds.w
+            && old.h == d.bounds.h
+            && old != d.bounds
+        {
+            d.bounds = old;
+            changed = true;
+        }
+    }
+    if changed
+        && crate::arrangement::validate_rectangles(&candidate.sources().map(|d| d.bounds).collect::<Vec<_>>()).is_ok()
+    {
+        *target = candidate;
+    }
+}
+
 pub(super) fn apply(
     root: &Path,
     expected: &NativeConfiguration,
@@ -512,18 +604,18 @@ pub(super) fn apply(
     } else {
         expected.with_origins(origins)?
     };
+    // The user may explicitly unhide the temporary desktop while it is
+    // already active. Even a no-op transaction then ends our ownership.
+    let count = store.len();
+    store.retain(|key, saved| {
+        let leader = saved.native.mirror_of.as_ref().unwrap_or(key);
+        !(saved.fallback && active_keys.contains(leader) && disabled.iter().any(|(k, hidden)| k == leader && !hidden))
+    });
+    if count != store.len() {
+        save(root, &store)?;
+    }
     let enabled = enabled_targets(&active_keys, disabled);
     let (retained, membership_changed) = visibility_plan(&target, &active_keys, disabled);
-    let mut keep = Vec::new();
-    for (i, p) in current.paths.iter().enumerate() {
-        let key = target_name(p, current.paths.len())?;
-        if retained.contains(&key) {
-            keep.push(i);
-        }
-    }
-    if keep.is_empty() {
-        return Err(invalid());
-    }
     // Removing the primary requires a surviving source at the system origin.
     // Translate the whole logical desktop (including retained hidden geometry),
     // so later unhide uses the same layout coordinate system.
@@ -545,12 +637,14 @@ pub(super) fn apply(
     if !position_changed && !membership_changed {
         return Ok(current.configuration);
     }
+    if origins.is_empty() && membership_changed {
+        retain_fallback_origins(&mut target, &retained, &store);
+    }
     patch_sources(&mut current.modes, &current.sources, &target)?;
     let visible = super::enumerate::displays()?;
     let mut next = store.clone();
-    for (i, p) in current.paths.iter().enumerate() {
-        let key = target_name(p, current.paths.len())?;
-        if keep.contains(&i) {
+    for (p, key) in current.paths.iter().zip(&current.keys) {
+        if retained.contains(key) {
             // A reconnect record stays until the agent has durably enabled the
             // owner preference and acknowledged the active observation. Deleting
             // before APPLY loses the only mode on a crash; deleting immediately
@@ -560,28 +654,29 @@ pub(super) fn apply(
         let mut native = target
             .displays
             .iter()
-            .find(|d| d.key == key)
+            .find(|d| d.key == *key)
             .ok_or_else(invalid)?
             .clone();
         native.primary = false;
         let info = visible
             .iter()
-            .find(|d| d.key == key)
+            .find(|d| d.key == *key)
             .cloned()
-            .or_else(|| store.get(&key).and_then(|s| s.info.clone()));
+            .or_else(|| store.get(key).and_then(|s| s.info.clone()));
         next.insert(
-            key,
+            key.clone(),
             Saved {
                 released: false,
+                // Keep the marker through VALIDATE and any failed APPLY.
+                fallback: store.get(key).is_some_and(|saved| saved.fallback),
                 native,
                 info,
                 source_adapter: (p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart),
                 source_id: p.sourceInfo.id,
-                packet: Packet::capture(p, &current.modes)?,
+                packet: Packet::capture(current.format, p, &current.modes)?,
             },
         );
     }
-    let paths = keep.into_iter().map(|i| current.paths[i]).collect::<Vec<_>>();
     // Why this shape: CCD removal is omission from a complete supplied active
     // path set, not an inactive path with stale/invalid mode indices. Reconnect
     // uses freshly enumerated available target/source identities and rebased,
@@ -598,24 +693,28 @@ pub(super) fn apply(
     // intact; two extended sources passed hide/unhide, outside reactivation,
     // startup and exit/switch-off release, retaining mode and layout position.
     // Only packet tests cover removing a clone group beside another source.
-    set(&paths, &current.modes, VALIDATE)?;
-    save(root, &next)?;
-    set(&paths, &current.modes, APPLY)?;
+    current.submit(&retained, || save(root, &next))?;
     store = next;
     let mut observed = read()?;
-    let wanted = paths
-        .iter()
-        .map(|p| target_name(p, paths.len()))
-        .collect::<Result<Vec<_>, _>>()?;
-    if observed.configuration.displays.len() != wanted.len()
+    if observed.configuration.displays.len() != retained.len()
         || observed.configuration.displays.iter().any(|actual| {
-            !wanted.contains(&actual.key)
+            !retained.contains(&actual.key)
                 || !target.displays.iter().any(|desired| {
                     desired.key == actual.key && desired.mode == actual.mode && desired.bounds == actual.bounds
                 })
         })
     {
         return Err(invalid());
+    }
+    let mut cleared = false;
+    for (key, saved) in &mut store {
+        if saved.fallback && !retained.contains(key) {
+            saved.fallback = false;
+            cleared = true;
+        }
+    }
+    if cleared {
+        save(root, &store)?;
     }
     if !store.is_empty() {
         merge(&mut observed, &store, &available()?)?;
@@ -668,35 +767,53 @@ pub(super) fn release(root: &Path) -> Result<(), DisplayError> {
     returned(root)?;
     Ok(())
 }
-fn set(
-    paths: &[DISPLAYCONFIG_PATH_INFO],
-    modes: &[DISPLAYCONFIG_MODE_INFO],
-    flags: SET_DISPLAY_CONFIG_FLAGS,
-) -> Result<(), DisplayError> {
-    // SAFETY: complete initialized paths and mode arrays from a fresh query,
-    // with captured modes appended and every new index rebuilt in this packet.
-    let code = unsafe { SetDisplayConfig(Some(paths), Some(modes), flags) };
-    if code != 0 {
-        return Err(DisplayError::Platform(format!("SetDisplayConfig: {code}")));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_rebuilds_missing_and_damaged_disabled_display_records() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let path = path(root);
+        rebuild_at_startup(root).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        for damaged in [&b""[..], b"{", b"!!"] {
+            std::fs::write(&path, damaged).unwrap();
+            rebuild_at_startup(root).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+            let backups: Vec<_> = std::fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("windows-disabled-displays.json.invalid-")
+                })
+                .collect();
+            assert_eq!(backups.len(), 1);
+            assert_eq!(std::fs::read(backups[0].path()).unwrap(), damaged);
+        }
+    }
     #[test]
     fn saved_packet_roundtrip_rebases_indices_and_preserves_mode() {
         let path = test_path();
         let modes = test_modes();
-        let packet = Packet::capture(&path, &modes).unwrap();
+        let packet = Packet::capture(ModeFormat::Split, &path, &modes).unwrap();
         let bytes = serde_json::to_vec(&packet).unwrap();
         let packet: Packet = serde_json::from_slice(&bytes).unwrap();
         let mut output = vec![DISPLAYCONFIG_MODE_INFO::default(); 9];
-        let rebuilt = packet.append(path, &mut output).unwrap();
-        assert_eq!(source_index(&rebuilt), 9);
-        assert_eq!(target_index(&rebuilt), 10);
-        assert_eq!(desktop_index(&rebuilt), Some(11));
+        let (rebuilt, index) = packet.append(ModeFormat::Split, path, &mut output).unwrap();
+        assert_eq!(index, 9);
+        assert_eq!(
+            ModeFormat::Split.checked(&rebuilt, &output).unwrap(),
+            Indices {
+                source: 9,
+                target: 10,
+                desktop: Some(11)
+            }
+        );
         // SAFETY: append emits source/target/desktop tagged entries, in that order.
         unsafe {
             assert_eq!(output[9].Anonymous.sourceMode.width, 1920);
@@ -708,22 +825,143 @@ mod tests {
         }
         assert_eq!(rebuilt.targetInfo.rotation, DISPLAYCONFIG_ROTATION_ROTATE90);
         assert_eq!(rebuilt.targetInfo.refreshRate.Numerator, 60000);
-        assert_eq!(APPLY.0 & (SDC_ALLOW_CHANGES.0 | SDC_SAVE_TO_DATABASE.0), 0);
+        assert_eq!(
+            ModeFormat::Split.submission(SDC_APPLY).0 & (SDC_ALLOW_CHANGES.0 | SDC_SAVE_TO_DATABASE.0),
+            0
+        );
     }
+    #[test]
+    fn old_packet_without_desktop_reconnects_in_current_format() {
+        // Literal pre-fix JSON, including the original path capability.
+        let old = r#"{
+            "virtual_mode": false, "source": [1920,1080,4,1920,0],
+            "signal": [148500000,67500,1,60,1,1920,1080,2200,1125,0,1],
+            "desktop": null, "desktop_source": false, "rotation": 1,
+            "scaling": 1, "refresh": [60,1], "scanline": 1
+        }"#;
+        let mut packet: Packet = serde_json::from_str(old).unwrap();
+        for (format, expected) in [
+            (ModeFormat::Split, (0x0009_ffff, 0x000a_ffff)),
+            (ModeFormat::Whole, (9, 10)),
+        ] {
+            for flags in [0, 8] {
+                let mut path = test_path();
+                path.flags = flags;
+                path.sourceInfo.Anonymous.modeInfoIdx = u32::MAX;
+                path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
+                let mut table = vec![DISPLAYCONFIG_MODE_INFO::default(); 9];
+                let (rebuilt, source) = packet.append(format, path, &mut table).unwrap();
+                assert_eq!(source, 9);
+                assert_eq!(rebuilt.flags, flags | DISPLAYCONFIG_PATH_ACTIVE);
+                // SAFETY: append assigned both u32 words.
+                let words = unsafe {
+                    (
+                        rebuilt.sourceInfo.Anonymous.modeInfoIdx,
+                        rebuilt.targetInfo.Anonymous.modeInfoIdx,
+                    )
+                };
+                assert_eq!(words, expected);
+                let captured = Packet::capture(format, &rebuilt, &table).unwrap();
+                assert_eq!(captured.source, packet.source);
+                assert_eq!(captured.signal, packet.signal);
+                assert_eq!(captured.desktop, None);
+            }
+        }
+        packet.desktop = Some([0; 10]);
+        assert!(packet.append(ModeFormat::Split, test_path(), &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn packed_desktop_survives_a_clear_capability_and_fresh_path_ids() {
+        let mut p = test_path();
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        let mut modes = test_modes();
+        let packet = Packet::capture(ModeFormat::Split, &p, &modes).unwrap();
+        let bytes = serde_json::to_vec(&packet).unwrap();
+        let packet: Packet = serde_json::from_slice(&bytes).unwrap();
+        p.flags = 0;
+        p.sourceInfo.id = 20;
+        p.targetInfo.id = 21;
+        let (rebuilt, index) = packet.append(ModeFormat::Split, p, &mut modes).unwrap();
+        assert_eq!(index, 3);
+        assert_eq!(rebuilt.flags, DISPLAYCONFIG_PATH_ACTIVE);
+        assert_eq!(
+            ModeFormat::Split.checked(&rebuilt, &modes).unwrap(),
+            Indices {
+                source: 3,
+                target: 4,
+                desktop: Some(5)
+            }
+        );
+        assert_eq!(modes[5].id, 20);
+        assert!(packet.append(ModeFormat::Whole, p, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn inconsistent_saved_target_cannot_be_rebound_or_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut saved = Saved {
+            released: false,
+            fallback: false,
+            native: crate::arrangement::NativeDisplay {
+                key: "different".into(),
+                bounds: oink_foundation::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                primary: false,
+                mirror_of: None,
+                mode: "mode".into(),
+            },
+            info: None,
+            source_adapter: (0, 0),
+            source_id: 4,
+            packet: Packet::capture(ModeFormat::Split, &test_path(), &test_modes()).unwrap(),
+        };
+        save(root, &Store::from([("hidden".into(), saved.clone())])).unwrap();
+        let mut snapshot = Snapshot {
+            format: ModeFormat::Split,
+            paths: Vec::new(),
+            keys: Vec::new(),
+            modes: Vec::new(),
+            configuration: NativeConfiguration { displays: Vec::new() },
+            sources: BTreeMap::new(),
+        };
+        let mut candidate = test_path();
+        candidate.flags = 0;
+        let candidates = [("hidden".into(), candidate)];
+        assert!(merge_candidates(&mut snapshot, &load(root).unwrap(), &candidates).is_err());
+        assert!(snapshot.paths.is_empty());
+        assert_eq!(load(root).unwrap()["hidden"].native.key, "different");
+        saved.native.key = "hidden".into();
+        saved.packet.source[0] = 640;
+        assert!(saved.verify("hidden").is_err());
+        saved.packet.source[0] = 1920;
+        merge_candidates(&mut snapshot, &Store::from([("hidden".into(), saved)]), &candidates).unwrap();
+        assert_eq!(snapshot.sources["hidden"], 0);
+        assert_eq!(snapshot.keys, vec!["hidden"]);
+        assert_eq!(snapshot.paths[0].flags, DISPLAYCONFIG_PATH_ACTIVE);
+
+        // Invalid on input, even if appending more modes could put the
+        // target index in bounds. No candidate lookup or OS calls needed.
+        snapshot.paths[0].targetInfo.Anonymous.modeInfoIdx = 0x0004_ffff;
+        assert!(merge(&mut snapshot, &load(root).unwrap(), &[]).is_err());
+    }
+
     #[test]
     fn packet_rejects_invalid_modes_and_clones_reuse_their_source() {
         let p = test_path();
         let mut modes = test_modes();
-        let packet = Packet::capture(&p, &modes).unwrap();
+        let packet = Packet::capture(ModeFormat::Split, &p, &modes).unwrap();
         let mut output = Vec::new();
-        let a = packet.append(p, &mut output).unwrap();
+        let (a, _) = packet.append(ModeFormat::Split, p, &mut output).unwrap();
         let mut follower = p;
         follower.targetInfo.id = 7;
-        let b = packet.append(follower, &mut output).unwrap();
-        assert_eq!(source_index(&a), source_index(&b));
-        assert_ne!(target_index(&a), target_index(&b));
+        let (b, _) = packet.append(ModeFormat::Split, follower, &mut output).unwrap();
+        let a = ModeFormat::Split.checked(&a, &output).unwrap();
+        let b = ModeFormat::Split.checked(&b, &output).unwrap();
+        assert_eq!(a.source, b.source);
+        assert_ne!(a.target, b.target);
         modes[0].infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
-        assert!(Packet::capture(&p, &modes).is_err());
+        assert!(Packet::capture(ModeFormat::Split, &p, &modes).is_err());
     }
     #[test]
     fn disabled_record_survives_recreation_and_only_ack_clears_it() {
@@ -743,8 +981,9 @@ mod tests {
                 info: None,
                 source_adapter: (0, 0),
                 source_id: 4,
-                packet: Packet::capture(&test_path(), &test_modes()).unwrap(),
+                packet: Packet::capture(ModeFormat::Split, &test_path(), &test_modes()).unwrap(),
                 released: false,
+                fallback: false,
             },
         )]);
         save(root, &store).unwrap();
@@ -758,19 +997,82 @@ mod tests {
         assert!(load(root).unwrap().is_empty());
     }
     #[test]
+    fn fallback_ownership_survives_restart_and_ends_on_inactivity() {
+        use crate::arrangement::NativeDisplay;
+        use oink_foundation::Rect;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut packet = Packet::capture(ModeFormat::Split, &test_path(), &test_modes()).unwrap();
+        packet.source[3] = 1920;
+        packet.source[4] = -418;
+        let hidden = NativeDisplay {
+            key: "hidden".into(),
+            bounds: Rect::new(1920., -418., 1920., 1080.),
+            primary: false,
+            mirror_of: None,
+            mode: "mode".into(),
+        };
+        let saved = Saved {
+            native: hidden.clone(),
+            info: None,
+            source_adapter: (0, 0),
+            source_id: 4,
+            packet,
+            released: false,
+            fallback: false,
+        };
+        let mut store = Store::from([("hidden".into(), saved)]);
+        let main = ["main".to_owned()];
+        let both = ["main".to_owned(), "hidden".to_owned()];
+        for _ in 0..3 {
+            assert_eq!(
+                classify_reconnections(root, &mut store, &both[1..]).unwrap(),
+                DisplayReconnections::default()
+            );
+            store = load(root).unwrap();
+            assert!(store["hidden"].fallback);
+            assert_eq!(
+                classify_reconnections(root, &mut store, &[]).unwrap(),
+                DisplayReconnections::default()
+            );
+            let wake = classify_reconnections(root, &mut store, &both).unwrap();
+            assert!(wake.external.is_empty() && wake.restore_hidden);
+            let mut primary = hidden.clone();
+            primary.key = "main".into();
+            primary.primary = true;
+            primary.bounds = Rect::new(0., 0., 1920., 1080.);
+            let mut current = NativeConfiguration {
+                displays: vec![primary.clone(), hidden.clone()],
+            };
+            current.displays[1].bounds.y = 0.;
+            retain_fallback_origins(&mut current, &main, &store);
+            assert_eq!(current.displays, vec![primary, hidden.clone()]);
+            assert_eq!(
+                classify_reconnections(root, &mut store, &main).unwrap(),
+                DisplayReconnections::default()
+            );
+            store = load(root).unwrap();
+            assert!(!store["hidden"].fallback);
+        }
+        let outside = classify_reconnections(root, &mut store, &both).unwrap();
+        assert_eq!(outside.external, vec!["hidden"]);
+        assert!(!outside.restore_hidden);
+    }
+
+    #[test]
     fn desktop_image_identity_tracks_its_original_source_or_target_role() {
         for source_role in [false, true] {
             let path = test_path();
             let mut modes = test_modes();
             modes[2].id = if source_role { 4 } else { 6 };
-            let packet = Packet::capture(&path, &modes).unwrap();
+            let packet = Packet::capture(ModeFormat::Split, &path, &modes).unwrap();
             let mut fresh = path;
             fresh.sourceInfo.id = 8;
             fresh.targetInfo.id = 9;
             let mut rebuilt = Vec::new();
-            let fresh = packet.append(fresh, &mut rebuilt).unwrap();
+            let (fresh, _) = packet.append(ModeFormat::Split, fresh, &mut rebuilt).unwrap();
             assert_eq!(
-                rebuilt[desktop_index(&fresh).unwrap() as usize].id,
+                rebuilt[ModeFormat::Split.checked(&fresh, &rebuilt).unwrap().desktop.unwrap()].id,
                 if source_role { 8 } else { 9 }
             );
         }
@@ -809,11 +1111,14 @@ mod tests {
     #[test]
     fn reconnect_uses_a_free_fresh_source_and_preserves_shared_source_groups() {
         let mut original = test_path();
-        original.sourceInfo.id = 4;
+        original.flags &= !DISPLAYCONFIG_PATH_ACTIVE;
         let mut alternative = original;
         alternative.sourceInfo.id = 5;
         let candidates = vec![("target".into(), original), ("target".into(), alternative)];
         let reserved = std::collections::BTreeSet::from([source_id(&original)]);
+        let mut ambiguous = candidates.clone();
+        ambiguous[1].1.targetInfo.id += 1;
+        assert!(choose_path("target", source_id(&original), None, &reserved, &ambiguous).is_err());
         let picked = choose_path("target", source_id(&original), None, &reserved, &candidates)
             .unwrap()
             .unwrap();
@@ -850,8 +1155,9 @@ mod tests {
             info: None,
             source_adapter: (0, 0),
             source_id: 4,
-            packet: Packet::capture(&test_path(), &test_modes()).unwrap(),
+            packet: Packet::capture(ModeFormat::Split, &test_path(), &test_modes()).unwrap(),
             released: true,
+            fallback: false,
         };
         let mut store = Store::from([("hidden".into(), saved.clone())]);
         assert!(reconcile_releases(&mut store));
@@ -866,7 +1172,7 @@ mod tests {
         owned.released = false;
         let mut store = Store::from([("hidden".into(), owned)]);
         assert!(!reconcile_releases(&mut store));
-        assert_eq!(returned_keys(&store, &["main".into(), "hidden".into()]), vec!["hidden"]);
+        assert!(store.contains_key("hidden"));
     }
     fn test_path() -> DISPLAYCONFIG_PATH_INFO {
         DISPLAYCONFIG_PATH_INFO {
@@ -878,6 +1184,7 @@ mod tests {
             },
             targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
                 id: 6,
+                targetAvailable: windows::core::BOOL(1),
                 Anonymous: DISPLAYCONFIG_PATH_TARGET_INFO_0 {
                     modeInfoIdx: (1 << 16) | 2,
                 },
@@ -903,16 +1210,5 @@ mod tests {
         modes[2].infoType = DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE;
         modes[2].Anonymous.desktopImageInfo.PathSourceSize.x = 1920;
         modes
-    }
-}
-
-#[cfg(test)]
-mod follow_tests {
-    use super::*;
-    #[test]
-    fn system_reactivation_is_unhide_but_an_unplug_is_not() {
-        let store = BTreeMap::from([("hidden".to_owned(), ())]);
-        assert_eq!(returned_keys(&store, &["main".into(), "hidden".into()]), vec!["hidden"]);
-        assert!(returned_keys(&store, &["main".into()]).is_empty());
     }
 }

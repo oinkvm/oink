@@ -63,10 +63,21 @@ class PackageNotesTests(unittest.TestCase):
     def test_public_uses_all_committed_approved_languages(self):
         self.commit('feat: initial')
         p=self.root/'.github/update-notes.json';p.parent.mkdir()
-        approved={'channel':'stable','severity':'normal','notes':{'en':'Approved','zh-Hans':'已批准','ja':'承認済み','ko':'승인됨'}}
+        approved={'channel':'stable','severity':'normal','notes':{'en':'Approved','zh-Hans':'已批准','zh-Hant':'已核准','ja':'承認済み','ko':'승인됨'}}
         p.write_text(json.dumps(approved));self.commit('docs: approve notes')
         result=notes.generate(self.root,40,None,self.root/'packages')
         self.assertEqual(result['notes'],approved['notes'])
+        # Portuguese is optional: a package without it shows English.
+        self.assertNotIn('pt-BR',result['notes'])
+        portuguese={**approved,'notes':{**approved['notes'],'pt-BR':'Aprovado'}}
+        p.write_text(json.dumps(portuguese));self.commit('docs: add Portuguese notes')
+        self.assertEqual(notes.generate(self.root,40,None,self.root/'packages')['notes']['pt-BR'],'Aprovado')
+        for language in ['zh-Hant','ja','ko']:
+            partial={**approved,'notes':{k:v for k,v in approved['notes'].items() if k!=language}}
+            p.write_text(json.dumps(partial));self.commit('docs: drop '+language)
+            with self.subTest(language=language),self.assertRaisesRegex(ValueError,'need en/zh-Hans/zh-Hant/ja/ko'):
+                notes.generate(self.root,40,None,self.root/'packages')
+        p.write_text(json.dumps(approved));self.commit('docs: restore notes')
         p.write_text(json.dumps({**approved,'notes':{**approved['notes'],'en':'uncommitted'}}))
         with self.assertRaisesRegex(ValueError,'committed'):notes.generate(self.root,40,None,self.root/'packages')
     def test_archive_uses_generated_sidecar_and_missing_notes_are_explicit(self):
@@ -80,7 +91,7 @@ class PackageNotesTests(unittest.TestCase):
         self.assertEqual(json.loads((resource/'oink-update-notes.json').read_text()),result)
     def test_platform_public_sidecar_must_match_committed_approved_notes(self):
         p=self.root/'.github/update-notes.json';p.parent.mkdir()
-        p.write_text(json.dumps({'notes':{'en':'Approved','zh-Hans':'已批准','ja':'承認済み','ko':'승인됨'}}))
+        p.write_text(json.dumps({'notes':{'en':'Approved','zh-Hans':'已批准','zh-Hant':'已核准','ja':'承認済み','ko':'승인됨'}}))
         self.commit('docs: approve notes')
         approved=notes.generate(self.root,40,None,self.root/'packages')
         target=self.root/'embedded.json';notes.write(target,approved)

@@ -863,6 +863,11 @@ fn trail_preferences_remain_local_and_survive_restart() {
                 assert!(a.set_input_settings(settings.clone().into()).is_err());
             }
             settings.cursor_trail_duration_ms = 10_000;
+            settings.cursor_trail_always = true;
+            input_preferences(&a, settings.clone()).await;
+            assert!(a.input_settings().unwrap().cursor_trail);
+            assert!(a.input_settings().unwrap().cursor_trail_always);
+            assert!(!b.input_settings().unwrap().cursor_trail_always);
             settings.cursor_trail = false;
             input_preferences(&a, settings).await;
             assert!(b.input_settings().unwrap().cursor_trail);
@@ -875,6 +880,7 @@ fn trail_preferences_remain_local_and_survive_restart() {
             b.shutdown().await;
             let restarted = start_with_clip(&configs[0], &Displays::new("a"), None).await;
             assert!(!restarted.input_settings().unwrap().cursor_trail);
+            assert!(restarted.input_settings().unwrap().cursor_trail_always);
             assert_eq!(restarted.input_settings().unwrap().cursor_trail_duration_ms, 10_000);
             restarted.shutdown().await;
         },

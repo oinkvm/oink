@@ -2476,3 +2476,55 @@ fn hidden_geometry_does_not_collide_or_push_during_edits() {
         assert_eq!(edited.screen(&sid(B, "hidden")).unwrap().rect.x, 0.3);
     }
 }
+
+#[test]
+fn common_displays_must_agree_on_one_native_translation() {
+    let main = display("main", Rect::new(0., 0., 1000., 600.), (1000, 600), None);
+    let mut a = display("a", Rect::new(-1000., -120., 1000., 600.), (1000, 600), None);
+    let mut b = display("b", Rect::new(-1000., 480., 1000., 600.), (1000, 600), None);
+    let mut original = Layout::auto(&[(A, vec![main, a.clone(), b.clone()])]);
+    original.place_device(A, Point::new(3., 4.), 0.001, true);
+    a.bounds = Rect::new(0., 0., 1000., 600.);
+    b.bounds = Rect::new(0., 600., 1000., 600.);
+    let mut rebased = original.clone();
+    rebased.sync_device(A, &[b.clone(), a.clone()]);
+    for id in [sid(A, "a"), sid(A, "b")] {
+        assert_eq!(rect_of(&rebased, &id), rect_of(&original, &id));
+    }
+    // Genuine relative motion while the primary disappears follows the OS.
+    b.bounds.x += 200.;
+    original.sync_device(A, &[a, b]);
+    assert_eq!(rect_of(&original, &sid(A, "a")), Rect::new(3., 4., 1., 0.6));
+    assert_eq!(rect_of(&original, &sid(A, "b")), Rect::new(3.2, 4.6, 1., 0.6));
+}
+
+#[test]
+fn rotation_resolution_scaling_and_mirroring_follow_native_bounds() {
+    let mut main = display("main", Rect::new(0., 0., 1000., 600.), (1000, 600), None);
+    main.is_primary = true;
+    let side = display("side", Rect::new(-1000., 0., 1000., 600.), (1000, 600), None);
+    let mut layout = Layout::auto(&[(A, vec![main.clone(), side.clone()])]);
+    layout.place_device(A, Point::new(3., 4.), 0.001, true);
+    let original = layout.clone();
+    for (bounds, pixels, rotation) in [
+        (Rect::new(-600., 0., 600., 1000.), (600, 1000), 90),
+        (Rect::new(-800., 0., 800., 480.), (800, 480), 0),
+        (Rect::new(-500., 0., 500., 300.), (1000, 600), 0),
+        (side.bounds, (2000, 1200), 0),
+        (main.bounds, (1000, 600), 0),
+    ] {
+        let mut changed = display("side", bounds, pixels, None);
+        changed.rotation_deg = rotation;
+        layout.sync_device(A, &[main.clone(), changed]);
+        let seen = layout.screen(&sid(A, "side")).unwrap();
+        assert_eq!(seen.local, bounds);
+        assert_eq!(seen.size_source, SizeSource::Manual);
+        assert_eq!(
+            seen.rect,
+            Rect::new(3. + bounds.x * 0.001, 4., bounds.w * 0.001, bounds.h * 0.001)
+        );
+        assert_eq!(layout.screen(&sid(A, "main")), original.screen(&sid(A, "main")));
+        layout.sync_device(A, &[main.clone(), side.clone()]);
+        assert_eq!(layout, original);
+    }
+}

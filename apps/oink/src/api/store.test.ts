@@ -40,6 +40,14 @@ describe('authenticated presentation ordering', () => {
     await query;
     expect(store.get().cards?.revision).toBe('9007199254740994');
   });
+  it('does not wake the window for a repeated or older card revision', async () => {
+    const store = createAgentStore(), render = vi.fn();
+    store.subscribe(render);
+    store.receive({ type: 'device_cards', data: view('2') });
+    await store.query('cards', async () => view('2'));
+    store.receive({ type: 'device_cards', data: view('1') });
+    expect(render).toHaveBeenCalledOnce();
+  });
   it('rejects repeated, reversed and retired-stream snapshots', () => {
     const current = view('12');
     expect(acceptSnapshot(current, view('12'))).toBe(current);
@@ -124,7 +132,7 @@ describe('native window activation ownership', () => {
   });
 });
 
-it.each(['zh-Hans','en','ja','ko'] as const)('toasts a local no-source hotkey event in %s',language=>{
+it.each(['zh-Hans','zh-Hant','en','ja','ko','pt-BR'] as const)('toasts a local no-source hotkey event in %s',language=>{
  setLanguage(language);
  const info=vi.spyOn(toast,'info');
  const store=createAgentStore();

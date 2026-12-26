@@ -52,6 +52,34 @@ impl Namespace for Fulfilled {
 }
 
 #[test]
+fn pasting_into_a_real_root_does_not_fulfil_companion_promises() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("folder");
+    std::fs::create_dir(&root).unwrap();
+    let files = content::namespace::Local::clipboard(vec![(NodeId(10), root.clone())]).unwrap();
+    let mut inventory = content::tests::fixture().inventory();
+    inventory.roots = files.roots();
+    inventory.items[0].representations[0].data = RepresentationData::Promise(NodeId(90), vec![]);
+    let current = Current::new(
+        Arc::new(Static {
+            inventory,
+            files,
+            reads: Arc::default(),
+        }),
+        Arc::new(|| panic!("the entire selection must be skipped before preparation")),
+        Arc::new(|| {}),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(|| Ok(None)),
+    );
+    assert!(
+        crate::paste_file::save(&current, &root, "en", "time", false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
 fn clipboard_fulfils_once_on_demand_and_keeps_real_files_independent() {
     let dir = tempfile::tempdir().unwrap();
     let real_path = dir.path().join("real");

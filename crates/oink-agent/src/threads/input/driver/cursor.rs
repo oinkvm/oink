@@ -30,7 +30,7 @@ pub(super) struct State {
     late: Option<Receiver<Snapshot>>,
 }
 pub(super) struct Pending {
-    peer: DeviceId,
+    pub(super) peer: DeviceId,
     source: Option<DeviceId>,
     message: Message,
     pub(super) scope: u64,
@@ -57,7 +57,97 @@ pub(super) fn pointer_motion(message: &Message, include_relative: bool) -> bool 
         _ => false,
     }
 }
+// Fold wire increments before routing or issuing another native FIFO read. Game
+// datagrams carry cumulative coordinates and must retain their generation logic.
+fn merge_motion(head: &mut InputMsg, next: &InputMsg) -> bool {
+    match (head, next) {
+        (InputMsg::Motion { seq, dx, dy }, InputMsg::Motion { seq: s, dx: x, dy: y }) => {
+            *seq = *s;
+            *dx += x;
+            *dy += y;
+            true
+        }
+        (
+            InputMsg::Forwarded { origin, hops, msg },
+            InputMsg::Forwarded {
+                origin: o,
+                hops: h,
+                msg: m,
+            },
+        ) if origin == o && hops == h => merge_motion(msg, m),
+        _ => false,
+    }
+}
+impl State {
+    pub(super) fn read_deadline(&self) -> Option<Instant> {
+        // The native owner wakes us when the preceding timed-out read finishes.
+        self.pending
+            .as_ref()
+            .filter(|_| self.late.is_none())
+            .map(|p| p.at + MAX_WAIT)
+    }
+}
 impl Driver {
+    pub(super) fn read_pending_motion(&mut self) -> bool {
+        let Some(pending) = self.cursor.pending.as_mut() else {
+            return false;
+        };
+        let Message::Input(head) = &mut pending.message else {
+            return false;
+        };
+        let peer = pending.peer;
+        let Some(pair) = self.pairs.get_mut(&peer) else {
+            return false;
+        };
+        let Some((stream, _)) = &mut pair.inbound else {
+            return false;
+        };
+        let Some(admission) = &pair.admission else { return false };
+        if pending.game_escape || pair.lookahead.is_some() || !pair.attached || pending.scope != self.cursor.scope {
+            return false;
+        }
+        let (bytes, at) = match stream.take_timed() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return false,
+            Err(_) => {
+                self.cursor.pending = None;
+                self.fault(peer, Which::Inbound, false, StreamCode::None);
+                return false;
+            }
+        };
+        if let Ok(wire::Decoded::Packet(packet)) = wire::decode(&bytes, admission, false) {
+            if pointer_motion(&packet, false) && self.inject.discard_source_motion() {
+                return true;
+            }
+            let (input, time) = match &packet {
+                Message::Input(input) => (Some(input), None),
+                Message::TimedInput { input, time } => (Some(input), Some(*time)),
+                _ => (None, None),
+            };
+            if let Some(input) = input
+                && merge_motion(head, input)
+            {
+                if let Some(trace) = &self.inject.trace {
+                    trace.remote(peer, &packet);
+                }
+                pending.time = time;
+                let source = pending.source.unwrap_or(peer);
+                let previous = pending.arrival.take();
+                if self.layout.devices.contains(&source) {
+                    pending.arrival = time.map(|time| (source, time, at, false));
+                }
+                if let Some((source, time, at, lossy)) = previous {
+                    self.record_jitter(peer, source, time, at, lossy);
+                }
+                self.remote_activity(source, at);
+                return true;
+            }
+        }
+        // Stop at the first edge (including control, malformed or retired frames).
+        // Normal dispatch processes it after this batch, under the same stream.
+        pair.lookahead = Some((bytes, at));
+        false
+    }
     pub(super) fn cursor_diagnostics(&mut self) {
         self.cursor
             .diagnostics
@@ -92,16 +182,6 @@ impl Driver {
         if pointer_motion(&message, true) && self.inject.discard_source_motion() {
             return;
         }
-        if let Some(late) = self.cursor.late.take() {
-            match late.try_recv() {
-                Ok(sample) => self.cursor.diagnostics.late(sample.read_us),
-                Err(TryRecvError::Empty) => self.cursor.late = Some(late),
-                Err(TryRecvError::Disconnected) => {}
-            }
-            // A late sample predates the timeout's submitted delta. It informs
-            // the next read cycle, but its coordinates cannot be adopted without
-            // a new FIFO barrier AFTER that delta's native acceptance.
-        }
         let router = self.adapter.router();
         let game_escape = router.game_escape_readback(source.unwrap_or(peer));
         if pointer_motion(&message, game_escape)
@@ -111,8 +191,8 @@ impl Driver {
             && (!router.game_mode().active || game_escape)
             && !router.local_displays().is_empty()
         {
-            // Network reads stop as soon as this slot is occupied. Reliable
-            // buttons/keys and later datagrams remain in their bounded queues.
+            // Later motion from this stream may join this read. The first ordering
+            // boundary stays in lookahead until the entire displacement is routed.
             debug_assert!(self.cursor.pending.is_none());
             if game_escape {
                 self.adapter
@@ -142,6 +222,16 @@ impl Driver {
     }
     pub(super) fn cursor_resume(&mut self) {
         self.cursor_scope();
+        if let Some(late) = self.cursor.late.take() {
+            match late.try_recv() {
+                Ok(sample) => self.cursor.diagnostics.late(sample.read_us),
+                Err(TryRecvError::Empty) => self.cursor.late = Some(late),
+                Err(TryRecvError::Disconnected) => {}
+            }
+            // A late sample predates the timeout's submitted delta. It informs
+            // the next read cycle, but its coordinates cannot be adopted without
+            // a new FIFO barrier AFTER that delta's native acceptance.
+        }
         let Some(mut pending) = self.cursor.pending.take() else {
             return;
         };
@@ -177,7 +267,10 @@ impl Driver {
             self.input_report = None;
             return;
         }
-        if self.now.saturating_duration_since(pending.at) >= MAX_WAIT {
+        // One prediction may bypass a slow read. Until that read retires, another
+        // timeout would enqueue another read/move pair behind the same blocked
+        // native call. Keep folding this batch and use the worker's completion wake.
+        if self.cursor.late.is_none() && self.now.saturating_duration_since(pending.at) >= MAX_WAIT {
             self.cursor.diagnostics.timeout(
                 self.now.saturating_duration_since(pending.at).as_micros() as u64,
                 self.micros(),

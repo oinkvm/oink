@@ -30,6 +30,7 @@ fn fixture_admission(peer: DeviceId, link: LinkId) -> wire::PeerAdmission {
                     "oink.focus.local-click/1",
                     "oink.auto-unlock/1",
                     "oink.auto-unlock.sync/1",
+                    "oink.sync-lock/1",
                     "oink.input.relative/1",
                     "oink.input.gestures/1",
                     "oink.input.contacts/1",
@@ -210,6 +211,8 @@ impl Harness {
         let layout = fixture_layout(local);
         let devices = layout.screens.iter().map(|s| s.id.device).collect();
         let snapshots = InputSnapshots {
+            #[cfg(target_os = "macos")]
+            priority: Default::default(),
             mode_switch_in_callback: true,
             capture_reports_key_repeat: false,
             local_input_transform: oink_foundation::input_transform::InputTransform::initial(std::env::consts::OS),
@@ -803,6 +806,7 @@ fn confirmed_windows_capture_survives_absence_without_new_motion() {
         sample.windows = Some(WindowsSample {
             sampled_at: now,
             fullscreen: true,
+            at_edge: false,
             motion,
         });
         detector.update((1, me), Some(sample), true, true, now);
@@ -812,6 +816,7 @@ fn confirmed_windows_capture_survives_absence_without_new_motion() {
     sample.windows = Some(WindowsSample {
         sampled_at: 1_000_000,
         fullscreen: true,
+        at_edge: false,
         motion: MotionBatch::default(),
     });
     assert!(detector.update((3, me), Some(sample), true, true, 1_000_000));
@@ -1537,6 +1542,30 @@ fn contacts_snapshot_disables_receiver_before_processing_more_input() {
 }
 
 #[test]
+fn ordinary_key_edges_route_without_publishing_group_status() {
+    use oink_foundation::input::{InputEvent, KeyCode, SourceKind};
+    let mut h = Harness::new();
+    h.driver.command(InputCommand::Paused(false));
+    h.driver.publish();
+    while h._main.try_recv().is_ok() {}
+    for pressed in [true, false] {
+        let event = CapturedEvent {
+            event: InputEvent::Key {
+                code: KeyCode::keyboard(4),
+                pressed,
+            },
+            physical: true,
+            source: SourceKind::Keyboard,
+            time_us: 0,
+            cursor: None,
+        };
+        assert_eq!(h.driver.event(&event), Disposition::Pass);
+        assert_eq!(h.driver.adapter.router().update_input_held(), pressed);
+        assert!(!std::iter::from_fn(|| h._main.try_recv().ok()).any(|c| matches!(c, MainCommand::InputStatusChanged)));
+    }
+}
+
+#[test]
 fn input_status_change_notifies_ui_owner_before_any_timer_tick() {
     let mut h = Harness::new();
     h.driver.publish();
@@ -1681,7 +1710,7 @@ fn manual_update_interrupts_remote_control_and_fences_native_key_release() {
         std::thread::yield_now();
     }
     assert!(down);
-    assert!(h.driver.adapter.router().update_remote_control(h.driver.micros()));
+    assert!(h.driver.adapter.router().update_input_held());
     let (reply, wait) = mpsc::sync_channel(1);
     h.driver.command(InputCommand::PrepareUpdate { generation: 19, reply });
     let fence = wait.recv().unwrap().unwrap();
@@ -1967,6 +1996,7 @@ fn stale_keyboard_disable_cannot_cross_an_emergency() {
     h.driver.outputs(None);
     let (reply, result) = mpsc::sync_channel(1);
     h.driver.command(InputCommand::ApplyOwnerPreferences {
+        explicit_game_selection: false,
         expected_emergency_sequence: 0,
         routing: oink_routing::RoutingSettings {
             keyboard_mode: oink_foundation::input::InputMode::Disabled,
@@ -2144,6 +2174,7 @@ fn migration_peer_facts_before_opening_preserve_caps_tap_mapping() {
         });
         h.driver.command(InputCommand::PeerFacts {
             boot: fixture_boot(peer()),
+            paused: false,
             os: Os::Windows,
             displays: Vec::new(),
             transform: Some(oink_foundation::input_transform::InputTransform::initial("windows")),
@@ -2735,6 +2766,73 @@ fn target_cursor_sync_normal_sample_should_rebase_router() {
     assert!(h.driver.cursor.pending.is_none());
 }
 #[test]
+fn target_cursor_slow_reader_folds_motion_until_each_reliable_edge() {
+    use oink_foundation::input::{KeyCode, MouseButton, ScrollPhase, SourceKind};
+    use oink_routing::input::ScrollAmount;
+    for edge in [
+        InputMsg::Button {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+        InputMsg::Key {
+            code: KeyCode::keyboard(4),
+            pressed: true,
+        },
+        InputMsg::Scroll {
+            source: SourceKind::Mouse,
+            dx: 0.,
+            dy: 1.,
+            unit: ScrollAmount::Lines,
+            phase: ScrollPhase::None,
+            wheel_steps: None,
+            inverted: None,
+        },
+    ] {
+        let (mut h, _, writer) = target_cursor_fixture();
+        let step = target_cursor_step(&h);
+        target_cursor_move(&mut h, 1);
+        let first = target_cursor_replace_read(&mut h);
+        h.driver.now += cursor::MAX_WAIT;
+        h.driver.cursor_resume();
+        // Hold both native replies. Even after many read deadlines, further
+        // wire input must fit in one displacement until the worker makes progress.
+        target_cursor_move(&mut h, 2);
+        let _second = target_cursor_replace_read(&mut h);
+        let batch_start = h.driver.adapter.router().local_pointer().unwrap();
+        for seq in 3..=4098 {
+            let motion = Message::Input(InputMsg::Motion {
+                seq,
+                dx: 0.000001,
+                dy: -0.000001,
+            });
+            writer.post(encode(&motion).unwrap()).unwrap();
+            h.driver.now += Duration::from_micros(100);
+            h.driver.cursor_resume();
+            assert!(h.driver.read());
+        }
+        let edge = Message::Input(edge);
+        writer.post(encode(&edge).unwrap()).unwrap();
+        let after = Message::Input(InputMsg::Motion {
+            seq: 4099,
+            dx: -0.001,
+            dy: 0.,
+        });
+        writer.post(encode(&after).unwrap()).unwrap();
+        assert!(!h.driver.read());
+        assert_eq!(h.driver.adapter.router().local_pointer(), Some(batch_start));
+        drop(first);
+        h.driver.cursor_resume();
+        let end = h.driver.adapter.router().local_pointer().unwrap();
+        assert!((end.x - batch_start.x - 5.096 * step).abs() < 1e-8);
+        assert!((end.y - batch_start.y + 4.096 * step).abs() < 1e-8);
+        assert!(h.driver.read());
+        assert!(h.driver.cursor.pending.is_none());
+        assert!(h.driver.read());
+        assert!(h.driver.cursor.pending.is_some());
+    }
+}
+
+#[test]
 fn target_cursor_timeout_preserves_prediction_and_button_order() {
     use oink_foundation::input::MouseButton;
     let (mut h, backend, writer) = target_cursor_fixture();
@@ -2990,6 +3088,7 @@ fn stale_mouse_disable_cannot_cross_safety_release() {
     assert!(!h.driver.adapter.router().mouse_disabled());
     let (reply, result) = mpsc::sync_channel(1);
     h.driver.command(InputCommand::ApplyOwnerPreferences {
+        explicit_game_selection: false,
         expected_emergency_sequence: 0,
         routing,
         input_transform: oink_foundation::input_transform::InputTransform::initial("macos"),

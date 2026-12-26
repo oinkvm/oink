@@ -30,6 +30,7 @@ pub struct PendingAge {
     start: Instant,
     next: AtomicUsize,
     identity: AtomicU64,
+    retired: AtomicU64,
     slots: Box<[Slot]>,
 }
 #[derive(Debug)]
@@ -41,9 +42,7 @@ pub struct Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         // An invalidated guard must never clear a newer occupant of its slot.
-        let _ = self.owner.slots[self.slot]
-            .key
-            .compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
+        self.owner.retire(&self.owner.slots[self.slot], self.key);
     }
 }
 impl PendingAge {
@@ -52,6 +51,7 @@ impl PendingAge {
             start: Instant::now(),
             next: AtomicUsize::new(0),
             identity: AtomicU64::new(1),
+            retired: AtomicU64::new(1),
             slots: (0..capacity).map(|_| Slot::default()).collect(),
         })
     }
@@ -82,12 +82,31 @@ impl PendingAge {
         }
         None
     }
+    fn retire(&self, slot: &Slot, key: u64) {
+        // Only the winner of invalidation versus guard drop retires this key.
+        if slot
+            .key
+            .compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.retired.fetch_add(1, Ordering::Release);
+        }
+    }
+    fn idle(&self) -> bool {
+        // Both counters start at 1. Read retirements first so a concurrent
+        // reservation followed by an unrelated completion cannot fake equality.
+        let retired = self.retired.load(Ordering::Acquire);
+        self.identity.load(Ordering::Relaxed) == retired
+    }
     pub fn discard_before(&self, epoch: u64) {
+        if self.idle() {
+            return;
+        }
         for slot in &self.slots {
             if let Some((key, _, previous)) = slot.read()
                 && previous < epoch
             {
-                let _ = slot.key.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+                self.retire(slot, key);
             }
         }
     }
@@ -98,6 +117,9 @@ impl PendingAge {
         self.oldest_matching(|current| current == epoch)
     }
     fn oldest_matching(&self, accepts: impl Fn(u64) -> bool) -> Option<Instant> {
+        if self.idle() {
+            return None;
+        }
         self.slots
             .iter()
             .filter_map(|slot| slot.read())
@@ -110,6 +132,39 @@ impl PendingAge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_check_matches_slot_scan_across_full_and_reused_epochs() {
+        let age = PendingAge::new(2);
+        let at = Instant::now();
+        let check = || {
+            let live = age.slots.iter().filter_map(Slot::read);
+            assert_eq!(age.idle(), live.clone().next().is_none());
+            for epoch in 1..=3 {
+                let expected = live
+                    .clone()
+                    .filter(|s| s.2 == epoch)
+                    .map(|s| s.1)
+                    .min()
+                    .map(|stamp| age.start + std::time::Duration::from_nanos(stamp));
+                assert_eq!(age.oldest_in_epoch(epoch), expected);
+            }
+        };
+        check();
+        let first = age.track_epoch(at, 1).unwrap();
+        let second = age.track_epoch(at, 2).unwrap();
+        assert!(age.track_epoch(at, 3).is_none());
+        check();
+        age.discard_before(2);
+        let third = age.track_epoch(at, 3).unwrap();
+        drop(first);
+        check();
+        drop(second);
+        check();
+        age.discard_before(4);
+        check();
+        drop(third);
+        check();
+    }
     #[test]
     fn oldest_survives_queue_drain_until_inflight_completion() {
         let age = PendingAge::new(3);

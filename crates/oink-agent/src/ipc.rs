@@ -193,7 +193,11 @@ impl Server {
             address: listener.address(),
             token: token.clone(),
         })?;
+        #[cfg(windows)]
+        let publication = publication::Publication::required(|| write_private(&file, &document))?;
+        #[cfg(not(windows))]
         let publish_path = file.clone();
+        #[cfg(not(windows))]
         let publication = publication::Publication::start(move || write_private(&publish_path, &document))?;
         tracing::info!(address = ?listener.address(), "native local IPC listening");
         let (closing, _) = watch::channel(false);
@@ -239,7 +243,7 @@ impl Server {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn address(&self) -> transport::Address {
         self._listener.address()
     }

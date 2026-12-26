@@ -18,7 +18,7 @@ fn inject_from(os: Os, amount: ScrollAmount, phase: ScrollPhase, source: SourceK
     cfg.settings.remote_scroll_speed = 1.5;
     let mut r = Router::new(cfg, Arc::new(crate::SimpleLayout::default()));
     r.feel.wheel_lines_per_notch = Some(3.0);
-    r.inject_scroll(DeviceId([2; 32]), source, 2.0, -4.0, amount, phase, None);
+    r.inject_scroll(DeviceId([2; 32]), source, 2.0, -4.0, amount, phase, None, None);
     match r.out.pop().unwrap() {
         Output::Inject(event) => event,
         other => panic!("{other:?}"),
@@ -69,7 +69,8 @@ fn legacy_reference_and_line_delivery_use_fixed_units() {
             dx: 85.75,
             dy: -171.5,
             unit: ScrollUnit::Line,
-            phase: ScrollPhase::None
+            phase: ScrollPhase::None,
+            inverted: None,
         }
     );
     assert_eq!(
@@ -78,7 +79,8 @@ fn legacy_reference_and_line_delivery_use_fixed_units() {
             dx: 1.0,
             dy: -2.0,
             unit: ScrollUnit::Line,
-            phase: ScrollPhase::Began
+            phase: ScrollPhase::Began,
+            inverted: None,
         }
     );
     assert_eq!(
@@ -87,7 +89,8 @@ fn legacy_reference_and_line_delivery_use_fixed_units() {
             dx: 8232.0,
             dy: -16464.0,
             unit: ScrollUnit::Pixel,
-            phase: ScrollPhase::Began
+            phase: ScrollPhase::Began,
+            inverted: None,
         }
     );
 }
@@ -119,6 +122,7 @@ fn source_scroll_pixels_ignore_display_size() {
         let peer = DeviceId([2; 32]);
         r.test_connect(peer, 0);
         r.set_peer_scroll_pixels(peer, true);
+        r.fresh_join = false;
         r.holder = peer;
         r.claim = peer;
         r.cfg.settings.fallback_reference_per_native_unit = scale;
@@ -129,6 +133,7 @@ fn source_scroll_pixels_ignore_display_size() {
             -37.0,
             ScrollUnit::Pixel,
             ScrollPhase::Began,
+            None,
             None,
         );
         let deltas: Vec<_> = r
@@ -169,6 +174,7 @@ fn source_pixels_reach_target_without_physical_scaling() {
                 ScrollAmount::Pixels,
                 ScrollPhase::Changed,
                 None,
+                None,
             );
             match r.out.pop().unwrap() {
                 Output::Inject(InjectEvent::TouchpadScroll {
@@ -201,7 +207,8 @@ fn source_pixel_wheel_fallback_has_fixed_line_conversion() {
             dx: 3. / 96.,
             dy: -6. / 96.,
             unit: ScrollUnit::Line,
-            phase: ScrollPhase::None
+            phase: ScrollPhase::None,
+            inverted: None,
         }
     );
 }
@@ -220,6 +227,7 @@ fn peer_without_pixel_capability_retains_legacy_reference_units() {
     let mut r = Router::new(cfg, Arc::new(crate::SimpleLayout::default()));
     let peer = DeviceId([2; 32]);
     r.test_connect(peer, 0);
+    r.fresh_join = false;
     r.holder = peer;
     r.claim = peer;
     for capable in [false, true, false] {
@@ -231,6 +239,7 @@ fn peer_without_pixel_capability_retains_legacy_reference_units() {
             -20.,
             ScrollUnit::Pixel,
             ScrollPhase::Began,
+            None,
             None,
         );
         let expected = if capable {
@@ -275,6 +284,7 @@ fn every_scroll_source_and_direction_ignores_physical_display_size() {
                             let mut target = make(to, target_os, target_scale);
                             source.test_connect(to, 0);
                             source.set_peer_scroll_pixels(to, capable);
+                            source.fresh_join = false;
                             source.holder = to;
                             source.claim = to;
                             source.feel.wheel_lines_per_notch = Some(3.);
@@ -283,7 +293,7 @@ fn every_scroll_source_and_direction_ignores_physical_display_size() {
                             target.set_peer_os(from, source_os, 0);
                             target.peers.get_mut(&from).unwrap().feel = source.feel.clone();
                             source.out.clear();
-                            source.local_scroll(kind, 0.25, -0.5, source_unit, ScrollPhase::None, None);
+                            source.local_scroll(kind, 0.25, -0.5, source_unit, ScrollPhase::None, None, None);
                             let (dx, dy, unit) = source
                                 .out
                                 .iter()
@@ -295,7 +305,7 @@ fn every_scroll_source_and_direction_ignores_physical_display_size() {
                                     _ => None,
                                 })
                                 .unwrap();
-                            target.inject_scroll(from, kind, dx, dy, unit, ScrollPhase::None, None);
+                            target.inject_scroll(from, kind, dx, dy, unit, ScrollPhase::None, None, None);
                             let expected_pixels = if source_unit == ScrollUnit::Pixel {
                                 (0.25, -0.5)
                             } else {
@@ -335,7 +345,8 @@ fn ordinary_line_wheel_to_pixels_uses_fixed_line_height() {
             dx: 96.,
             dy: -192.,
             unit: ScrollUnit::Pixel,
-            phase: ScrollPhase::None
+            phase: ScrollPhase::None,
+            inverted: None,
         }
     );
 }
@@ -370,6 +381,7 @@ fn mouse_notches_survive_different_wheel_line_settings_in_every_game_mode() {
                 let mut target = make(to, Os::Windows);
                 source.test_connect(to, 0);
                 target.test_connect(from, 0);
+                source.fresh_join = false;
                 source.holder = to;
                 source.claim = to;
                 source.feel.wheel_lines_per_notch = source_lines;
@@ -393,6 +405,7 @@ fn mouse_notches_survive_different_wheel_line_settings_in_every_game_mode() {
                         ScrollUnit::Line,
                         ScrollPhase::None,
                         None,
+                        None,
                     );
                     let (dx, dy, unit, steps) = source
                         .out
@@ -412,7 +425,7 @@ fn mouse_notches_survive_different_wheel_line_settings_in_every_game_mode() {
                             _ => None,
                         })
                         .unwrap();
-                    target.inject_scroll(from, SourceKind::Mouse, dx, dy, unit, ScrollPhase::None, steps);
+                    target.inject_scroll(from, SourceKind::Mouse, dx, dy, unit, ScrollPhase::None, steps, None);
                     assert_eq!(
                         target.out.pop(),
                         Some(Output::Inject(InjectEvent::Scroll {
@@ -420,6 +433,7 @@ fn mouse_notches_survive_different_wheel_line_settings_in_every_game_mode() {
                             dy: -notch,
                             unit: ScrollUnit::Line,
                             phase: ScrollPhase::None,
+                            inverted: None,
                         })),
                         "source={source_os:?}, source lines={source_lines:?}, target lines={target_lines}, mode={mode:?}"
                     );
@@ -463,6 +477,7 @@ fn explicit_steps_ignore_peer_profiles_and_retain_speed_and_direction() {
         ScrollAmount::Lines,
         ScrollPhase::None,
         Some(Point::new(2., -1.)),
+        None,
     );
     assert_eq!(
         target.out.pop(),
@@ -471,6 +486,7 @@ fn explicit_steps_ignore_peer_profiles_and_retain_speed_and_direction() {
             dy: 2.,
             unit: ScrollUnit::Line,
             phase: ScrollPhase::None,
+            inverted: None,
         }))
     );
     // The same known Windows source's continuous input still uses target
@@ -483,6 +499,7 @@ fn explicit_steps_ignore_peer_profiles_and_retain_speed_and_direction() {
         ScrollAmount::Lines,
         ScrollPhase::None,
         None,
+        None,
     );
     assert_eq!(
         target.out.pop(),
@@ -491,6 +508,7 @@ fn explicit_steps_ignore_peer_profiles_and_retain_speed_and_direction() {
             dy: -1.,
             unit: ScrollUnit::Line,
             phase: ScrollPhase::None,
+            inverted: None,
         }))
     );
 }
@@ -523,6 +541,7 @@ fn source_line_preference_controls_both_platforms_without_target_preference_adop
                 source.feel.wheel_lines_per_notch = (source_os == Os::Windows).then_some(3.);
                 target.feel.wheel_lines_per_notch = (target_os == Os::Windows).then_some(6.);
                 source.test_connect(to, 0);
+                source.fresh_join = false;
                 source.holder = to;
                 source.claim = to;
                 source.out.clear();
@@ -535,6 +554,7 @@ fn source_line_preference_controls_both_platforms_without_target_preference_adop
                     ScrollUnit::Line,
                     ScrollPhase::None,
                     Some(Point::new(1., -2.)),
+                    None,
                 );
                 let (dx, dy, unit, steps) = source
                     .out
@@ -570,6 +590,7 @@ fn source_line_preference_controls_both_platforms_without_target_preference_adop
                         unit,
                         ScrollPhase::None,
                         if old_receiver { None } else { steps },
+                        None,
                     );
                     let native = !by_lines && !old_receiver;
                     assert_eq!(
@@ -583,6 +604,7 @@ fn source_line_preference_controls_both_platforms_without_target_preference_adop
                                 ScrollUnit::Pixel
                             },
                             phase: ScrollPhase::None,
+                            inverted: None,
                         })),
                         "lines={by_lines}, source={source_os:?}, target={target_os:?}, old={old_receiver}"
                     );
@@ -614,10 +636,11 @@ fn source_wheel_preference_never_marks_continuous_or_pixel_events_as_steps() {
             );
             let peer = DeviceId([2; 32]);
             r.test_connect(peer, 0);
+            r.fresh_join = false;
             r.holder = peer;
             r.cfg.settings.forward_wheel_by_lines = by_lines;
             r.out.clear();
-            r.local_scroll(kind, 0.25, -0.5, unit, phase, Some(Point::new(1., -2.)));
+            r.local_scroll(kind, 0.25, -0.5, unit, phase, Some(Point::new(1., -2.)), None);
             assert!(r.out.iter().any(|o| matches!(
                 o,
                 Output::Send {
@@ -626,5 +649,194 @@ fn source_wheel_preference_never_marks_continuous_or_pixel_events_as_steps() {
                 }
             )));
         }
+    }
+}
+
+fn pan_receiver(os: Os, target: Os) -> (Router, DeviceId) {
+    let origin = DeviceId([2; 32]);
+    let mut r = Router::new(
+        RouterConfig::new(
+            oink_foundation::session::Boot {
+                device_id: DeviceId([1; 32]),
+                nonce: [1; 16],
+            },
+            "target",
+            target,
+        ),
+        Arc::new(crate::SimpleLayout::default()),
+    );
+    r.epoch = 1;
+    r.test_connect(origin, 0);
+    r.set_peer_os(origin, os, 0);
+    r.focus_scope = Some(r.new_focus_scope());
+    r.cfg.settings.remote_scroll_speed = 1.5;
+    r.out.clear();
+    (r, origin)
+}
+
+fn receive_pan(r: &mut Router, origin: DeviceId, phase: ScrollPhase, inverted: Option<bool>) -> InjectEvent {
+    r.on_input(
+        origin,
+        origin,
+        0,
+        InputMsg::Scroll {
+            source: SourceKind::Touchpad,
+            dx: 2.,
+            dy: -4.,
+            unit: ScrollAmount::Pixels,
+            phase,
+            wheel_steps: None,
+            inverted,
+        },
+        0,
+    );
+    let Some(Output::Inject(event)) = r.out.pop() else {
+        panic!("missing {phase:?}")
+    };
+    event
+}
+
+#[test]
+fn mac_scroll_uses_one_direction_for_both_axes_through_momentum_and_cancellation() {
+    for (source, target, sign) in [
+        (false, false, 1.),
+        (false, true, -1.),
+        (true, false, -1.),
+        (true, true, 1.),
+    ] {
+        for bit in [None, Some(source)] {
+            let (mut r, origin) = pan_receiver(Os::MacOS, Os::MacOS);
+            // New senders override stale profile data. Old senders have only the profile.
+            r.peers.get_mut(&origin).unwrap().feel.natural_scroll_touchpad =
+                if bit.is_some() { !source } else { source };
+            r.feel.natural_scroll_touchpad = target;
+            for phase in [
+                ScrollPhase::Began,
+                ScrollPhase::Changed,
+                ScrollPhase::Ended,
+                ScrollPhase::MomentumBegan,
+                ScrollPhase::Momentum,
+                ScrollPhase::MomentumEnded,
+            ] {
+                assert_eq!(
+                    receive_pan(&mut r, origin, phase, bit),
+                    InjectEvent::Scroll {
+                        dx: sign * 3.,
+                        dy: sign * -6.,
+                        unit: ScrollUnit::Pixel,
+                        phase,
+                        inverted: Some(target),
+                    }
+                );
+                r.feel.natural_scroll_touchpad = !target;
+                r.peers.get_mut(&origin).unwrap().feel.natural_scroll_touchpad = !source;
+            }
+            for phase in [ScrollPhase::Began, ScrollPhase::Cancelled] {
+                assert_eq!(
+                    receive_pan(&mut r, origin, phase, Some(source)),
+                    InjectEvent::Scroll {
+                        dx: -sign * 3.,
+                        dy: sign * 6.,
+                        unit: ScrollUnit::Pixel,
+                        phase,
+                        inverted: Some(!target),
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn new_pan_refreshes_target_preference_without_reversing_older_inertia() {
+    use ScrollPhase::*;
+    let (mut r, origin) = pan_receiver(Os::MacOS, Os::MacOS);
+    r.set_mac_scroll_probe(|| true);
+    for (phase, target) in [
+        (Began, true),
+        (Ended, true),
+        (MomentumBegan, true),
+        (Began, false),
+        (Momentum, true),
+        (Changed, false),
+        (MomentumEnded, true),
+        (Ended, false),
+    ] {
+        let sign = if target { -1. } else { 1. };
+        assert_eq!(
+            receive_pan(&mut r, origin, phase, Some(false)),
+            InjectEvent::Scroll {
+                dx: sign * 3.,
+                dy: sign * -6.,
+                unit: ScrollUnit::Pixel,
+                phase,
+                inverted: Some(target),
+            }
+        );
+        r.set_mac_scroll_probe(|| false);
+    }
+}
+
+#[test]
+fn non_mac_sources_keep_existing_pan_direction() {
+    for os in [Os::Windows, Os::Other] {
+        let (mut r, origin) = pan_receiver(os, Os::MacOS);
+        r.set_mac_scroll_probe(|| panic!("unexpected preference read"));
+        assert_eq!(
+            receive_pan(&mut r, origin, ScrollPhase::Began, Some(true)),
+            InjectEvent::Scroll {
+                dx: 3.,
+                dy: -6.,
+                unit: ScrollUnit::Pixel,
+                phase: ScrollPhase::Began,
+                inverted: None,
+            }
+        );
+    }
+}
+
+#[test]
+fn unmarked_mac_swipe_uses_profile_at_begin_only() {
+    use oink_foundation::input::SwipeAxis;
+    for axis in [SwipeAxis::Horizontal, SwipeAxis::Vertical] {
+        for (os, bit, expected) in [
+            (Os::MacOS, None, Some(true)),
+            (Os::MacOS, Some(false), Some(false)),
+            (Os::Other, None, None),
+        ] {
+            let (mut r, origin) = pan_receiver(os, Os::MacOS);
+            r.peers.get_mut(&origin).unwrap().feel.natural_scroll_touchpad = true;
+            for phase in [GesturePhase::Began, GesturePhase::Changed, GesturePhase::Ended] {
+                let swipe = |inverted| Gesture::DockSwipe {
+                    axis,
+                    phase,
+                    progress: -0.5,
+                    velocity: 0.,
+                    inverted,
+                };
+                r.on_input(
+                    origin,
+                    origin,
+                    0,
+                    InputMsg::Gesture {
+                        source: SourceKind::Touchpad,
+                        gesture: swipe(bit),
+                    },
+                    0,
+                );
+                assert!(matches!(r.out.pop(), Some(Output::Inject(InjectEvent::Gesture(g))) if g == swipe(expected)));
+                r.peers.get_mut(&origin).unwrap().feel.natural_scroll_touchpad = false;
+            }
+        }
+    }
+}
+
+#[test]
+fn mac_scroll_marker_does_not_change_windows_output() {
+    for bit in [None, Some(false), Some(true)] {
+        let (mut r, origin) = pan_receiver(Os::MacOS, Os::Windows);
+        r.set_mac_scroll_probe(|| panic!("unexpected preference read"));
+        let event = receive_pan(&mut r, origin, ScrollPhase::Began, bit);
+        assert!(matches!(event, InjectEvent::TouchpadScroll { dx, dy, .. } if (dx, dy) == (3., -6.)));
     }
 }

@@ -1,6 +1,7 @@
 //! Windows policy, independent of Win32. Sampling and input only supply facts.
 //! Motion that starts between two qualifying samples and stays hidden for
 //! 100 ms enters (the macOS debounce); two consecutive failing samples exit.
+//! A cursor showing on the screen's outermost pixel is not a failing sample.
 //! Full-screen players and slides hide an idle cursor and show it again a
 //! frame or two after it moves, so a single hidden sample after the first
 //! move is not capture: a Windows test machine on 2026-11-11 entered and left
@@ -28,8 +29,25 @@ pub struct WindowsSample {
     /// Same monotonic clock as the motion timestamps, independent of router time.
     pub sampled_at: u64,
     pub fullscreen: bool,
+    /// The pointer is on the outermost pixel of the foreground window's monitor.
+    pub at_edge: bool,
     /// Drained since the preceding platform sample. Never replay a batch.
     pub motion: MotionBatch,
+}
+
+impl WindowsSample {
+    /// A cursor showing on the outermost pixel of a full-screen window says
+    /// nothing about the game. Unreal Engine answers WM_NCHITTEST there with
+    /// HTNOWHERE, so Windows, not the game, picks the cursor: a click shows the
+    /// system arrow even though the game keeps its own cursor hidden (measured
+    /// 2026-12-23: 0 of 502 samples inside the screen, 62% on the last row, up
+    /// to 0.7 s). An invisible cursor drifts to the edge and rests there, so
+    /// reading the arrow as a release opened the edge under the pointer.
+    /// Such a sample holds a confirmed capture; it never helps to enter one. A
+    /// game that really releases the pointer exits once it moves off the edge.
+    pub(super) fn edge_arrow(&self, s: &super::CaptureSample) -> bool {
+        self.fullscreen && self.at_edge && !s.hidden
+    }
 }
 
 /// Ignore zero displacement, buttons, wheels and invalid remote deltas.
@@ -70,6 +88,14 @@ impl Bounds {
             && self.bottom >= monitor.bottom
     }
 
+    /// On the first or last pixel row or column, not merely near it.
+    pub fn outermost_pixel(self, x: i32, y: i32) -> bool {
+        self.valid()
+            && (self.left..self.right).contains(&x)
+            && (self.top..self.bottom).contains(&y)
+            && (x == self.left || x == self.right - 1 || y == self.top || y == self.bottom - 1)
+    }
+
     pub fn confined(self, desktop: Self) -> bool {
         self.valid()
             && desktop.valid()
@@ -94,6 +120,9 @@ impl Detector {
             *self = Self::default();
         }
         self.foreground = Some(s.foreground);
+        if self.active && w.edge_arrow(&s) {
+            return true;
+        }
         let evidence = s.hidden && s.application_hidden != Some(false) && (s.confined || w.fullscreen);
         if let Some((previous_at, previous_evidence)) = self.previous {
             if evidence && previous_evidence {
@@ -139,6 +168,7 @@ mod tests {
             windows: Some(WindowsSample {
                 sampled_at: now,
                 fullscreen,
+                at_edge: false,
                 motion,
             }),
             hidden,
@@ -211,6 +241,80 @@ mod tests {
         enter(&mut d, 0, true, false);
         assert!(feed(&mut d, sample(200_000, false, true, false, &[])));
         assert!(!feed(&mut d, sample(250_000, false, true, false, &[])));
+    }
+
+    fn at_edge(mut s: CaptureSample) -> CaptureSample {
+        s.windows.as_mut().unwrap().at_edge = true;
+        s
+    }
+
+    #[test]
+    fn an_arrow_on_the_outermost_pixel_does_not_exit() {
+        // Unreal Engine, full screen, 2026-12-23: clicks with the hidden pointer
+        // resting on the last row showed the system arrow for up to 0.7 s.
+        let mut d = CaptureDetector::default();
+        enter(&mut d, 0, true, false);
+        for i in 4..40 {
+            assert!(feed(&mut d, at_edge(sample(i * 50_000, false, true, false, &[]))));
+        }
+        assert!(feed(&mut d, sample(2_000_000, true, true, false, &[])));
+        // The same cursor away from the edge is the game's own choice (a menu).
+        assert!(feed(&mut d, sample(2_050_000, false, true, false, &[])));
+        assert!(!feed(&mut d, sample(2_100_000, false, true, false, &[])));
+    }
+
+    #[test]
+    fn the_edge_neither_completes_nor_cancels_a_pending_exit() {
+        let mut d = CaptureDetector::default();
+        enter(&mut d, 0, true, false);
+        assert!(feed(&mut d, sample(200_000, false, true, false, &[])));
+        assert!(feed(&mut d, at_edge(sample(250_000, false, true, false, &[]))));
+        assert!(!feed(&mut d, sample(300_000, false, true, false, &[])));
+    }
+
+    #[test]
+    fn the_edge_does_not_hold_other_exits_or_help_entry() {
+        // Window no longer full screen.
+        let mut d = CaptureDetector::default();
+        enter(&mut d, 0, true, false);
+        assert!(feed(&mut d, at_edge(sample(200_000, false, false, false, &[]))));
+        assert!(!feed(&mut d, at_edge(sample(250_000, false, false, false, &[]))));
+        // Another foreground window.
+        enter(&mut d, 300_000, true, false);
+        let mut other = at_edge(sample(500_000, false, true, false, &[]));
+        other.foreground += 1;
+        assert!(!feed(&mut d, other));
+        // Touch or pen input is not an arrow drawn over the game.
+        let mut d = CaptureDetector::default();
+        enter(&mut d, 0, true, false);
+        for (now, active) in [(200_000, true), (250_000, false)] {
+            let mut touch = at_edge(sample(now, true, true, false, &[]));
+            touch.application_hidden = Some(false);
+            assert_eq!(feed(&mut d, touch), active);
+        }
+        // A video player that shows its cursor at the edge still never enters.
+        let mut d = CaptureDetector::default();
+        assert!(!feed(&mut d, at_edge(sample(0, true, true, false, &[]))));
+        assert!(!feed(&mut d, at_edge(sample(50_000, true, true, false, &[25_000]))));
+        assert!(!feed(&mut d, at_edge(sample(100_000, false, true, false, &[75_000]))));
+        assert!(!feed(&mut d, at_edge(sample(150_000, true, true, false, &[]))));
+        assert!(!feed(&mut d, at_edge(sample(500_000, true, true, false, &[]))));
+    }
+
+    #[test]
+    fn outermost_pixel_is_exactly_one_pixel_wide() {
+        let monitor = Bounds {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        for (x, y) in [(-1920, 500), (-1, 500), (-900, 0), (-900, 1079), (-1, 1079)] {
+            assert!(monitor.outermost_pixel(x, y));
+        }
+        for (x, y) in [(-1919, 500), (-2, 500), (-900, 1), (-900, 1078), (0, 500), (-900, 1080)] {
+            assert!(!monitor.outermost_pixel(x, y));
+        }
     }
 
     #[test]

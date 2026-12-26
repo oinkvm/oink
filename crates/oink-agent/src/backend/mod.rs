@@ -1,7 +1,7 @@
 //! Native sharing host and its independent UI client.
 //!
 //! macOS: the LSUIElement backend owns input, overlays and the status item. One
-//! on-demand Tauri process owns both normal windows and the nonactivating panel.
+//! on-demand Tauri process owns the product windows.
 //! Windows: the SYSTEM service creates a user-session UIAccess backend; the
 //! normal-user Tauri process owns the tray and all WebViews. Neither platform
 //! automatically restarts a dead backend. UI loss never stops sharing.
@@ -121,71 +121,35 @@ fn claim_instance(data_dir: &std::path::Path) -> anyhow::Result<Option<crate::in
     }
 }
 
-/// Global desktop coordinates. macOS uses top-left logical points; Windows uses
-/// physical pixels and supplies the containing monitor's scale factor.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PanelRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PanelAnchor {
-    pub rect: PanelRect,
-    pub work_area: PanelRect,
-    pub scale_factor: f64,
-}
-
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 struct UiDelivery {
-    #[cfg(target_os = "macos")]
-    starting: Option<std::time::Instant>,
     ready: bool,
     pending: Option<ApiEvent>,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl UiDelivery {
-    #[cfg(target_os = "macos")]
-    fn should_launch(&self, event: &ApiEvent, running: bool) -> bool {
-        !running
-            && (opens_window(event)
-                || !self
-                    .starting
-                    .is_some_and(|start| start.elapsed() < std::time::Duration::from_secs(10)))
-    }
-
-    fn request(&mut self, event: ApiEvent, running: bool) -> bool {
+    fn request(&mut self, event: ApiEvent, running: bool) {
         if !self.ready || !running {
             self.pending = Some(event);
-            false
-        } else {
-            true
         }
     }
 
     fn ready(&mut self) -> Option<ApiEvent> {
         self.ready = true;
-        #[cfg(target_os = "macos")]
-        {
-            self.starting = None;
-        }
         self.pending.take()
     }
 }
 
 #[cfg(target_os = "macos")]
 static UI: Mutex<UiDelivery> = Mutex::new(UiDelivery {
-    starting: None,
     ready: false,
     pending: None,
 });
 
-/// Called over authenticated local IPC after the UI has subscribed. First-click
-/// coordinates are retained until then, rather than lost during WebView startup.
+/// Called over authenticated local IPC after the UI has subscribed. Window requests
+/// received during WebView startup are retained until then.
 pub(crate) fn ui_ready(node: &Node) {
     #[cfg(target_os = "macos")]
     {
@@ -232,15 +196,7 @@ fn deliver_ui(event: ApiEvent) -> anyhow::Result<()> {
     let mut ui = UI.lock().unwrap();
     let running = crate::instance::is_ui_running(&oink_foundation::paths::data_dir())
         .ok_or_else(|| std::io::Error::other("UI process ownership unavailable"))?;
-    let deliver_now = ui.request(event.clone(), running);
-    if deliver_now && matches!(event, ApiEvent::TogglePanel(_)) {
-        // Status clicks enter here directly. Publishing only after readiness
-        // prevents an initial toggle reaching a subscribed client both before
-        // ui_ready and again when the retained click is drained.
-        drop(ui);
-        node().map_err(std::io::Error::other)?.emit(event);
-        return Ok(());
-    }
+    ui.request(event, running);
     let exe = std::env::current_exe()?;
     let contents = exe
         .parent()
@@ -248,24 +204,19 @@ fn deliver_ui(event: ApiEvent) -> anyhow::Result<()> {
         .ok_or_else(|| std::io::Error::other("application Contents unavailable"))?;
     let helper = contents.join("Helpers/Oink.app");
     if running {
-        if opens_window(&event) {
-            // A resident helper needs a LaunchServices activation request as
-            // well as IPC. activate() in the other process does not inherit
-            // the outer app's launch/reopen permission. Without -n, this sends
-            // reopen to the same helper and leaves both process lifetimes intact.
-            let status = ui_launch_command(&helper, &oink_foundation::paths::data_dir(), true, false).status()?;
-            if !status.success() {
-                anyhow::bail!("UI LaunchServices activation failed: {status}");
-            }
+        // A resident helper needs a LaunchServices activation request as
+        // well as IPC. activate() in the other process does not inherit
+        // the outer app's launch/reopen permission. Without -n, this sends
+        // reopen to the same helper and leaves both process lifetimes intact.
+        let status = ui_launch_command(&helper, &oink_foundation::paths::data_dir(), false).status()?;
+        if !status.success() {
+            anyhow::bail!("UI LaunchServices activation failed: {status}");
         }
         return Ok(());
     }
-    if !ui.should_launch(&event, running) {
-        return Ok(());
-    }
     ui.ready = false;
-    tracing::info!(foreground = opens_window(&event), "launching UI helper");
-    let output = ui_launch_command(&helper, &oink_foundation::paths::data_dir(), opens_window(&event), true)
+    tracing::info!("launching UI helper");
+    let output = ui_launch_command(&helper, &oink_foundation::paths::data_dir(), true)
         .stderr(std::process::Stdio::piped())
         .output()?;
     if !output.status.success() {
@@ -276,9 +227,6 @@ fn deliver_ui(event: ApiEvent) -> anyhow::Result<()> {
         ))
         .into());
     }
-    // No watchdog or resident `open -W` process: a failed startup can be retried
-    // by the next user click after this bounded in-flight interval.
-    ui.starting = Some(std::time::Instant::now());
     Ok(())
 }
 
@@ -286,25 +234,18 @@ fn deliver_ui(event: ApiEvent) -> anyhow::Result<()> {
 fn ui_launch_command(
     helper: &std::path::Path,
     data_dir: &std::path::Path,
-    foreground: bool,
     new_instance: bool,
 ) -> std::process::Command {
     // LaunchServices assigns the helper its own application identity and WebKit
     // data responsibility. Directly executing Contents/MacOS inherits the
     // parent's responsibility and can attribute WebKit permissions to that app
     // (observed with a worktree dev bundle on macOS 26.6.2).
-    // Only panel starts use -g/--background. Passing -g for a user-requested main
-    // window leaves Regular UI inactive behind the previous app on macOS 26.6.2.
-    // A foreground launch lets LaunchServices transfer activation to the helper;
-    // panel starts retain LSUIElement/Accessory without creating a normal window.
+    // A foreground launch lets LaunchServices transfer activation to the helper.
     let mut home = std::ffi::OsString::from("OINK_HOME=");
     home.push(data_dir);
     let mut command = std::process::Command::new("/usr/bin/open");
     if new_instance {
         command.arg("-n");
-    }
-    if !foreground {
-        command.arg("-g");
     }
     command
         .arg(helper)
@@ -320,9 +261,6 @@ fn ui_launch_command(
         .arg(home)
         .arg("--env")
         .arg(format!("{}=0", oink_autostart::LOGIN_LAUNCH_ENV));
-    if !foreground {
-        command.args(["--args", "--background"]);
-    }
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -408,34 +346,15 @@ mod startup_tests {
     use std::sync::Arc;
 
     #[test]
-    fn first_panel_click_waits_for_subscription_and_is_consumed_once() {
+    fn first_window_request_waits_for_subscription_and_is_consumed_once() {
         let mut ui = UiDelivery::default();
-        let anchor = PanelAnchor {
-            rect: PanelRect {
-                x: 10.0,
-                y: 20.0,
-                width: 22.0,
-                height: 22.0,
-            },
-            work_area: PanelRect {
-                x: 0.0,
-                y: 24.0,
-                width: 1000.0,
-                height: 800.0,
-            },
-            scale_factor: 1.0,
-        };
-        assert!(!ui.request(ApiEvent::TogglePanel(anchor), false));
-        // A process may already own its lock and subscribe before acknowledging
-        // readiness. That click must still be retained, never published twice.
-        assert!(!ui.request(ApiEvent::TogglePanel(anchor), true));
-        assert!(matches!(ui.ready(), Some(ApiEvent::TogglePanel(a)) if a == anchor));
+        ui.request(ApiEvent::ShowWindow, false);
+        ui.request(ApiEvent::ShowWindow, true);
+        assert!(matches!(ui.ready(), Some(ApiEvent::ShowWindow)));
         assert!(ui.ready().is_none());
-        assert!(ui.request(ApiEvent::TogglePanel(anchor), true));
+        ui.request(ApiEvent::ShowWindow, true);
         assert!(ui.pending.is_none());
-        assert!(ui.request(ApiEvent::ShowWindow, true));
-        assert!(ui.pending.is_none());
-        assert!(!ui.request(ApiEvent::ShowWindow, false));
+        ui.request(ApiEvent::ShowWindow, false);
         assert!(matches!(ui.ready(), Some(ApiEvent::ShowWindow)));
     }
 
@@ -451,31 +370,17 @@ mod startup_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn manual_relaunch_retries_a_helper_that_exited_before_ready() {
-        let ui = UiDelivery {
-            starting: Some(std::time::Instant::now()),
-            ready: false,
-            pending: Some(ApiEvent::ShowWindow),
-        };
-        assert!(ui.should_launch(&ApiEvent::ShowWindow, false));
-        assert!(!ui.should_launch(&ApiEvent::ShowWindow, true));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn only_panel_launches_suppress_launchservices_activation() {
+    fn new_helper_uses_foreground_launchservices_activation() {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("Oink.app");
-        for foreground in [false, true] {
-            let command = ui_launch_command(&helper, dir.path(), foreground, true);
-            assert_eq!(command.get_program(), "/usr/bin/open");
-            let args: Vec<_> = command.get_args().collect();
-            assert!(args.contains(&std::ffi::OsStr::new("-n")));
-            assert!(args.contains(&helper.as_os_str()));
-            assert_eq!(args.contains(&std::ffi::OsStr::new("-g")), !foreground);
-            assert_eq!(args.contains(&std::ffi::OsStr::new("--background")), !foreground);
-            assert!(args.contains(&std::ffi::OsStr::new("OINK_LAUNCHED_AT_LOGIN=0")));
-        }
+        let command = ui_launch_command(&helper, dir.path(), true);
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        let args: Vec<_> = command.get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new("-n")));
+        assert!(args.contains(&helper.as_os_str()));
+        assert!(!args.contains(&std::ffi::OsStr::new("-g")));
+        assert!(!args.contains(&std::ffi::OsStr::new("--background")));
+        assert!(args.contains(&std::ffi::OsStr::new("OINK_LAUNCHED_AT_LOGIN=0")));
     }
 
     #[cfg(target_os = "macos")]
@@ -483,7 +388,7 @@ mod startup_tests {
     fn reopening_a_resident_helper_uses_launchservices_without_creating_another_instance() {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("Oink.app");
-        let command = ui_launch_command(&helper, dir.path(), true, false);
+        let command = ui_launch_command(&helper, dir.path(), false);
         let args: Vec<_> = command.get_args().collect();
         assert!(args.contains(&helper.as_os_str()));
         assert!(!args.contains(&std::ffi::OsStr::new("-n")));

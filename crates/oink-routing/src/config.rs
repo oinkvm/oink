@@ -126,10 +126,14 @@ pub struct RoutingSettings {
     pub edge_resistance_corner_fraction: f64,
     /// Platform damping profile and optional manual edge segments.
     pub damping: crate::damping::DampingConfig,
-    /// Show a cursor trail after a quick circle gesture; enabled by default.
+    /// Allow a cursor trail, by default after a quick circle gesture.
     /// Runtime projection of the local owner preference.
     #[serde(skip)]
     pub cursor_trail: bool,
+    /// Source-local trigger choice, default off and never published to peers:
+    /// ordinary motion shows the trail, without a circle gesture. Used only
+    /// while cursor_trail is on, which is the field 0.3.7 and older read.
+    pub cursor_trail_always: bool,
     #[serde(skip)]
     pub cursor_trail_duration_ms: u32,
     #[serde(skip)]
@@ -169,6 +173,7 @@ impl Default for RoutingSettings {
             edge_resistance_corner_fraction: 0.005,
             damping: Default::default(),
             cursor_trail: true,
+            cursor_trail_always: false,
             cursor_trail_duration_ms: oink_display::layout::DEFAULT_CURSOR_TRAIL_DURATION_MS,
             event_frequency: oink_display::layout::EventFrequency::default(),
         }
@@ -226,6 +231,15 @@ mod tests {
         assert!(absent.forward_injected_input);
         let explicit: RoutingSettings = serde_json::from_str(r#"{"forward_injected_input":false}"#).unwrap();
         assert!(!explicit.forward_injected_input);
+    }
+
+    #[test]
+    fn cursor_trail_defaults_to_the_circle_trigger() {
+        let absent: RoutingSettings = serde_json::from_str("{}").unwrap();
+        assert!(absent.cursor_trail);
+        assert!(!absent.cursor_trail_always);
+        let explicit: RoutingSettings = serde_json::from_str(r#"{"cursor_trail_always":true}"#).unwrap();
+        assert!(explicit.cursor_trail_always);
     }
 
     #[test]

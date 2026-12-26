@@ -13,3 +13,6 @@ __pycache__/
 
 # agent worktrees (Agent isolation: worktree)
 /.claude/worktrees/
+
+# Promo video material (copyrighted, local only)
+/promo/

@@ -32,6 +32,10 @@ pub struct Mask {
 pub trait TextRaster: Send + std::fmt::Debug {
     /// `cap`：大写字母 / 数字的高度（像素）；`bold`：较重的字重（数值、标题）。
     fn line(&self, text: &str, cap: f64, bold: bool) -> Mask;
+    /// Typographic advance for wrapping. Native fonts can skip bitmap creation.
+    fn measure(&self, text: &str, cap: f64, bold: bool) -> f64 {
+        self.line(text, cap, bold).advance
+    }
     /// Optional native color rendering onto an opaque destination. `origin` is
     /// the advance's left edge and cap top. False keeps the alpha-mask path for
     /// transparent surfaces or implementations that only provide coverage.
@@ -53,6 +57,10 @@ pub trait TextRaster: Send + std::fmt::Debug {
 pub struct StrokeText;
 
 impl TextRaster for StrokeText {
+    fn measure(&self, text: &str, cap: f64, _bold: bool) -> f64 {
+        super::raster::text_width(cap, text)
+    }
+
     fn line(&self, text: &str, cap: f64, _bold: bool) -> Mask {
         let pad = (cap * 0.15).ceil() + 1.0;
         let w = (super::raster::text_width(cap, text) + pad * 2.0).ceil().max(1.0) as usize;
@@ -140,6 +148,14 @@ pub struct Pen<'a> {
 impl<'a> Pen<'a> {
     pub fn new(canvas: &'a mut Canvas, font: &'a dyn TextRaster) -> Self {
         Self { canvas, font }
+    }
+
+    /// Draw at an already known left edge, without measuring a second time.
+    pub(crate) fn left(&mut self, x: f64, y: f64, cap: f64, text: &str, bold: bool, color: Color) {
+        if !self.font.paint_opaque(self.canvas, text, cap, bold, (x, y), color) {
+            let mask = self.font.line(text, cap, bold);
+            blit(self.canvas, &mask, x - mask.left, y, color);
+        }
     }
 
     /// 以 `cx` 为中线写一行字；`y` 是大写字母顶的位置。返回这行字的宽度。

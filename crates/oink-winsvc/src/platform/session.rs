@@ -1,5 +1,6 @@
 //! WTS observations are authority; session notifications only wake observers.
 use super::*;
+use crate::session_policy::{Connection, Session};
 use windows_sys::Win32::System::RemoteDesktop::*;
 
 fn number<T: Copy>(id: u32, class: WTS_INFO_CLASS) -> io::Result<T> {
@@ -23,7 +24,8 @@ fn number<T: Copy>(id: u32, class: WTS_INFO_CLASS) -> io::Result<T> {
         value
     }
 }
-fn observe(id: u32) -> crate::session_policy::Session {
+#[allow(non_upper_case_globals)] // WTS enum constants use Win32 spelling.
+fn observe(id: u32) -> Session {
     // The process session ID survives tscon; the transport and console attachment
     // change. A startup-only SM_REMOTESESSION check cannot track that.
     // Re-query WTS on every observation, including disconnected sessions. Unknown
@@ -33,11 +35,15 @@ fn observe(id: u32) -> crate::session_policy::Session {
     // Disconnect without tscon reported Disconnected/protocol 0 while another
     // session owned the console, so protocol 0 alone is not console authority.
     // Other editions/versions have not been measured.
-    crate::session_policy::Session {
+    Session {
         id,
         // SAFETY: read-only physical console query.
         physical_console: unsafe { WTSGetActiveConsoleSessionId() },
-        active: number::<i32>(id, WTSConnectState).is_ok_and(|state| state == WTSActive),
+        connection: match number::<WTS_CONNECTSTATE_CLASS>(id, WTSConnectState) {
+            Ok(WTSActive) => Connection::Active,
+            Ok(WTSDisconnected) => Connection::Disconnected,
+            _ => Connection::Other,
+        },
         protocol: number::<u16>(id, WTSClientProtocolType).ok(),
     }
 }
@@ -53,10 +59,10 @@ pub(super) fn startup_session(id: u32) -> (&'static str, String) {
     let detail = format!("session={id} WTSConnectState={state:?} WTSClientProtocolType={protocol:?} console={console}");
     let reason = match (state, protocol) {
         (Ok(WTSActive), Ok(p))
-            if (crate::session_policy::Session {
+            if (Session {
                 id,
                 physical_console: console,
-                active: true,
+                connection: Connection::Active,
                 protocol: Some(p),
             })
             .launch_allowed() =>
@@ -98,4 +104,9 @@ pub(super) fn active() -> io::Result<Vec<u32>> {
 
 pub fn current_launch_allowed() -> bool {
     session().is_ok_and(launch_allowed)
+}
+
+/// Re-evaluate each report: tscon can attach the same backend to the console.
+pub fn current_update_uses_ipc() -> bool {
+    session().is_ok_and(|id| observe(id).uses_ipc_health())
 }

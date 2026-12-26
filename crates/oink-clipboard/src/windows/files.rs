@@ -324,12 +324,29 @@ fn push_entry(out: &mut Vec<FileEntry>, stats: &mut ExpandStats, path: String, l
 }
 
 fn walk(dir: &Path, rel: &str, out: &mut Vec<FileEntry>, stats: &mut ExpandStats) {
+    // The user's folders decide the depth, so the unvisited siblings of every
+    // open level wait on the heap. Recursion used over 2 KiB of stack per level.
+    let mut pending = vec![(rel.to_owned(), children(dir, stats).into_iter())];
+    while let Some((parent, siblings)) = pending.last_mut() {
+        let Some((name, path, meta, descend)) = siblings.next() else {
+            pending.pop();
+            continue;
+        };
+        let relative = format!("{parent}/{name}");
+        push_entry(out, stats, relative.clone(), &path, &meta);
+        if descend {
+            pending.push((relative, children(&path, stats).into_iter()));
+        }
+    }
+}
+
+fn children(dir: &Path, stats: &mut ExpandStats) -> Vec<(String, PathBuf, std::fs::Metadata, bool)> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
             tracing::warn!("列出 {} 失败：{e}", dir.display());
             stats.unreadable += 1;
-            return;
+            return Vec::new();
         }
     };
     let mut children: Vec<(String, PathBuf, std::fs::Metadata, bool)> = Vec::new();
@@ -360,13 +377,7 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<FileEntry>, stats: &mut ExpandStats
         children.push((ent.file_name().to_string_lossy().into_owned(), path, meta, descend));
     }
     children.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, path, meta, descend) in children {
-        let rel_child = format!("{rel}/{name}");
-        push_entry(out, stats, rel_child.clone(), &path, &meta);
-        if descend {
-            walk(&path, &rel_child, out, stats);
-        }
-    }
+    children
 }
 
 /// 顶层条目的名字，一行一个（复制文件时同时提供的文本表示）。
@@ -664,6 +675,35 @@ mod tests {
     #[test]
     fn filetime_epoch() {
         assert_eq!(unix_ms_to_filetime(0), 116_444_736_000_000_000);
+    }
+
+    #[test]
+    fn expands_deep_trees_on_a_small_stack() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut leaf = root.clone();
+        for _ in 0..1100 {
+            leaf.push("d");
+            std::fs::create_dir(&leaf).unwrap();
+        }
+        let (entries, stats) = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn({
+                let root = root.clone();
+                move || expand(&[root])
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        while leaf != temp.path() {
+            std::fs::remove_dir(&leaf).unwrap();
+            leaf.pop();
+        }
+        assert_eq!(stats.unreadable, 0);
+        assert_eq!(entries.len(), 1101);
+        assert_eq!(entries[0].path, "root");
+        assert_eq!(entries[1100].path, format!("root{}", "/d".repeat(1100)));
     }
 
     #[test]

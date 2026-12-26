@@ -18,8 +18,8 @@ mod handle_leak_tests {
         service.received_sweep();
         {
             let journal = service.received.lock().unwrap();
-            assert!(journal.deliveries[&delivery.id].iter().all(|node| node.deleted));
-            assert!(journal.cleanup_complete.contains(&(delivery.id, usize::MAX)));
+            assert!(!journal.deliveries.contains_key(&delivery.id));
+            assert!(journal.retired.contains(&delivery.id));
         }
         // Retiring old names must never authorize cleanup of their replacements.
         std::fs::create_dir_all(delivery.file_path(0)).unwrap();
@@ -89,14 +89,7 @@ mod handle_leak_tests {
         drop(busy);
         service.received_sweep();
         assert!(!path.exists());
-        assert!(
-            service
-                .received
-                .lock()
-                .unwrap()
-                .cleanup_complete
-                .contains(&(delivery.id, 0))
-        );
+        assert!(service.received.lock().unwrap().retired.contains(&delivery.id));
     }
 
     /// Private regular files and absent paths only: no installed provider,
@@ -152,40 +145,53 @@ mod handle_leak_tests {
         run_handle_probe(1000);
     }
 
-    fn run_handle_probe(rounds: usize) {
+    fn handles() -> u32 {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-        fn handles() -> u32 {
-            let mut count = 0;
-            // SAFETY: own pseudo handle and valid count output; no owned handle.
-            let queried = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
-            assert_ne!(queried, 0);
-            count
+        let mut count = 0;
+        // SAFETY: own pseudo handle and valid count output; no owned handle.
+        let queried = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+        assert_ne!(queried, 0);
+        count
+    }
+
+    /// Handles kept by `rounds` calls: the smallest growth of several windows.
+    /// Windows components open and close handles of their own in this process,
+    /// so a single window can grow or shrink by twenty without any leak. A
+    /// leaking call adds its handles in every window.
+    fn retained(rounds: usize, mut round: impl FnMut()) -> i64 {
+        for _ in 0..rounds {
+            round();
         }
+        (0..5)
+            .map(|_| {
+                let before = i64::from(handles());
+                for _ in 0..rounds {
+                    round();
+                }
+                i64::from(handles()) - before
+            })
+            .min()
+            .unwrap()
+    }
+
+    fn run_handle_probe(rounds: usize) {
         let temp = tempfile::tempdir().unwrap();
         let present = temp.path().join("present");
         let missing = temp.path().join("missing");
         std::fs::write(&present, b"private").unwrap();
+        let mut leaked = Vec::new();
+        let leaking = retained(rounds, || leaked.push(std::fs::File::open(&present).unwrap()));
+        drop(leaked);
+        assert!(leaking * 2 > rounds as i64, "the probe missed a real leak: {leaking} in {rounds} rounds");
         let api = Api::load().unwrap();
-        let round = || {
+        let kept = retained(rounds, || {
             drop(protection::Protected::open(api.clone(), &present, CF_OPEN_FILE_FLAG_NONE).unwrap());
             let error = protection::Protected::open(api.clone(), &missing, CF_OPEN_FILE_FLAG_NONE)
                 .err()
                 .unwrap();
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        };
-        for _ in 0..rounds {
-            round();
-        }
-        let before = handles();
-        for _ in 0..rounds {
-            round();
-        }
-        let after = handles();
-        println!("CF protected opens: success={rounds} missing={rounds} handles_before={before} handles_after={after}");
-        assert!(
-            after <= before + 2,
-            "repeated opens retained {} handles",
-            after.saturating_sub(before)
-        );
+        });
+        println!("CF protected opens: success={rounds} missing={rounds} retained={kept} control={leaking}");
+        assert!(kept <= 2, "repeated opens retained {kept} handles");
     }
 }

@@ -205,42 +205,6 @@ pub enum Command {
     Cancel,
 }
 
-/// Sparkle's ready continuation can install on ordinary quit. Skip cancels that
-/// particular installer without persistently skipping its build; Dismiss does not.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReadyState {
-    #[default]
-    None,
-    Held,
-    Cancelling,
-    Authorized,
-}
-impl ReadyState {
-    pub fn ready(&mut self) {
-        *self = Self::Held;
-    }
-    pub fn cancel(&mut self) -> bool {
-        if *self == Self::Held {
-            *self = Self::Cancelling;
-            true
-        } else {
-            false
-        }
-    }
-    pub fn dismissed(&mut self) {
-        *self = Self::None;
-    }
-    pub fn authorize(&mut self) -> Result<(), Error> {
-        if *self != Self::Held {
-            return Err(Error::Transaction);
-        }
-        *self = Self::Authorized;
-        Ok(())
-    }
-    pub fn ordinary_quit_allowed(self) -> bool {
-        matches!(self, Self::None)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,17 +273,6 @@ mod tests {
         );
         let saved: Policy = serde_json::from_slice(&serde_json::to_vec(&policy).unwrap()).unwrap();
         assert_eq!(saved, policy);
-    }
-    #[test]
-    fn cancelling_ready_candidate_requires_ack_before_quit() {
-        let mut s = ReadyState::None;
-        s.ready();
-        assert!(!s.ordinary_quit_allowed());
-        assert!(s.cancel());
-        assert!(!s.ordinary_quit_allowed());
-        assert!(s.authorize().is_err());
-        s.dismissed();
-        assert!(s.ordinary_quit_allowed());
     }
 }
 

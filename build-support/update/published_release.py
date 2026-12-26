@@ -77,5 +77,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--release-tag', required=True)
     arguments = parser.parse_args()
+    print('Manual-check-only builds:', sorted(feed.manual_check_builds()))
     live = published(arguments.release_tag)
     print(f'Verified published {annotations(live)["channel"]} release ' + arguments.release_tag)

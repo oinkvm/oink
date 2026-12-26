@@ -81,6 +81,7 @@ impl crate::node::Node {
         }
         let mut initial = oink_display::layout::Layout::auto(&devices);
         initial.settings = current.settings;
+        initial.corner_blocks = current.corner_blocks;
         self.edit_layout(crate::layout_sync::Source::Manual, |layout| *layout = initial)
             .await
             .map_err(|message| crate::api::ApiError::Unavailable { message })?;

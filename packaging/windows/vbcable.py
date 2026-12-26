@@ -52,7 +52,7 @@ def verify_cleanup(tables):
     execute = {row[0]: row for row in tables.get('InstallExecuteSequence', [])}
     try:
         valid = (actions['CleanupMicrophone'][1:4] == ['3649', 'InstallerCA', 'CleanupMicrophone']
-                 and execute['CleanupMicrophone'][1] == 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE'
+                 and execute['CleanupMicrophone'][1] == 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval'
                  and int(execute['CheckQuiescence'][2]) < int(execute['CleanupMicrophone'][2])
                  < int(execute['CleanupUserData'][2]) < int(execute['InstallFinalize'][2])
                  and not any(row[0] == 'CleanupMicrophone' for row in tables.get('InstallUISequence', [])))
@@ -71,7 +71,7 @@ def verify_restart_prompt(tables):
     properties = dict(tables.get('Property', []))
     try:
         valid = (actions['CheckMicrophoneRestart'][1:4] == ['65', 'InstallerCA', 'CheckMicrophoneRestart']
-                 and execute['CheckMicrophoneRestart'][1] == 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE'
+                 and execute['CheckMicrophoneRestart'][1] == 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval'
                  and int(execute['InstallFinalize'][2]) < int(execute['CheckMicrophoneRestart'][2])
                  and properties.get('REBOOT') == 'ReallySuppress'
                  and not any(row[0] == 'CheckMicrophoneRestart' for row in tables.get('InstallUISequence', []))

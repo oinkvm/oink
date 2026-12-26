@@ -14,24 +14,6 @@ pub(super) enum State {
     Retained,
 }
 impl Offer {
-    pub(in crate::windows) fn target_consumed(&self, entry: usize) -> io::Result<()> {
-        let delivery = self.prepared.lock().unwrap().clone().ok_or(io::ErrorKind::NotFound)?;
-        let index = if let Some(nodes) = self.contents.descriptor_nodes()? {
-            let node = nodes.get(entry).ok_or(io::ErrorKind::InvalidInput)?.id;
-            self.service
-                .received
-                .lock()
-                .unwrap()
-                .sources
-                .get(&delivery.id)
-                .and_then(|source| source.nodes.iter().position(|entry| entry.id == node))
-                .ok_or(io::ErrorKind::NotFound)?
-        } else {
-            entry
-        };
-        self.service.target_consumed(delivery.id, index)
-    }
-
     pub(in crate::windows) fn move_completed(&self) -> io::Result<()> {
         let delivery = self.prepared.lock().unwrap().clone();
         let Some(delivery) = delivery else { return Ok(()) };
@@ -46,39 +28,14 @@ impl Offer {
     }
 }
 impl Service {
-    fn target_consumed(&self, id: u64, index: usize) -> io::Result<()> {
-        let mut journal = self.received.lock().unwrap();
-        if journal.cancelled.contains(&id)
-            || journal
-                .deliveries
-                .get(&id)
-                .and_then(|nodes| nodes.get(index))
-                .is_none_or(|node| node.deleted)
-        {
-            return Err(unavailable());
-        }
-        let previous = journal.consumed.get(&id).cloned();
-        journal.consumed.entry(id).or_default().insert(index);
-        let previous_move = journal.moves.get(&id).copied();
-        if let Err(error) = journal.save(&self.root) {
-            if let Some(previous) = previous {
-                journal.consumed.insert(id, previous);
-            } else {
-                journal.consumed.remove(&id);
-            }
-            if let Some(previous) = previous_move {
-                journal.moves.insert(id, previous);
-            }
-            return Err(error);
-        }
-        Ok(())
-    }
-
     fn mark_move(&self, id: u64) -> io::Result<()> {
         self.mark_move_with(id, State::Pending)
     }
     fn mark_move_with(&self, id: u64, next: State) -> io::Result<()> {
         let mut journal = self.received.lock().unwrap();
+        if journal.retired.contains(&id) {
+            return Ok(());
+        }
         if journal.cancelled.contains(&id) || !journal.deliveries.contains_key(&id) {
             return Err(unavailable());
         }
@@ -99,11 +56,29 @@ impl Service {
             return Err(error);
         }
         drop(journal);
-        if let Err(error) = self.finish_move(id, next) {
-            tracing::debug!(%error,"received MOVE deletion will retry");
+        if self.retry_move(id, next) {
+            self.queue.change(|work| {
+                work.batches.insert(id);
+            });
         }
         Ok(())
     }
+    pub(super) fn retry_move(&self, id: u64, intent: State) -> bool {
+        if let Err(error) = self.finish_move(id, intent) {
+            tracing::debug!(%error,"received MOVE deletion will retry");
+        }
+        if matches!(
+            self.received.lock().unwrap().moves.get(&id),
+            Some(State::Pending | State::Observed)
+        ) {
+            self.queue.retry(|work| {
+                work.batches.insert(id);
+            });
+            return false;
+        }
+        true
+    }
+    #[cfg(test)]
     pub(super) fn cleanup_moved(&self) {
         let pending: Vec<_> = self
             .received
@@ -157,6 +132,7 @@ impl Service {
                     .or_else(|| delivery.as_ref().map(|delivery| delivery.path.clone()))
             };
             let relocated = base.as_ref().is_some_and(|base| !path.starts_with(base));
+            let mut confirmed = false;
             let gone = if relocated {
                 true
             } else if intent == State::Observed {
@@ -164,7 +140,10 @@ impl Service {
                 // recalling data or excluding hydration/consumer handles.
                 match self.disk_identity(&path) {
                     Ok((owner, slot, _)) => owner != id || slot != index,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        confirmed = true;
+                        true
+                    }
                     Err(error) => return Err(error),
                 }
             } else {
@@ -182,11 +161,15 @@ impl Service {
                             // authority. No content, in-sync, residency or consumer
                             // proof is required after that native report.
                             file.delete()?;
+                            confirmed = true;
                             crate::cache::changed(&self.root);
                         }
                         true
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        confirmed = true;
+                        true
+                    }
                     Err(error) => return Err(error),
                 }
             };
@@ -202,6 +185,9 @@ impl Service {
                     continue;
                 }
                 current.deleted = true;
+            }
+            if confirmed {
+                journal.cleanup_complete.insert((id, index));
             }
             if let Some(delivery) = &delivery {
                 delivery.file(index).deleted.store(true, Ordering::Release);

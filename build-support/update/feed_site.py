@@ -13,12 +13,13 @@ import re
 import shutil
 import tempfile
 import xml.etree.ElementTree as ET
+import appcast_visibility
 import feed
 import feed_v2
 
 PLATFORMS = ('mac', 'windows')
-SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
-OINK = 'https://updates.oink.hachiwii.com/xml-namespaces/update'
+SPARKLE = appcast_visibility.SPARKLE
+OINK = appcast_visibility.OINK
 
 
 def files(folder):
@@ -44,7 +45,7 @@ def state_info(state):
     return reg
 
 
-def appcast(raw, config, channel, verify_signature=True):
+def appcast(raw, config, channel, verify_signature=True, *, allow_empty=False):
     # Sparkle 2.9.6 signs the exact XML bytes before this terminal comment.
     match = re.search(rb'<!-- sparkle-signatures:\nedSignature: ([A-Za-z0-9+/=]+)\nlength: ([0-9]+)\n-->\n\Z', raw)
     feed.require(match is not None and len(raw) <= feed.MAX_FEED, 'appcast_signature')
@@ -74,7 +75,7 @@ def appcast(raw, config, channel, verify_signature=True):
         feed.require(re.fullmatch('[0-9a-f]{64}', sha256), 'asset_digest')
         entry = {'build': int(build), 'version': version, 'url': url, 'length': length, 'sha256': sha256}
         entries.append(entry)
-    feed.require(entries and len({e['build'] for e in entries}) == len(entries), 'appcast_catalog')
+    feed.require((entries or allow_empty) and len({e['build'] for e in entries}) == len(entries), 'appcast_catalog')
     return entries
 
 
@@ -107,6 +108,8 @@ def verify_platform(state, platform, config, packages=False, signatures=True, ve
     else:
         records = {path for path in actual if feed_v2.MAC_RECORD.fullmatch(path)}
         feed.require(set(slot['catalog']) == set(actual) - v2 - records, 'mac_catalog')
+        archives = {'mac/' + name: feed.digest(raw) for name, raw in files(state / 'records/mac').items()}
+        feed.require(archives == slot.get('archives', {}) and set(archives) <= set(slot['catalog']), 'appcast_archive')
         verified = set()
         for path, record in slot['catalog'].items():
             match = re.fullmatch(r'mac/v1/mac-2026-01/(x64/)?(stable|beta)/appcast.xml', path)
@@ -114,8 +117,18 @@ def verify_platform(state, platform, config, packages=False, signatures=True, ve
                          record['developer_id_verified'] is True and record['notarized'] is True and
                          record['qualified_build'] == record['build'], 'mac_qualification')
             raw = (state / 'site' / path).read_bytes()
-            entries = appcast(raw, config, match[2], signatures and actual[path] != (verified_files or {}).get(path) and raw not in verified)
-            verified.add(raw)
+            full = (state / 'records' / path).read_bytes() if path in archives else raw
+            entries = appcast(full, config, match[2], signatures and full not in verified and
+                              feed.digest(full) != (verified_files or {}).get(path))
+            verified.add(full)
+            filtered = appcast_visibility.filtered_xml(full, slot.get('manual_checks', []))
+            if filtered is None:
+                feed.require(raw == full, 'v1_visibility')
+            else:
+                appcast(raw, config, match[2], signatures and raw not in verified, allow_empty=True)
+                verified.add(raw)
+                content = raw.rsplit(b'<!-- sparkle-signatures:', 1)[0]
+                feed.require(content in (filtered, filtered + b'\n'), 'v1_visibility')
             latest = max(entries, key=lambda entry: entry['build'])
             feed.require(all(record[k] == v for k, v in latest.items()) and re.fullmatch('[0-9a-f]{64}', record['sha256']), 'mac_catalog')
     # v2 manifests carry their own sequences and expiry; always verify their
@@ -134,13 +147,17 @@ def candidate(state, platform, output, catalog=None):
     reg = feed.registry(state)
     slot = copy.deepcopy(reg['platforms'][platform])
     slot['enabled'] = True
+    # Bound to each platform snapshot so a change can roll out sequentially
+    # while the other platform and the rollback snapshot still verify.
+    slot['manual_checks'] = sorted(feed.manual_check_builds())
     slot['files'] = {platform + '/' + name: feed.digest(raw) for name, raw in files(state / 'site' / platform).items()}
     if platform == 'mac':
-        # Manifest renewal carries no new appcast catalog.
+        slot['archives'] = {'mac/' + name: feed.digest(raw) for name, raw in files(state / 'records/mac').items()}
+        # Manifest renewal carries no new qualified ZIPs.
         slot['catalog'] = feed.read(catalog) if catalog else slot.get('catalog', {})
         previous = reg['platforms']['mac']
         for path, record in slot['catalog'].items():
-            unchanged = (slot['files'].get(path) == previous['files'].get(path) and
+            unchanged = (appcast_visibility.full_digest(slot, path) == appcast_visibility.full_digest(previous, path) and
                          record == previous.get('catalog', {}).get(path))
             feed.require(unchanged or str(record['qualified_build']) == os.environ.get('OINK_UPDATE_QUALIFIED_BUILD'), 'update_not_qualified')
         for path, digest in slot['files'].items():
@@ -153,7 +170,9 @@ def candidate(state, platform, output, catalog=None):
     shutil.copytree(state / 'site' / platform, output / 'site' / platform)
     if platform == 'windows':
         proposal['feeds'] = reg['feeds']
-        shutil.copytree(state / 'records', output / 'records')
+        shutil.copytree(state / 'records', output / 'records', ignore=shutil.ignore_patterns('mac'))
+    elif slot['archives']:
+        shutil.copytree(state / 'records/mac', output / 'records/mac')
     # Verify in an isolated state whose only enabled platform is this candidate.
     isolated = copy.deepcopy(reg)
     isolated['platforms'][platform] = slot
@@ -174,6 +193,7 @@ def merge(state, proposal_dir, output, expected_revision):
     old, slot = reg['platforms'][platform], proposal['slot']
     feed.require(proposal['base_revision'] == old['revision'] == slot['revision'], 'platform_cas')
     feed.require(slot['enabled'] is True and slot['files'], 'implicit_delete')
+    feed.require(slot.get('manual_checks', []) == sorted(feed.manual_check_builds()), 'visibility_changed')
     feed.require(set(old['files']).issubset(slot['files']), 'implicit_delete')
     feed.require(set(files(proposal_dir / 'site')) == set(slot['files']) and
                  all(path.startswith(platform + '/') for path in slot['files']), 'candidate_prefix')
@@ -210,8 +230,10 @@ def merge(state, proposal_dir, output, expected_revision):
                     after = feed.loads(base64.b64decode(feed.read(output / 'site' / path)['payload']))
                     feed.require(after['sequence'] > before['sequence'], 'stale_candidate')
     else:
+        for name, raw in files(proposal_dir / 'records/mac').items():
+            feed.write(output / 'records/mac' / name, raw)
         for path, previous in old.get('catalog', {}).items():
-            if old['files'][path] != slot['files'][path]:
+            if appcast_visibility.full_digest(old, path) != appcast_visibility.full_digest(slot, path):
                 feed.require(slot['catalog'][path]['build'] > previous['build'], 'stale_candidate')
     for path in proposal['v2']:
         if path in old['files'] and old['files'][path] != slot['files'][path]:

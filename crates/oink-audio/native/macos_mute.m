@@ -86,8 +86,9 @@ int oink_audio_endpoint_read(void *opaque, float *volume, bool *muted, char *err
     if (atomic_load(&o->service_changed)) return 0;
     AudioDeviceID current = kAudioObjectUnknown;
     OSStatus status = endpoint_lookup(o->uid, &current);
+    if (status) { snprintf(error, capacity, "Resolve source endpoint: Core Audio status %d", (int)status); return -1; }
     if (!current || current != o->device) return 0;
-    if (!status) status = endpoint_controls(current, volume, muted);
+    status = endpoint_controls(current, volume, muted);
     if (status) { snprintf(error, capacity, "Read source endpoint controls: Core Audio status %d", (int)status); return -1; }
     // Readback closes notification-delivery races during startup/restoration.
     // No level is ever written, including after this ownership loss.
@@ -151,7 +152,7 @@ void *oink_audio_endpoint_open(const char *raw_uid, char *error, size_t capacity
                     atomic_store(&o->service_changed, true);
                 } else if (selector == kAudioHardwarePropertyDefaultOutputDevice) {
                     AudioDeviceID current = kAudioObjectUnknown;
-                    if (endpoint_default(&current) || current != o->initial_default)
+                    if (!endpoint_default(&current) && current && current != o->initial_default)
                         atomic_store(&o->default_changed, true);
                 } else if (selector == kAudioDevicePropertyVolumeScalar || selector == kAudioDevicePropertyVolumeDecibels) {
                     atomic_store(&o->revoked, true);
@@ -178,7 +179,13 @@ void *oink_audio_endpoint_open(const char *raw_uid, char *error, size_t capacity
         }
         // Registration must not hide a default switch during setup.
         AudioDeviceID current = kAudioObjectUnknown;
-        if (endpoint_default(&current) || current != o->initial_default)
+        status = endpoint_default(&current);
+        if (status || !current) {
+            snprintf(error, capacity, "Confirm default source endpoint: Core Audio status %d", (int)status);
+            oink_audio_endpoint_close((void *)CFBridgingRetain(o));
+            return NULL;
+        }
+        if (current != o->initial_default)
             atomic_store(&o->default_changed, true);
         return (void *)CFBridgingRetain(o);
     }
@@ -188,7 +195,8 @@ unsigned oink_audio_endpoint_flags(void *opaque) {
     OinkMuteObserver *o = (__bridge OinkMuteObserver *)opaque;
     return (atomic_load(&o->revoked) ? 1u : 0u) |
         (atomic_load(&o->mute_revoked) ? 2u : 0u) |
-        (atomic_load(&o->default_changed) ? 4u : 0u);
+        (atomic_load(&o->default_changed) ? 4u : 0u) |
+        (atomic_load(&o->service_changed) ? 8u : 0u);
 }
 
 int oink_audio_endpoint_set_mute(void *opaque, bool muted, bool release_only, char *error, size_t capacity) {

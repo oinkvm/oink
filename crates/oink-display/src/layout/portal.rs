@@ -70,6 +70,32 @@ impl Seg {
     }
 }
 
+/// Turn the blocked ends of an edge into walls. They are marked `blocked`, so
+/// trigger zones cannot reopen them; `open` is the result of [`super::open_edge`].
+pub(crate) fn block_corners(seg: Seg, open: Option<(f64, f64)>) -> Vec<Seg> {
+    let wall = |from, to| Seg {
+        from,
+        to,
+        portal: None,
+        blocked: true,
+    };
+    let Some((lo, hi)) = open else {
+        return vec![wall(seg.from, seg.to)];
+    };
+    let mut pieces = Vec::new();
+    if seg.from < lo {
+        pieces.push(wall(seg.from, seg.to.min(lo)));
+    }
+    let (from, to) = (seg.from.max(lo), seg.to.min(hi));
+    if from < to {
+        pieces.push(Seg { from, to, ..seg });
+    }
+    if seg.to > hi {
+        pieces.push(wall(seg.from.max(hi), seg.to));
+    }
+    pieces
+}
+
 /// 边的位置与沿边范围：`(at, lo, hi)`。
 pub(crate) fn edge(r: &Rect, side: Side) -> (f64, f64, f64) {
     match side {

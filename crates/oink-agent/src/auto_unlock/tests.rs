@@ -90,6 +90,8 @@ fn malformed_password_values_are_not_echoed_into_errors() {
 fn logon_failure_is_reported_as_incorrect_password() {
     let error = std::io::Error::from_raw_os_error(1326);
     assert_eq!(save_error(&error), "密码不正确");
+    let write_error = std::io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_WRITE_FAULT as i32);
+    assert_eq!(save_error(&write_error), "无法保存登录密码");
     assert_eq!(save_error(&std::io::Error::other("storage")), "无法保存登录密码");
 }
 

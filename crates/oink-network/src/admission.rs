@@ -255,6 +255,21 @@ pub fn request(state: &State, local: DeviceId, hash: [u8; 32], connected: u8) ->
         .into(),
     )?))
 }
+/// A released responder can authenticate this roster and return its full
+/// snapshot before it sees any potentially forked register from the dialer.
+pub fn request_roster(state: &State, local: DeviceId, hash: [u8; 32], connected: u8) -> v1::Result<Message> {
+    if !state.roster().contains(local) {
+        return Err(v1::ErrorCode::AuthenticationFailed.into());
+    }
+    Ok(Message::ConfigRequest(dto::Request::from_raw(
+        [
+            (2, connected.write()),
+            (6, state.roster().wire().write()),
+            (7, statement(state, local, hash)?.write()),
+        ]
+        .into(),
+    )?))
+}
 fn check_statement(
     admission: &dto::Admission,
     peer: DeviceId,
@@ -274,6 +289,33 @@ fn check_statement(
     }
     Ok(())
 }
+/// A v1 removed-member Reply is only a hint to offer a new PAKE. Never
+/// return the peer's state for adoption or feed it into member admission.
+pub fn mutual_removal(
+    current: &Roster,
+    local: DeviceId,
+    peer: DeviceId,
+    greeting: &Peer,
+    reply: &dto::Reply,
+) -> v1::Result<bool> {
+    let body = reply.state()?;
+    if body.variant()? != v1::schema::Open::Known(dto::ReplyStateKind::State)
+        || greeting.anchor()? != current.anchor()
+        || greeting.greeting.advert()?.count()? != 1
+        || !current.removed_only_peer(local, peer)?
+    {
+        return Ok(false);
+    }
+    let snapshot = dto::ReplySnapshot::from_raw(body.body()?)?.state()?;
+    let other = Roster::verify(snapshot.roster()?, current.anchor())?;
+    check_statement(&reply.admission()?, peer, current.anchor(), &other, greeting.hash()?)?;
+    Ok(snapshot.group()?.0 == current.anchor().group.0
+        && greeting.greeting.roster_digest()?.map(|v| v.0) == Some(other.digest()?)
+        && other.removed_only_peer(peer, local)?
+        && other.next_epoch(local)? > current.next_epoch(local)?
+        && current.next_epoch(peer)? > other.next_epoch(peer)?)
+}
+
 pub fn receive_request(
     current: &State,
     request: &dto::Request,
@@ -281,25 +323,27 @@ pub fn receive_request(
     peer: DeviceId,
     hash: [u8; 32],
 ) -> v1::Result<State> {
-    current.merge(&request_state(current, request, peer, hash)?, peer, local)
+    current.merge_member(&request_state(current, request, peer, hash)?, peer, local)
 }
 /// A retained active peer can convey a signed removal of this device during
 /// admission. The caller persists it before forming a fresh local group.
-pub fn request_revocation(
+#[derive(Debug)]
+pub enum Admission<T> {
+    Revoked(State),
+    Accepted(T),
+}
+
+pub fn admit_request(
     current: &State,
     request: &dto::Request,
     local: DeviceId,
     peer: DeviceId,
     hash: [u8; 32],
-) -> v1::Result<Option<State>> {
-    revocation(current, &request_state(current, request, peer, hash)?, local, peer)
+) -> v1::Result<Admission<State>> {
+    let incoming = request_state(current, request, peer, hash)?;
+    decide(current, &incoming, local, peer)
 }
-fn request_state(
-    current: &State,
-    request: &dto::Request,
-    peer: DeviceId,
-    hash: [u8; 32],
-) -> v1::Result<dto::GroupState> {
+fn request_state(current: &State, request: &dto::Request, peer: DeviceId, hash: [u8; 32]) -> v1::Result<State> {
     // An incoming roster cannot establish trust in its own sender.
     if !current.roster().contains(peer) {
         return Err(v1::ErrorCode::AuthenticationFailed.into());
@@ -317,9 +361,10 @@ fn request_state(
         raw.insert(3, roster.write());
         dto::GroupState::from_raw(raw)?
     };
-    let roster = Roster::verify(incoming.roster()?, current.roster().anchor())?;
-    check_statement(&request.admission()?, peer, current.roster().anchor(), &roster, hash)?;
-    Ok(incoming)
+    let anchor = current.roster().anchor();
+    State::verify_admission(incoming, anchor, |roster| {
+        check_statement(&request.admission()?, peer, anchor, roster, hash)
+    })
 }
 pub fn reply(state: &State, local: DeviceId, hash: [u8; 32], connected: u8) -> v1::Result<Message> {
     let snapshot = dto::ReplySnapshot::from_raw([(1, state.wire().write())].into())?;
@@ -351,39 +396,43 @@ pub fn receive_reply(
     hash: [u8; 32],
 ) -> v1::Result<ReplyAcceptance> {
     let incoming = reply_state(current, sent, reply, peer, hash)?;
-    let merged = current.merge(&incoming, peer, local)?;
-    let acknowledged = State::verify(incoming, current.roster().anchor())?;
-    Ok(ReplyAcceptance { merged, acknowledged })
+    let merged = current.merge_member(&incoming, peer, local)?;
+    Ok(ReplyAcceptance {
+        merged,
+        acknowledged: incoming,
+    })
 }
-pub fn reply_revocation(
+pub fn admit_reply(
     current: &State,
     sent: &State,
     reply: &dto::Reply,
     local: DeviceId,
     peer: DeviceId,
     hash: [u8; 32],
-) -> v1::Result<Option<State>> {
-    revocation(current, &reply_state(current, sent, reply, peer, hash)?, local, peer)
+) -> v1::Result<Admission<ReplyAcceptance>> {
+    let acknowledged = reply_state(current, sent, reply, peer, hash)?;
+    Ok(match decide(current, &acknowledged, local, peer)? {
+        Admission::Revoked(state) => Admission::Revoked(state),
+        Admission::Accepted(merged) => Admission::Accepted(ReplyAcceptance { merged, acknowledged }),
+    })
 }
-fn revocation(
-    current: &State,
-    incoming: &dto::GroupState,
-    local: DeviceId,
-    peer: DeviceId,
-) -> v1::Result<Option<State>> {
-    if !current.roster().contains(peer) || !current.roster().contains(local) {
-        return Ok(None);
+
+fn decide(current: &State, incoming: &State, local: DeviceId, peer: DeviceId) -> v1::Result<Admission<State>> {
+    // Only an already admitted pair can deliver a local revocation. Otherwise
+    // require both members in the union, as for ordinary admission.
+    if !current.roster().contains(local) {
+        return current.merge_member(incoming, peer, local).map(Admission::Accepted);
     }
-    let candidate = current.receive_update(incoming, peer, local)?;
-    Ok((!candidate.roster().contains(local)).then_some(candidate))
+    let candidate = current.merge_update(incoming, peer, local)?;
+    if !candidate.roster().contains(local) {
+        return Ok(Admission::Revoked(candidate));
+    }
+    if !candidate.roster().contains(peer) {
+        return Err(v1::ErrorCode::AuthenticationFailed.into());
+    }
+    Ok(Admission::Accepted(candidate))
 }
-fn reply_state(
-    current: &State,
-    sent: &State,
-    reply: &dto::Reply,
-    peer: DeviceId,
-    hash: [u8; 32],
-) -> v1::Result<dto::GroupState> {
+fn reply_state(current: &State, sent: &State, reply: &dto::Reply, peer: DeviceId, hash: [u8; 32]) -> v1::Result<State> {
     if !current.roster().contains(peer) {
         return Err(v1::ErrorCode::AuthenticationFailed.into());
     }
@@ -406,9 +455,10 @@ fn reply_state(
         }
         _ => return Err(v1::ErrorCode::UnsupportedValue.into()),
     };
-    let roster = Roster::verify(incoming.roster()?, current.roster().anchor())?;
-    check_statement(&reply.admission()?, peer, current.roster().anchor(), &roster, hash)?;
-    Ok(incoming)
+    let anchor = current.roster().anchor();
+    State::verify_admission(incoming, anchor, |roster| {
+        check_statement(&reply.admission()?, peer, anchor, roster, hash)
+    })
 }
 pub fn done(state: &State, hash: [u8; 32]) -> v1::Result<Message> {
     Ok(Message::ConfigDone(dto::Done::from_raw(
@@ -483,7 +533,7 @@ mod tests {
                 local.device_id,
                 "test".into(),
                 state.roster().anchor().group,
-                2,
+                state.roster().members().count() as u8,
                 44242,
                 "test".into(),
             ),
@@ -597,6 +647,70 @@ mod tests {
         assert!(receive_done(&joined, &done, [9; 32]).is_err());
     }
     #[test]
+    fn admission_verifies_each_input_and_union_once_and_keeps_the_peer_digest() {
+        use crate::roster::VERIFY_CALLS;
+        let (a, b, _, _) = boots();
+        let base = State::create(&a, "a", "test", 1).unwrap();
+        let joined = base
+            .with_roster(&base.roster().add(&a, b.id(), "b", "test", 2).unwrap())
+            .unwrap();
+        let hash = [8; 32];
+        let Message::ConfigRequest(req) = request(&joined, b.id(), hash, 0).unwrap() else {
+            panic!()
+        };
+        let Message::ConfigReply(rep) = reply(&joined, b.id(), hash, 0).unwrap() else {
+            panic!()
+        };
+        VERIFY_CALLS.set(0);
+        let Admission::Accepted(state) = admit_request(&joined, &req, a.id(), b.id(), hash).unwrap() else {
+            panic!()
+        };
+        assert_eq!(VERIFY_CALLS.get(), 2);
+        assert_eq!(state.digest().unwrap(), joined.digest().unwrap());
+
+        VERIFY_CALLS.set(0);
+        let Admission::Accepted(reply) = admit_reply(&joined, &joined, &rep, a.id(), b.id(), hash).unwrap() else {
+            panic!()
+        };
+        assert_eq!(VERIFY_CALLS.get(), 2);
+        assert_eq!(reply.merged.digest().unwrap(), joined.digest().unwrap());
+        assert_eq!(reply.acknowledged.digest().unwrap(), joined.digest().unwrap());
+        assert!(admit_request(&joined, &req, a.id(), b.id(), [9; 32]).is_err());
+
+        // A different roster from the same peer cannot reuse prior validation.
+        let foreign = State::create(&b, "b", "test", 1).unwrap();
+        let Message::ConfigRequest(req) = request(&foreign, b.id(), hash, 0).unwrap() else {
+            panic!()
+        };
+        VERIFY_CALLS.set(0);
+        assert!(admit_request(&joined, &req, a.id(), b.id(), hash).is_err());
+        assert_eq!(VERIFY_CALLS.get(), 1);
+    }
+
+    #[test]
+    fn admission_rejects_an_oversized_union_and_a_removed_sender() {
+        use crate::roster::MAX_MEMBERS;
+        let (a, b, _, _) = boots();
+        let base = State::create(&a, "a", "test", 1).unwrap();
+        let members = base.roster().add(&a, b.id(), "b", "test", 2).unwrap();
+        let mut full = members.clone();
+        for i in 2..MAX_MEMBERS {
+            full = full.add(&a, DeviceId([i as u8; 32]), "other", "test", 3).unwrap();
+        }
+        let current = base.with_roster(&full).unwrap();
+        let hash = [8; 32];
+        let extra = members.add(&b, DeviceId([99; 32]), "extra", "test", 4).unwrap();
+        let removed = members.remove(&a, b.id(), None, 5).unwrap();
+        for roster in [extra, removed] {
+            let incoming = base.with_roster(&roster).unwrap();
+            let Message::ConfigReply(rep) = reply(&incoming, b.id(), hash, 0).unwrap() else {
+                panic!()
+            };
+            assert!(admit_reply(&current, &current, &rep, a.id(), b.id(), hash).is_err());
+        }
+    }
+
+    #[test]
     fn repeated_membership_cycles_ignore_old_revocations_and_apply_the_latest_epoch() {
         let a = Identity::from_seed([1; 32]);
         let b = Identity::from_seed([2; 32]);
@@ -624,31 +738,21 @@ mod tests {
                 let Message::ConfigReply(reply) = reply(removed, a.id(), hash, 0).unwrap() else {
                     panic!()
                 };
-                assert!(
-                    reply_revocation(&current, &current, &reply, d.id(), a.id(), hash)
-                        .unwrap()
-                        .is_none()
-                );
-                let accepted = receive_reply(&current, &current, &reply, d.id(), a.id(), hash).unwrap();
+                let Admission::Accepted(accepted) =
+                    admit_reply(&current, &current, &reply, d.id(), a.id(), hash).unwrap()
+                else {
+                    panic!("stale revocation");
+                };
                 assert_eq!(accepted.merged.roster().member(d.id()).unwrap().epoch, add_epoch);
-                assert!(reply_revocation(&current, &current, &reply, d.id(), a.id(), [9; 32]).is_err());
+                assert!(admit_reply(&current, &current, &reply, d.id(), a.id(), [9; 32]).is_err());
                 let Message::ConfigRequest(request) = request(removed, a.id(), hash, 0).unwrap() else {
                     panic!()
                 };
-                assert!(
-                    request_revocation(&current, &request, d.id(), a.id(), hash)
-                        .unwrap()
-                        .is_none()
-                );
-                assert_eq!(
-                    receive_request(&current, &request, d.id(), a.id(), hash)
-                        .unwrap()
-                        .roster()
-                        .member(d.id())
-                        .unwrap()
-                        .epoch,
-                    add_epoch
-                );
+                let Admission::Accepted(accepted) = admit_request(&current, &request, d.id(), a.id(), hash).unwrap()
+                else {
+                    panic!("stale revocation");
+                };
+                assert_eq!(accepted.roster().member(d.id()).unwrap().epoch, add_epoch);
             }
             let removed = current
                 .with_roster(&current.roster().remove(&a, d.id(), None, 4).unwrap())
@@ -658,9 +762,10 @@ mod tests {
             let Message::ConfigReply(reply) = reply(&removed, a.id(), hash, 0).unwrap() else {
                 panic!()
             };
-            let revoked = reply_revocation(&current, &current, &reply, d.id(), a.id(), hash)
-                .unwrap()
-                .expect("the current removal must revoke D");
+            let Admission::Revoked(revoked) = admit_reply(&current, &current, &reply, d.id(), a.id(), hash).unwrap()
+            else {
+                panic!("the current removal must revoke D");
+            };
             assert!(!revoked.roster().contains(d.id()));
             assert_eq!(revoked.roster().next_epoch(d.id()).unwrap(), remove_epoch + 1);
             old_removals.push(removed.clone());
@@ -684,9 +789,9 @@ mod tests {
         // Even a well-formed, correctly signed self-including roster cannot
         // bootstrap trust. Only our retained roster or PAKE can add this peer.
         assert!(receive_request(&initial, &request, a.id(), b.id(), hash).is_err());
-        assert!(request_revocation(&initial, &request, a.id(), b.id(), hash).is_err());
+        assert!(admit_request(&initial, &request, a.id(), b.id(), hash).is_err());
         assert!(receive_reply(&initial, &initial, &reply, a.id(), b.id(), hash).is_err());
-        assert!(reply_revocation(&initial, &initial, &reply, a.id(), b.id(), hash).is_err());
+        assert!(admit_reply(&initial, &initial, &reply, a.id(), b.id(), hash).is_err());
         crate::identity::STRICT_VERIFICATIONS.with(|count| count.set(0));
         assert!(receive_request(&joined, &request, a.id(), b.id(), hash).is_ok());
         assert!(receive_reply(&joined, &joined, &reply, a.id(), b.id(), hash).is_ok());
@@ -706,7 +811,10 @@ mod tests {
         // A retained local edit lands after Request, before the frozen Reply.
         let current = joined.reconcile_pointer_slots(a.id()).unwrap();
         assert_ne!(current.digest().unwrap(), joined.digest().unwrap());
-        let accepted = receive_reply(&current, &joined, &reply, a.id(), b.id(), hash).unwrap();
+        let Admission::Accepted(accepted) = admit_reply(&current, &joined, &reply, a.id(), b.id(), hash).unwrap()
+        else {
+            panic!("both peers remain members");
+        };
         assert_eq!(accepted.merged.digest().unwrap(), current.digest().unwrap());
         assert_eq!(accepted.acknowledged.digest().unwrap(), joined.digest().unwrap());
         let Message::ConfigDone(wrong) = done(&accepted.merged, hash).unwrap() else {
@@ -717,5 +825,85 @@ mod tests {
             panic!()
         };
         receive_done(&joined, &done, hash).unwrap();
+    }
+
+    #[test]
+    fn v037_repair_frames_and_roster_only_revocation() {
+        // Released v1 Hello, Info, PairRequest, PAKE, Request and Reply.
+        for text in [
+            include_str!("../../oink-protocol/tests/fixtures/v1/0d00.hex"),
+            include_str!("../../oink-protocol/tests/fixtures/v1/0d01.hex"),
+            include_str!("../../oink-protocol/tests/fixtures/v1/0d02.hex"),
+            include_str!("../../oink-protocol/tests/fixtures/v1/0d03.hex"),
+            include_str!("../../oink-protocol/tests/fixtures/v1/0d05.hex"),
+            include_str!("../../oink-protocol/tests/fixtures/v1/0d06.hex"),
+        ] {
+            let text = text.trim();
+            let bytes = (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect::<Vec<_>>();
+            let message = frame::OpaqueFrame::parse_exact(&bytes, v1::limits::CONFIG_FRAME)
+                .unwrap()
+                .decode()
+                .unwrap();
+            if let Message::ConfigRequest(request) = &message {
+                assert!(request.state().unwrap().is_none() && request.roster().unwrap().is_some());
+            }
+            assert_eq!(frame::encode(&message, v1::limits::CONFIG_FRAME).unwrap(), bytes);
+        }
+
+        let (a, b, ab, bb) = boots();
+        let base = State::create(&a, "a", "test", 1).unwrap();
+        let joined = base
+            .with_roster(&base.roster().add(&a, b.id(), "b", "test", 2).unwrap())
+            .unwrap();
+        let left = joined
+            .with_roster(&joined.roster().remove(&a, b.id(), None, 3).unwrap())
+            .unwrap();
+        let right = joined
+            .with_roster(&joined.roster().remove(&b, a.id(), None, 3).unwrap())
+            .unwrap();
+        let now = Instant::now();
+        let (pa, pb) = physical(ab, bb, now);
+        let (mut client, hello) = greeting(ab, bb, true, Some(pa), None, &left, now);
+        let (mut server, _) = greeting(bb, ab, false, Some(pb), None, &right, now);
+        let info = server.receive(&hello.unwrap(), now).unwrap().unwrap();
+        client.receive(&info, now).unwrap();
+        let peer = client.result().unwrap();
+        let hash = peer.hash().unwrap();
+        let Message::ConfigRequest(request) = request_roster(&left, a.id(), hash, 0).unwrap() else {
+            panic!()
+        };
+        assert!(request.state().unwrap().is_none() && request.grant().unwrap().is_none());
+        assert_eq!(request.roster().unwrap().as_ref(), Some(left.roster().wire()));
+        assert!(matches!(
+            admit_request(&joined, &request, b.id(), a.id(), hash).unwrap(),
+            Admission::Revoked(_)
+        ));
+        assert!(admit_request(&right, &request, b.id(), a.id(), hash).is_err());
+        let Message::ConfigReply(answer) = reply(&right, b.id(), hash, 0).unwrap() else {
+            panic!()
+        };
+        assert!(mutual_removal(left.roster(), a.id(), b.id(), peer, &answer).unwrap());
+        assert!(receive_reply(&left, &left, &answer, a.id(), b.id(), hash).is_err());
+        let Message::ConfigReply(stale) = reply(&joined, b.id(), hash, 0).unwrap() else {
+            panic!()
+        };
+        assert!(!mutual_removal(left.roster(), a.id(), b.id(), peer, &stale).unwrap());
+        let Message::ConfigReply(replay) = reply(&right, b.id(), [0; 32], 0).unwrap() else {
+            panic!()
+        };
+        assert!(mutual_removal(left.roster(), a.id(), b.id(), peer, &replay).is_err());
+        let c = Identity::from_seed([7; 32]);
+        let three = right.roster().add(&b, c.id(), "c", "test", 4).unwrap();
+        assert!(!three.removed_only_peer(b.id(), a.id()).unwrap());
+        assert!(
+            !three
+                .remove(&b, c.id(), None, 5)
+                .unwrap()
+                .removed_only_peer(b.id(), a.id())
+                .unwrap()
+        );
     }
 }

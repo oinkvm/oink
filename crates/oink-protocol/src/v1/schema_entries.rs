@@ -282,6 +282,9 @@ dto_schemas! {
     TargetTransform,
     WallpaperSet,
     SavedCustomKeymap,
+    ControlLockFence,
+    ControlLockAck,
+    ControlSyncLock,
 }
 enum_schemas! {
     MouseButtonKind,GestureKind,GesturePhase,SwipeAxis,

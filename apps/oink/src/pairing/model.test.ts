@@ -39,3 +39,12 @@ it.each(['no_route','no_network_interface','peer_unreachable','socket_error','ne
     expect(message).not.toBe(language==='en'?'Unavailable':'不可用');
   }
 });
+
+it.each(['zh-Hans','zh-Hant','en','ja','ko','pt-BR'])('shows repair guidance only at the relevant stage in %s',language=>{
+  setLanguage(language);
+  for(const [stage,code] of [[1,28],[1,33],[5,30]]) {
+    const hint=pairProblemText({stage,code});
+    expect(hint).not.toBe(pairProblemText({code}));
+    expect(hint).not.toBe(pairProblemText({code:999}));
+  }
+});

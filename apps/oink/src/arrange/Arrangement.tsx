@@ -15,6 +15,7 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent a
 import { Icon, ICONS, Kbd, VisuallyHidden } from 'oink-ui';
 import { CORNERS, fitArrangement, bounds, clampMove, facingGap, cornerPoint, cornerClearance, pickRect, resizeAroundCenter, resizeFromCorner, sameRect, snap, } from './geometry';
 import type { Camera, Corner, Rect, Screen, SnapEdges } from './geometry';
+import { BlockedOutline } from './BlockedOutline';
 import { useSpringRects } from './springs';
 import { useVisible } from '../window/useVisible';
 import { cornerArcPath, useCornerShape } from './cornerShape';
@@ -22,7 +23,7 @@ import { cameraStore } from './cameraStore';
 import { growArrangementView, SpringCamera, visibleArrangement } from './camera';
 import { SnapFeedback } from './haptics';
 import { compactScreens } from './compaction';
-import { projectScreenRect } from './renderGeometry';
+import { alignEdges, paintEdges, pixelGrid, projectScreenRect } from './renderGeometry';
 export interface ArrangementSettings {
     showHotZones: boolean;
     snapping: boolean;
@@ -139,7 +140,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
     useEffect(() => {
         const shift = (e: KeyboardEvent) => {
             const d = drag.current;
-            if (e.key !== 'Shift' || !d)
+            if (e.key !== 'Shift' || !d || root.current?.closest('[inert]'))
                 return;
             const suppressed = e.type === 'keydown';
             if (d.snapSuppressed === suppressed)
@@ -530,7 +531,8 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
             const { screens, selectedId, settings } = latest.current;
-            if (!selectedId || e.defaultPrevented || e.altKey)
+            // Document listeners still see body events when a page covers the canvas.
+            if (!selectedId || e.defaultPrevented || e.altKey || root.current?.closest('[inert]'))
                 return;
             if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key))
                 return;
@@ -645,18 +647,24 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
     // solid ring on the screen, dashed bounding rectangle for its computer.
     const selectedScreen = screens.find(m => m.id === selectedId);
     const screenSelection = selectedScreen && editingScreen(selectedScreen) ? selectedScreen : undefined;
+    const grid = pixelGrid({ zoom, ox, oy }, pixelRatio, paintOrigin);
+    const edges = alignEdges(screens.map(s => springs.get(s.id) ?? s));
+    const tiles = screens.map((s, i) => {
+        const ra = springs.get('r:' + s.id) ?? { x: R, y: R, w: R, h: R };
+        const clampR = (v: number) => Math.max(0, Math.min(R, v));
+        return { r: springs.get(s.id) ?? s, edges: edges[i], painted: paintEdges(edges[i], grid),
+            rc: { nw: clampR(ra.x), ne: clampR(ra.y), sw: clampR(ra.w), se: clampR(ra.h) } };
+    });
+    const isMoving = (s: Screen) => !!active && (active.mode === 'screen' ? active.id === s.id : members(active.id).some(m => m.id === s.id));
+    const layer = (s: Screen) => isMoving(s) ? 3 : isSelected(s) ? 2 : 1;
     // Screen movement belongs to Pointer Events. Cancel a browser content drag
     // before it can take ownership and cancel the in-progress pointer gesture.
     return (<div ref={root} className="arr" data-hotzones={settings.showHotZones ? '' : undefined} data-interacting={active ? active.mode : undefined} data-corner={active?.corner} onPointerDown={onRootPointerDown} onDragStart={e => e.preventDefault()}>
-      {screens.map((s) => {
-            const r = springs.get(s.id) ?? s;
-            const ra = springs.get('r:' + s.id) ?? { x: R, y: R, w: R, h: R };
-            const clampR = (v: number) => Math.max(0, Math.min(R, v));
-            const rc = { nw: clampR(ra.x), ne: clampR(ra.y), sw: clampR(ra.w), se: clampR(ra.h) };
-            const painted = projectScreenRect(r, { zoom, ox, oy }, pixelRatio, paintOrigin);
+      {screens.map((s, index) => {
+            const { r, rc, painted } = tiles[index];
             const W = painted.w;
             const H = painted.h;
-            const isActive = !!active && (active.mode === 'screen' ? active.id === s.id : members(active.id).some(m => m.id === s.id));
+            const isActive = isMoving(s);
             const alone = !!screenSelection && sameComputer(s, screenSelection);
             const selected = isSelected(s);
             // Group members are outlined and resized only by the group's rectangle.
@@ -665,7 +673,7 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
             const style = {
                 ...paintPosition(painted),
                 width: W, height: H,
-                zIndex: isActive ? 3 : selected ? 2 : 1,
+                zIndex: layer(s),
             } as CSSProperties;
             const hz = Math.max(14, Math.min(R * 1.2, W / 3, H / 3));
             const out = gap + 8;
@@ -706,6 +714,12 @@ export function Arrangement({ screens, platform = 'mac', geometryScreens = scree
                 })}
             </svg>}
           </div>);
+        })}
+      {/* One line per computer, above its own tiles and below those dragged over them. */}
+      {screens.filter((s, i) => screens.findIndex(m => sameComputer(s, m)) === i).map(s => {
+            const own = screens.flatMap((m, i) => sameComputer(s, m) ? [{ screen: m, tile: { edges: tiles[i].edges, radii: tiles[i].rc } }] : []);
+            return <BlockedOutline key={`blocked:${s.device ?? s.id}`} device={s.device} percent={s.cornerBlock ?? 0} tiles={own.map(o => o.tile)}
+                grid={grid} n={shape.n} zIndex={Math.max(...own.map(o => layer(o.screen)))}/>;
         })}
       {(grouped ? screens.filter(s => selectedGroup!.has(s.id)).slice(0, 1) : screens.filter((s, i) =>
             (s.groupSize ?? members(s.id).length) > 1

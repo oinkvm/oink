@@ -2,7 +2,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { shell } from '../api/client';
-import { useTrafficLightAlignment } from './useTrafficLightAlignment';
+import { titleTouchLayout, useTrafficLightAlignment } from './useTrafficLightAlignment';
 
 vi.mock('../api/transport', () => ({ inTauri: true }));
 vi.mock('../api/client', () => ({ shell: { titlebarCenter: vi.fn() } }));
@@ -30,6 +30,7 @@ describe('native traffic-light alignment', () => {
     vi.mocked(shell.titlebarCenter).mockResolvedValue(center);
     const {result} = mount(); await flush();
     expect(result.current).toBe(offset);
+    expect(shell.titlebarCenter).toHaveBeenLastCalledWith(null);
   });
   it('remeasures after resize/focus and resets when controls move to fullscreen chrome',async () => {
     vi.mocked(shell.titlebarCenter).mockResolvedValue(50);
@@ -53,5 +54,37 @@ describe('native traffic-light alignment', () => {
     unmount();
     act(() => window.dispatchEvent(new Event('focus'))); await flush();
     expect(shell.titlebarCenter).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('direct touch titlebar layout', () => {
+  it('reserves controls and native lights, including nested controls and the visible status', () => {
+    const bar = document.createElement('div');
+    bar.innerHTML = `<div class="mac-lights" style="visibility:hidden"></div><button></button>
+      <div class="win__title-center"><button role="switch"></button></div>
+      <div class="win__title-end"><input></div>`;
+    vi.spyOn(bar,'getBoundingClientRect').mockReturnValue({top:24,bottom:68} as DOMRect);
+    Array.from(bar.children).forEach((child,i) => {
+      vi.spyOn(child,'getBoundingClientRect').mockReturnValue({left:40+i*100,right:98+i*100} as DOMRect);
+    });
+    expect(titleTouchLayout(bar)).toEqual({width:window.innerWidth,top:24,bottom:68,blocked:[[40,98],[140,198],[340,398]]});
+    bar.children[2].setAttribute('data-shown','');
+    expect(titleTouchLayout(bar)?.blocked).toContainEqual([240,298]);
+    bar.setAttribute('data-maximized','');
+    expect(titleTouchLayout(bar)).toBeNull();
+  });
+  it('withdraws and restores the region when a modal covers the unchanged bar', async () => {
+    vi.mocked(shell.titlebarCenter).mockResolvedValue(46);
+    vi.stubGlobal('__OINK_TITLE_TOUCH__',true);
+    mount(); await flush();
+    const dialog = document.createElement('div');
+    dialog.setAttribute('aria-modal','true');
+    document.body.append(dialog);
+    try {
+      await Promise.resolve(); await flush();
+      expect(shell.titlebarCenter).toHaveBeenLastCalledWith(null);
+    } finally { dialog.remove(); }
+    await Promise.resolve(); await flush();
+    expect(shell.titlebarCenter).toHaveBeenLastCalledWith(expect.objectContaining({top:24}));
   });
 });

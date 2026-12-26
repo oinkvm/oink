@@ -3,7 +3,7 @@
 
 use oink_foundation::{DeviceId, Point, Rect};
 
-use crate::layout::{EffectiveLayout, ScreenId, Side};
+use crate::layout::{EffectiveLayout, ScreenId, Side, open_edge};
 
 /// A shallow slice of the neighbouring rectangle is translated across the seam.
 pub const DEPTH: f64 = 14.0 / 686.0;
@@ -65,6 +65,93 @@ pub fn edge_spans(host: Rect, others: &[(ScreenId, Rect)]) -> Vec<EdgeSpan> {
         Side::Left => 3,
     });
     spans
+}
+
+/// One stretch of a real screen edge that a corner block closes, along the edge
+/// in host global coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockedSpan {
+    pub side: Side,
+    pub from: f64,
+    pub to: f64,
+    /// The line turns here onto a sibling screen's edge (an inner corner of the
+    /// desktop), so a drawn band must reach around the turn.
+    pub turns_from: bool,
+    pub turns_to: bool,
+}
+
+/// Blocked stretches of each screen of one device's native desktop. An edge
+/// touching a sibling is left out there: the pointer crosses it as usual.
+pub fn blocked_spans(screens: &[Rect], percent: u8) -> Vec<Vec<BlockedSpan>> {
+    use crate::layout::facing::{facing, tolerance};
+    let eps = tolerance(screens);
+    let mut spans: Vec<Vec<BlockedSpan>> = vec![Vec::new(); screens.len()];
+    if percent == 0 {
+        return spans;
+    }
+    for (index, screen) in screens.iter().enumerate() {
+        for side in Side::ALL {
+            let (lo, hi) = if side.is_vertical() {
+                (screen.y, screen.bottom())
+            } else {
+                (screen.x, screen.right())
+            };
+            let mut blocked = match open_edge(lo, hi, percent) {
+                Some((a, b)) => vec![(lo, a), (b, hi)],
+                None => vec![(lo, hi)],
+            };
+            for (_, sibling) in screens.iter().enumerate().filter(|(i, _)| *i != index) {
+                if let Some(seam) = facing(*screen, *sibling, side, eps).filter(|f| f.gap <= eps) {
+                    blocked = blocked
+                        .into_iter()
+                        .flat_map(|(from, to)| [(from, to.min(seam.from)), (from.max(seam.to), to)])
+                        .filter(|(from, to)| to - from > eps)
+                        .collect();
+                }
+            }
+            spans[index].extend(blocked.into_iter().map(|(from, to)| BlockedSpan {
+                side,
+                from,
+                to,
+                turns_from: false,
+                turns_to: false,
+            }));
+        }
+    }
+    // Only a sibling's perpendicular edge ending at the same point is a turn.
+    let ends: Vec<(usize, bool, Point)> = spans
+        .iter()
+        .enumerate()
+        .flat_map(|(i, own)| {
+            own.iter().flat_map(move |span| {
+                [span.from, span.to].map(|along| (i, span.side.is_vertical(), span_point(screens[i], span.side, along)))
+            })
+        })
+        .collect();
+    for (i, own) in spans.iter_mut().enumerate() {
+        for span in own {
+            let turns = |along| {
+                let p = span_point(screens[i], span.side, along);
+                ends.iter().any(|(j, vertical, q)| {
+                    *j != i
+                        && *vertical != span.side.is_vertical()
+                        && (p.x - q.x).abs() <= eps
+                        && (p.y - q.y).abs() <= eps
+                })
+            };
+            (span.turns_from, span.turns_to) = (turns(span.from), turns(span.to));
+        }
+    }
+    spans
+}
+
+fn span_point(screen: Rect, side: Side, along: f64) -> Point {
+    match side {
+        Side::Left => Point::new(screen.x, along),
+        Side::Right => Point::new(screen.right(), along),
+        Side::Top => Point::new(along, screen.y),
+        Side::Bottom => Point::new(along, screen.bottom()),
+    }
 }
 
 /// Preview geometry is derived from every member's rigid computer transform.

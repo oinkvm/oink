@@ -244,10 +244,26 @@ impl Linked {
     }
     async fn metadata(&self, request: ContentMsg, budget: u64) -> io::Result<ContentMsg> {
         let mut channel = self.channel(&request, budget).await?;
+        // All Preparing frames share the original reply deadline. They do
+        // not complete a directory page or count as progress.
         let reply = self
-            .receive(channel.as_mut())
-            .await?
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
+            .bounded(async {
+                loop {
+                    let reply = self
+                        .receive(channel.as_mut())
+                        .await?
+                        .ok_or(io::ErrorKind::UnexpectedEof)?;
+                    let ContentMsg::Preparing { offer, node } = reply else {
+                        return Ok(reply);
+                    };
+                    if !matches!(request, ContentMsg::CloudLinkList { offer: expected, node: id, .. }
+                    if expected == offer && id == node)
+                    {
+                        return Err(unavailable(Unavailable::InvalidData));
+                    }
+                }
+            })
+            .await?;
         self.finish(channel.as_mut()).await?;
         Ok(reply)
     }
@@ -344,6 +360,24 @@ impl Namespace for Linked {
         self.0.runtime.block_on(self.selected(node))
     }
     fn open(&self, node: NodeId, version: u64, offset: u64) -> io::Result<FileReader> {
+        self.open_with_selection(node, version, offset, None)
+    }
+    fn open_selected(&self, entry: &FileNode) -> io::Result<FileReader> {
+        self.open_with_selection(entry.id, entry.version, 0, Some(entry))
+    }
+    fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Release);
+        self.0.changed.notify_waiters();
+    }
+}
+impl Linked {
+    fn open_with_selection(
+        &self,
+        node: NodeId,
+        version: u64,
+        offset: u64,
+        selected: Option<&FileNode>,
+    ) -> io::Result<FileReader> {
         let mut diagnostic =
             crate::copy_diagnostics::Read::file(self.descriptor().offer, node, crate::copy_diagnostics::Channel::Low);
         let result: io::Result<FileReader> = (|| {
@@ -351,12 +385,21 @@ impl Namespace for Linked {
             if self.descriptor().provisional {
                 return Err(unavailable(Unavailable::Permission));
             }
-            let entry = self.select(node)?;
+            let fresh;
+            let entry = if let Some(entry) = selected {
+                if entry.kind != NodeKind::File || !entry.valid() || entry.version == 0 {
+                    return Err(unavailable(Unavailable::InvalidData));
+                }
+                entry
+            } else {
+                fresh = self.select(node)?;
+                &fresh
+            };
             if version != entry.version {
                 return Err(unavailable(Unavailable::Superseded));
             }
             let ContentSize::Known(size) = entry.size else {
-                unreachable!()
+                return Err(unavailable(Unavailable::InvalidData));
             };
             if offset > size {
                 return Err(unavailable(Unavailable::InvalidData));
@@ -408,11 +451,6 @@ impl Namespace for Linked {
                 bytes: 0,
             }) as FileReader
         })
-    }
-
-    fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::Release);
-        self.0.changed.notify_waiters();
     }
 }
 struct Reader {

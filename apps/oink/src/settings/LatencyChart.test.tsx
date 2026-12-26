@@ -167,12 +167,12 @@ it('draws one continuous path for every measured second and keeps real missing s
   expect(path().match(/M/g)).toHaveLength(2);
 });
 
-it.each(['en', 'zh-Hans', 'ja', 'ko'] as const)('renders P90 and no jitter column in %s', async language => {
+it.each(['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'pt-BR'] as const)('renders P90 and no jitter column in %s', async language => {
   setLanguage(language);
   render(<LatencyChart span={60} active/>);
   await screen.findByRole('cell', {name:'Peer'});
   expect(screen.getByRole('columnheader', {name:'P90'})).toBeTruthy();
-  expect(screen.getByRole('cell', {name:'5.50 ms'})).toBeTruthy();
+  expect(screen.getByRole('cell', {name:language === 'pt-BR' ? '5,50 ms' : '5.50 ms'})).toBeTruthy();
   expect(screen.getAllByRole('columnheader')).toHaveLength(6);
 });
 
@@ -298,7 +298,7 @@ it('keeps independent chart choices for the session across Settings remounts', (
   act(()=>reopened.result.current[1](300));
 });
 
-it.each(['en','zh-Hans','ja','ko'] as const)('translates window controls and descriptions in %s', language => {
+it.each(['en','zh-Hans','zh-Hant','ja','ko','pt-BR'] as const)('translates window controls and descriptions in %s', language => {
   setLanguage(language);
   const onChange=vi.fn();
   const {container}=render(<ChartSpanToggle label="Quality" value={300} onChange={onChange}/>);

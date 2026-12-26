@@ -45,11 +45,10 @@ const K_IO_REGISTRY_ITERATE_RECURSIVELY: u32 = 1;
 const K_IO_REGISTRY_ITERATE_PARENTS: u32 = 2;
 
 /// 一个输入设备的描述（诊断输出用）。
-#[derive(Clone, Debug)]
-pub(crate) struct DeviceDesc {
-    pub kind: SourceKind,
-    pub class: String,
-    pub product: Option<String>,
+struct DeviceDesc {
+    kind: SourceKind,
+    class: String,
+    product: Option<String>,
 }
 
 fn fns() -> Option<(CopyHidEventFn, GetSenderIdFn)> {
@@ -88,18 +87,18 @@ pub(crate) fn sender_id(event: &CGEvent) -> Option<u64> {
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<u64, DeviceDesc>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<u64, SourceKind>> = RefCell::new(HashMap::new());
 }
 
-/// 按 sender ID 查设备（线程局部缓存）。第一次见到某个设备时以 debug 级别记一条日志。
-pub(crate) fn describe(sender: u64) -> DeviceDesc {
-    if let Some(d) = CACHE.with(|c| c.borrow().get(&sender).cloned()) {
-        return d;
+/// 只缓存类型。设备名称只在首次识别时用于调试日志。
+pub(super) fn source_kind(sender: u64) -> SourceKind {
+    if let Some(kind) = CACHE.with(|c| c.borrow().get(&sender).copied()) {
+        return kind;
     }
     let d = lookup(sender);
     tracing::debug!(sender = format!("{sender:#x}"), class = %d.class, product = ?d.product, kind = ?d.kind, "新的输入设备");
-    CACHE.with(|c| c.borrow_mut().insert(sender, d.clone()));
-    d
+    CACHE.with(|c| c.borrow_mut().insert(sender, d.kind));
+    d.kind
 }
 
 fn lookup(sender: u64) -> DeviceDesc {

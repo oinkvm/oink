@@ -2,8 +2,9 @@
 //!
 //! - 截获：专用线程 + 消息循环（[`hook`]）。自身事件用 `dwExtraInfo` 的 [`inject::INJECT_TAG`]
 //!   或光标形状刷新专用 [`inject::SHAPE_REFRESH_TAG`] 识别并跳过；
-//!   其他程序注入的事件（`LLMHF_INJECTED` / `LLKHF_INJECTED`）照常上报，来源为 `Unknown`。
-//! - `Remote` 模式：鼠标移动一律吞掉，位移 = 钩子里的 `pt` − 移动前的光标位置（即停靠点，
+//!   系统标记为直触屏的兼容鼠标消息始终交给本机，主触点按下另行请求组焦点。
+//!   其他程序注入的事件按转发偏好处理，转发时来源为 `Unknown`。
+//! - `Remote` 模式：普通共享鼠标移动由钩子吞掉，位移 = 钩子里的 `pt` − 移动前的光标位置（即停靠点，
 //!   系统已按指针速度与「提高指针精确度」处理），事件不带光标位置；光标隐藏方案见 [`cursor`]。
 //!   进入 `Remote` 先隐藏再停靠，`restore_local` 在钩子线程上原子地「放光标、切模式、显示」（见 [`hook`]）。
 //! - 注入：见 [`inject`]。键码：HID ↔ Set 1 扫描码，见 [`keymap`]。
@@ -65,9 +66,7 @@ pub(crate) fn prelogin_backend() -> Result<Box<dyn InputBackend>, InputError> {
 }
 
 pub(crate) fn backend() -> Result<Box<dyn InputBackend>, InputError> {
-    if let Err(msg) = dpi::ensure_process_per_monitor_v2() {
-        tracing::warn!("{msg}");
-    }
+    dpi::set_process_per_monitor_v2();
     cursor::recover_if_needed();
     Ok(Box::new(WinInput::default()))
 }
@@ -111,6 +110,21 @@ fn run_actions(actions: &[WinAction]) -> Result<(), InputError> {
 }
 
 impl WinInput {
+    fn request_mode(&self, mode: CaptureMode, pointer_shortcut: bool) -> Result<(), InputError> {
+        let mode = if self.input_safety().active() {
+            mode
+        } else {
+            CaptureMode::Local
+        };
+        if hook::on_hook_thread() {
+            return hook::apply_mode_here(mode, pointer_shortcut);
+        }
+        let g = self.hook.lock().map_err(|_| InputError::Platform("锁已损坏".into()))?;
+        g.as_ref()
+            .ok_or(InputError::NotStarted)?
+            .set_mode(mode, pointer_shortcut)
+    }
+
     fn take_hook(&self) -> Option<hook::HookHandle> {
         self.hook.lock().ok().and_then(|mut g| g.take())
     }
@@ -316,16 +330,11 @@ impl InputBackend for WinInput {
     }
 
     fn set_mode(&self, mode: CaptureMode) -> Result<(), InputError> {
-        let mode = if self.input_safety().active() {
-            mode
-        } else {
-            CaptureMode::Local
-        };
-        if hook::on_hook_thread() {
-            return hook::apply_mode_here(mode);
-        }
-        let g = self.hook.lock().map_err(|_| InputError::Platform("锁已损坏".into()))?;
-        g.as_ref().ok_or(InputError::NotStarted)?.set_mode(mode)
+        self.request_mode(mode, false)
+    }
+
+    fn park_for_pointer_shortcut(&self, park: Point) -> Result<(), InputError> {
+        self.request_mode(CaptureMode::Remote { park }, true)
     }
 
     fn set_drag_anchor(&self, anchor: Option<oink_foundation::dnd::DragAnchor>) -> Result<(), InputError> {
@@ -364,7 +373,7 @@ impl InputBackend for WinInput {
         let g = self.hook.lock().map_err(|_| InputError::Platform("锁已损坏".into()))?;
         let hook = g.as_ref().ok_or(InputError::NotStarted)?;
         if secure {
-            hook.set_mode(CaptureMode::Local)?;
+            hook.set_mode(CaptureMode::Local, false)?;
         } else {
             hook.restore_local(at, None)?;
         }
@@ -470,7 +479,7 @@ impl InputBackend for WinInput {
         if !self.input_safety().active() {
             return Err(InputError::NotStarted);
         }
-        // Public session operation, on the interactive user's ordered worker.
+        // Public session operation on an interactive user worker.
         // Never request this from the session-0 broker or synthesize a SAS.
         // A successful return only starts the asynchronous lock request.
         // SAFETY: no pointers/handles; production callers run in the logged-in
@@ -604,6 +613,7 @@ impl InputBackend for WinInput {
                     dy: wheel.dy * remaining.1,
                     unit: wheel.unit,
                     phase: wheel.phase,
+                    inverted: None,
                 })
             }
             InjectEvent::Scroll { dx, dy, unit, .. } => {

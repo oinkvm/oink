@@ -54,7 +54,7 @@ pub(super) fn interactive_token(token: HANDLE) -> io::Result<bool> {
     ))
 }
 
-fn system_sid(sid: *mut c_void) -> bool {
+pub(super) fn system_sid(sid: *mut c_void) -> bool {
     // SAFETY: caller supplies a valid SID obtained from a Windows token or ACL.
     unsafe { IsWellKnownSid(sid, WinLocalSystemSid) != 0 }
 }
@@ -77,7 +77,7 @@ pub(super) fn privileged_sid(sid: *mut c_void) -> bool {
         equal
     }
 }
-fn acl_safe(path: &Path) -> io::Result<()> {
+pub(super) fn acl_safe(path: &Path) -> io::Result<()> {
     let name = wide(path.to_str().ok_or_else(denied)?);
     let (mut owner, mut acl, mut sd) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
     // SAFETY: Windows initializes descriptor and interior owner/DACL pointers; descriptor freed below.
@@ -98,43 +98,69 @@ fn acl_safe(path: &Path) -> io::Result<()> {
                 io::Error::from_raw_os_error(rc as i32),
             ));
         }
-        let result = (|| {
-            // Program Files may be owned by TrustedInstaller; require privileged owner on the
-            // application directory/files as well as Program Files itself.
-            if owner.is_null() || !privileged_sid(owner) || acl.is_null() {
-                return Err(denied());
-            }
-            for i in 0..u32::from((*acl).AceCount) {
-                let mut ace = ptr::null_mut();
-                check(GetAce(acl, i, &mut ace))?;
-                let header = &*ace.cast::<ACE_HEADER>();
-                if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
-                    continue;
-                }
-                if header.AceType == 0 {
-                    let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-                    let sid = ptr::addr_of!(allowed.SidStart).cast_mut().cast();
-                    const WRITE: u32 = GENERIC_ALL
-                        | GENERIC_WRITE
-                        | WRITE_DAC
-                        | WRITE_OWNER
-                        | DELETE
-                        | FILE_WRITE_DATA
-                        | FILE_APPEND_DATA
-                        | FILE_WRITE_EA
-                        | FILE_WRITE_ATTRIBUTES
-                        | FILE_DELETE_CHILD;
-                    if allowed.Mask & WRITE != 0 && !privileged_sid(sid) {
-                        return Err(denied());
-                    }
-                } else if header.AceType != 1 {
-                    return Err(denied());
-                }
-            }
-            Ok(())
-        })();
+        let result = validate_file_acl(owner, acl);
         LocalFree(sd);
         result
+    }
+}
+pub(super) fn acl_safe_handle(file: HANDLE) -> io::Result<()> {
+    let (mut owner, mut acl, mut sd) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+    // SAFETY: the caller owns a READ_CONTROL handle while this call runs.
+    unsafe {
+        let rc = GetSecurityInfo(
+            file,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut acl,
+            ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let result = validate_file_acl(owner, acl);
+        LocalFree(sd);
+        result
+    }
+}
+fn validate_file_acl(owner: PSID, acl: *mut ACL) -> io::Result<()> {
+    // SAFETY: both callers keep the OS descriptor containing these pointers alive.
+    unsafe {
+        // Program Files may be owned by TrustedInstaller; require privileged owner on the
+        // application directory/files as well as Program Files itself.
+        if owner.is_null() || !privileged_sid(owner) || acl.is_null() {
+            return Err(denied());
+        }
+        for i in 0..u32::from((*acl).AceCount) {
+            let mut ace = ptr::null_mut();
+            check(GetAce(acl, i, &mut ace))?;
+            let header = &*ace.cast::<ACE_HEADER>();
+            if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
+                continue;
+            }
+            if header.AceType == 0 {
+                let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                let sid = ptr::addr_of!(allowed.SidStart).cast_mut().cast();
+                const WRITE: u32 = GENERIC_ALL
+                    | GENERIC_WRITE
+                    | WRITE_DAC
+                    | WRITE_OWNER
+                    | DELETE
+                    | FILE_WRITE_DATA
+                    | FILE_APPEND_DATA
+                    | FILE_WRITE_EA
+                    | FILE_WRITE_ATTRIBUTES
+                    | FILE_DELETE_CHILD;
+                if allowed.Mask & WRITE != 0 && !privileged_sid(sid) {
+                    return Err(denied());
+                }
+            } else if header.AceType != 1 {
+                return Err(denied());
+            }
+        }
+        Ok(())
     }
 }
 pub(super) fn protected_file(path: &Path) -> io::Result<()> {
@@ -142,22 +168,37 @@ pub(super) fn protected_file(path: &Path) -> io::Result<()> {
     if path.parent() != Some(dir.as_path()) {
         return Err(denied());
     }
+    check_product_entry(path, false, acl_safe)
+}
+
+// Both callers supply a direct child of the fixed Oink directory. A writer
+// able to replace Oink can replace the checking service itself, so requiring
+// a strict Program Files ACL here protects nothing. Still reject redirection
+// all the way from the volume and check both Oink and its child.
+pub(super) fn check_product_entry(
+    path: &Path,
+    directory: bool,
+    mut check_acl: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(denied)?;
     let mut prefix = PathBuf::new();
     for c in path.components() {
         prefix.push(c);
-        if prefix.as_os_str().len() < 4 {
+        if matches!(c, std::path::Component::Prefix(_)) {
             continue;
         }
         let name = wide(prefix.to_str().ok_or_else(denied)?);
         // SAFETY: null terminated absolute path, read-only metadata query.
         let attrs = unsafe { GetFileAttributesW(name.as_ptr()) };
-        if attrs == INVALID_FILE_ATTRIBUTES || attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if attrs == INVALID_FILE_ATTRIBUTES
+            || attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || ((attrs & FILE_ATTRIBUTE_DIRECTORY != 0) != (directory || prefix != path))
+        {
             return Err(denied());
         }
     }
-    acl_safe(dir.parent().ok_or_else(denied)?)?;
-    acl_safe(&dir)?;
-    acl_safe(path)
+    check_acl(dir)?;
+    check_acl(path)
 }
 pub(super) fn image(process: HANDLE) -> io::Result<PathBuf> {
     let mut buf = [0u16; 32768];
@@ -484,6 +525,31 @@ pub(super) fn grant_token_query(sid: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod installation_tests {
     use super::*;
+
+    #[test]
+    fn product_acl_scope_starts_at_oink_for_binaries_and_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let product = temp.path().join("Oink");
+        let storage = product.join("maintenance");
+        std::fs::create_dir_all(&storage).unwrap();
+        let binary = product.join("app.exe");
+        std::fs::write(&binary, b"fixture").unwrap();
+        for (entry, directory) in [(&storage, true), (&binary, false)] {
+            let mut checked = Vec::new();
+            check_product_entry(entry, directory, |p| {
+                checked.push(p.to_owned());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(checked, [product.clone(), entry.to_owned()]);
+            for bad in [&product, entry] {
+                assert!(
+                    check_product_entry(entry, directory, |p| { if p == bad { Err(denied()) } else { Ok(()) } })
+                        .is_err()
+                );
+            }
+        }
+    }
 
     #[test]
     fn launch_pipe_requires_privileged_owner_and_no_unprivileged_server_rights() {

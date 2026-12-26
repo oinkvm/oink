@@ -133,11 +133,15 @@ impl TextRaster for SystemText {
             })
     }
     fn line(&self, text: &str, cap: f64, bold: bool) -> Mask {
-        render(text, cap, bold, self.medium).unwrap_or_default()
+        render(text, cap, bold, self.medium, false).unwrap_or_default()
+    }
+
+    fn measure(&self, text: &str, cap: f64, bold: bool) -> f64 {
+        render(text, cap, bold, self.medium, true).unwrap_or_default().advance
     }
 }
 
-fn render(text: &str, cap: f64, bold: bool, medium: u8) -> Option<Mask> {
+fn render(text: &str, cap: f64, bold: bool, medium: u8, measure_only: bool) -> Option<Mask> {
     let f = Font::new(bold, cap.max(1.0) / cap_ratio(bold, medium)?, medium)?;
     let wide: Vec<u16> = text.encode_utf16().collect();
     let mut size = SIZE::default();
@@ -150,6 +154,12 @@ fn render(text: &str, cap: f64, bold: bool, medium: u8) -> Option<Mask> {
         if !GetTextMetricsW(f.dc, &mut tm).as_bool() {
             return None;
         }
+    }
+    if measure_only {
+        return Some(Mask {
+            advance: f64::from(size.cx),
+            ..Mask::default()
+        });
     }
     let pad = (cap * 0.08).ceil().max(1.0) as i32;
     let (w, h) = ((size.cx + pad * 2).max(1), tm.tmHeight.max(1));

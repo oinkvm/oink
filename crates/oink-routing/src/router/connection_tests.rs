@@ -101,6 +101,7 @@ fn display_change_remaps_saved_positions_and_refreshes_remote_park() {
     r.pointer = Some(old.clone());
     r.exit_point = Some(old);
     r.ref_display = Some("removed".into());
+    r.fresh_join = false;
     r.holder = PEER;
     r.out.clear();
     let resized = display("primary", Rect::new(0., 0., 1512., 982.), true);
@@ -290,6 +291,13 @@ fn group_focus_status_distinguishes_bootstrap_claim_and_local_island() {
     r.focus_scope = Some(r.new_focus_scope());
     r.peers.get_mut(&PEER).unwrap().focus_ready = true;
     r.adopt_claim(1, PEER);
+    let waiting = r.group_focus_status();
+    assert!(waiting.valid && !waiting.participating && waiting.independent);
+    assert!(r.fresh_join_pending());
+    r.hand_off(
+        ScreenPos::new(ScreenId::new(PEER, "screen"), Point::new(10., 20.)),
+        None,
+    );
     let joined = r.group_focus_status();
     assert_eq!(joined.holder, Some(PEER));
     assert!(joined.valid && joined.participating && !joined.independent);
@@ -556,4 +564,67 @@ fn confirmed_focus_entry_is_not_replayed_on_a_later_reconnect() {
             ..
         }
     )));
+}
+
+#[test]
+fn forwarding_follows_real_handoffs_and_input_not_group_gossip() {
+    let mut r = router();
+    initialize(&mut r, true);
+    r.peers.get_mut(&PEER).unwrap().focus_ready = true;
+    r.focus_scope = Some(r.new_focus_scope());
+    r.last_pointer_source = Some(ME);
+    r.adopt_claim(1, PEER);
+    assert!(!r.forwarding_input(), "a bystander only learned the group focus");
+    r.send(
+        PEER,
+        Message::Input(InputMsg::HeldSync {
+            keys: vec![],
+            buttons: vec![],
+        }),
+    );
+    assert!(!r.forwarding_input());
+    r.send(PEER, Message::Input(InputMsg::Motion { seq: 1, dx: 2., dy: 0. }));
+    assert!(r.forwarding_input());
+    r.become_holder(2, None);
+    assert!(!r.forwarding_input());
+    r.last_pointer_source = Some(ME);
+    r.hand_off(
+        ScreenPos::new(ScreenId::new(PEER, "screen"), Point::new(40., 50.)),
+        None,
+    );
+    assert!(r.forwarding_input(), "before draining the first FocusEnter");
+    r.drain_outputs();
+    assert!(r.forwarding_input(), "stays active between events");
+    r.detach_input(PEER);
+    assert!(!r.forwarding_input());
+}
+
+#[test]
+fn receiving_control_ends_on_return_pause_or_disconnect() {
+    for action in ["return", "pause", "disconnect"] {
+        let mut r = router();
+        initialize(&mut r, true);
+        r.peers.get_mut(&PEER).unwrap().focus_ready = true;
+        r.input_message(
+            PEER,
+            Message::Control(ControlMsg::FocusEnter {
+                epoch: 1,
+                display: "screen".into(),
+                pos: Point::new(20., 20.),
+                scope: Some(r.new_focus_scope()),
+                pointer_source: Some(PEER),
+            }),
+            1,
+        );
+        assert!(r.forwarding_input());
+        match action {
+            "return" => r.hand_off(
+                ScreenPos::new(ScreenId::new(PEER, "screen"), Point::new(40., 50.)),
+                None,
+            ),
+            "pause" => r.set_input_suspended(true),
+            _ => r.detach_input(PEER),
+        }
+        assert!(!r.forwarding_input(), "{action}");
+    }
 }

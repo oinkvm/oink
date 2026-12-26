@@ -85,13 +85,16 @@ jobs:
           cp -R mac-input/site/mac feed-state/site/
           python build-support/update/feed_v2.py allocate --platform mac --release-build "$RELEASE_BUILD"
           python build-support/update/reserve.py
-      - name: Sign reserved Mac v2 manifests
+      - name: Sign reserved Mac v2 manifests and apply v1 visibility
         env:
           SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
         run: |
           python build-support/update/feed_v2.py sign --platform mac --tool-cache "$RUNNER_TEMP/sparkle"
-          mkdir -p mac-input/site/mac/v2
-          cp -R feed-state/site/mac/v2/. mac-input/site/mac/v2/
+          cp -R feed-state/site/mac/. mac-input/site/mac/
+          if [ -d feed-state/records/mac ]; then
+            mkdir -p mac-input/records
+            cp -R feed-state/records/mac mac-input/records/
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signed-macos-feed
@@ -122,6 +125,10 @@ jobs:
           OINK_UPDATE_QUALIFIED_BUILD: ${{ needs.sign.outputs.build }}
         run: |
           cp -R mac-input/site/mac feed-state/site/
+          if [ -d mac-input/records/mac ]; then
+            mkdir -p feed-state/records
+            cp -R mac-input/records/mac feed-state/records/
+          fi
           python3 build-support/update/feed_site.py candidate --platform mac --catalog mac-input/catalog.json --output mac-candidate
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -86,11 +86,51 @@ it('shows a local inspection IPC rejection in the dialog instead of retaining Ve
   await waitFor(()=>expect(within(dialog()!).queryByRole('alert')).toBeNull());
   expect(within(dialog()!).getByRole('status').textContent).toBe('Verifying');
 });
+it.each(['before','after'])('forgets a local drop rejected %s closing without canceling the feed download',async timing=>{
+  const {ApiFailure}=await import('../api/transport');
+  const busy=new ApiFailure({code:'update_failed',update_error:'busy',problem:{code:'state_conflict',unknownCode:null,nativeCode:null,retryAfterMs:null}});
+  const feed={...base,candidate:{...candidate,local_package:false},install_after_download:false};
+  mock.status={...feed,phase:'downloading',progress:42};
+  let reject!:(error:Error)=>void;
+  mock.update.mockImplementationOnce(()=>new Promise((_resolve,fail)=>{reject=fail;}));
+  const view=mainWindow();
+  act(()=>mock.receive!('/received/Oink.dmg'));
+  if(timing==='before'){
+    await act(async()=>reject(busy));
+    expect(within(dialog()!).getByRole('alert')).toBeTruthy();
+  }
+  fireEvent.click(within(dialog()!).getByRole('button',{name:/^(Close|Hide)$/}));
+  await waitFor(()=>expect(dialog()).toBeNull());
+  mock.status=feed;
+  view.rerender(<OinkProvider defaultMotion="reduced"><div className="win"><UpgradeButton/><UpgradeDialog container={null}/></div></OinkProvider>);
+  fireEvent.click(screen.getByRole('button',{name:'Complete update'}));
+  if(timing==='after')await act(async()=>reject(busy));
+  expect(buttons()).toEqual(['Releases','Cancel','Restart to update']);
+  expect(within(dialog()!).queryByRole('alert')).toBeNull();
+  fireEvent.click(within(dialog()!).getByRole('button',{name:'Cancel'}));
+  expect(mock.update).toHaveBeenCalledExactlyOnceWith({type:'open_local',path:'/received/Oink.dmg'});
+});
 it('shows the verification deadline as a terminal dialog error',()=>{
   mock.boot={platform:'windows'};mock.status={...base,phase:'failed',candidate:null,error:'verification_timeout'};
   mainWindow();act(()=>openUpdateDialog());
   expect(within(dialog()!).getByRole('alert').textContent).toBe('Package verification timed out. Oink is still running; please retry.');
   expect(buttons()).toEqual(['Releases','Close']);
+});
+
+it('offers release downloads when Windows does not have a complete Oink installation registration',()=>{
+  mock.status={...base,phase:'failed',candidate:null,error:'installation_registration'};
+  mainWindow();act(()=>openUpdateDialog());
+  expect(within(dialog()!).getByRole('alert').textContent).toContain('Windows does not list Oink as fully installed');
+  expect(buttons()).toEqual(['Close','Download installer']);
+  fireEvent.click(screen.getByRole('button',{name:'Download installer'}));
+  expect(mock.openUrl).toHaveBeenCalledWith('https://github.com/oinkvm/oink/releases/latest');
+});
+
+it('guides a user with an interrupted uninstall to the release page',()=>{
+  mock.status={...base,phase:'failed',candidate:null,error:'uninstall_interrupted'};
+  mainWindow();act(()=>openUpdateDialog());
+  expect(within(dialog()!).getByRole('alert').textContent).toContain("The last Oink uninstall didn't finish");
+  expect(buttons()).toEqual(['Close','Download installer']);
 });
 
 describe('phase content and button labels',()=>{
@@ -110,7 +150,7 @@ describe('phase content and button labels',()=>{
     ['installer_busy','Installer is busy',['Releases','Close']],
     ['committed','Update installed',['Releases','Close']],
     ['rolled_back','Previous version restored',['Releases','Close']],
-    ['repair_required','Installation repair required',['Releases','Close']],
+    ['repair_required','Installation repair required',['Close','Download installer']],
     // A failed check keeps no candidate and is retried from here.
     ['failed','',['Releases','Close','Check for updates'],{candidate:null,error:'network'}],
   ];
@@ -232,7 +272,7 @@ describe('progress',()=>{
 
 it('selects exact, parent and future update-note languages with English fallback',()=>{
   const notes={en:'English','zh-Hans':'中文',ja:'日本語',ko:'한국어',es:'Español','es-MX':'México',zh:'中文基础'};
-  for(const [language,expected] of [['ja-JP','日本語'],['KO-kr','한국어'],['es-MX','México'],['es-AR','Español'],['zh-Hant-TW','中文基础'],['de-DE','English']])
+  for(const [language,expected] of [['ja-JP','日本語'],['KO-kr','한국어'],['es-MX','México'],['es-AR','Español'],['pt-BR','English'],['zh-Hant-TW','中文基础'],['de-DE','English']])
     expect(releaseNotesForLanguage(notes,language)).toBe(expected);
 });
 
@@ -415,4 +455,19 @@ describe('feed rules',()=>{
     fireEvent.click(box);
     await waitFor(()=>expect(mock.update).toHaveBeenCalledExactlyOnceWith({type:'set_preferences',preferences:{checks_enabled:true,update_channel:'beta',install_after_download:false}}));
   });
+});
+
+it('explains why a local upgrade needs the previous MSI',()=>{
+  mock.status={...base,phase:'failed',candidate:null,error:'rollback_unavailable'};
+  mainWindow();act(()=>openUpdateDialog());
+  expect(within(dialog()!).getByRole('alert').textContent).toContain('current version');
+  expect(buttons()).toEqual(['Releases','Close']);
+});
+
+it('keeps a service repair refusal actionable even when a candidate is still present',()=>{
+  mock.status={...base,phase:'failed',error:'repair_required',failed_build:candidate.build};
+  mainWindow();act(()=>openUpdateDialog());
+  expect(buttons()).toEqual(['Close','Download installer']);
+  expect(within(dialog()!).getByRole('alert').textContent).toContain('pairings and settings');
+  expect(within(dialog()!).queryByRole('checkbox')).toBeNull();
 });

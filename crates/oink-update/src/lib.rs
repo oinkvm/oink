@@ -62,6 +62,10 @@ pub enum Error {
     Transaction,
     #[error("repair required")]
     RepairRequired,
+    #[error("Windows Installer does not have a complete Oink installation registration")]
+    InstallationRegistration,
+    #[error("the last Oink uninstall did not finish")]
+    UninstallInterrupted,
     #[error("protected state could not be persisted")]
     Storage,
     #[error("release trust is not configured")]
@@ -72,6 +76,8 @@ pub enum Error {
     VerificationTimeout,
     #[error("the package could not be read or downloaded from its file provider")]
     PackageUnavailable,
+    #[error("a verified installer for the current build is required for rollback")]
+    RollbackUnavailable,
 }
 
 /// Official packages inject one display version for every executable and receipt.

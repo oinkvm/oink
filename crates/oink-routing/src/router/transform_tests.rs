@@ -5,7 +5,7 @@ use oink_foundation::input_transform::{InputTransform, KeyMapping, KeyPreset, Ke
 const ME: DeviceId = DeviceId([1; 32]);
 const SOURCE: DeviceId = DeviceId([2; 32]);
 fn router(os: Os) -> Router {
-    Router::new(
+    let mut r = Router::new(
         RouterConfig::new(
             oink_foundation::session::Boot {
                 device_id: ME,
@@ -15,7 +15,9 @@ fn router(os: Os) -> Router {
             os,
         ),
         Arc::new(crate::SimpleLayout::new()),
-    )
+    );
+    r.fresh_join = false;
+    r
 }
 fn custom(from: KeyCode, to: KeyCode) -> KeyboardMapping {
     KeyboardMapping {
@@ -200,7 +202,7 @@ fn wheel_both_axes_reverse_but_continuous_input_never_does() {
             (SourceKind::Touchpad, ScrollPhase::None, 1.),
             (SourceKind::Mouse, ScrollPhase::Changed, 1.),
         ] {
-            r.inject_scroll(SOURCE, source, 2., 3., ScrollAmount::Lines, phase, None);
+            r.inject_scroll(SOURCE, source, 2., 3., ScrollAmount::Lines, phase, None, None);
             assert!(r.drain_outputs().iter().any(|o| matches!(o, Output::Inject(InjectEvent::Scroll { dx, dy, .. }) if dx.signum() == sign && dy.signum() == sign)));
         }
         for source in [SourceKind::Mouse, SourceKind::Touchpad] {
@@ -215,6 +217,7 @@ fn wheel_both_axes_reverse_but_continuous_input_never_does() {
                     unit: ScrollUnit::Line,
                     phase: ScrollPhase::None,
                     wheel_steps: None,
+                    inverted: None,
                 },
             };
             let inverted = source == SourceKind::Mouse;
@@ -853,7 +856,7 @@ fn modifier_probe_does_not_run_on_ticks_or_for_swallowed_remote_presses() {
 }
 
 #[test]
-fn replacement_local_up_retires_only_local_routes_and_their_physical_observations() {
+fn replacement_up_retires_local_routes_and_their_physical_observations() {
     for code in [KeyCode::LEFT_GUI, KeyCode::keyboard(4), KeyCode::ESCAPE] {
         let mut source = router(Os::Windows);
         source.test_connect(SOURCE, 0);
@@ -865,7 +868,7 @@ fn replacement_local_up_retires_only_local_routes_and_their_physical_observation
             time_us: 1,
             cursor: None,
         };
-        let retired = source.release_local_passed_key(&release, 1);
+        assert_eq!(source.on_local_event(&release, 1), Disposition::Pass);
         source.holder = SOURCE;
         source.retarget_modifiers();
         assert!(!source.drain_outputs().iter().any(|o| matches!(o,
@@ -874,7 +877,6 @@ fn replacement_local_up_retires_only_local_routes_and_their_physical_observation
         assert!(source.heartbeat_messages(SOURCE).iter().all(|m| !matches!(m,
             Message::Input(InputMsg::HeldSync { keys, .. }) if keys.contains(&code)
         )));
-        assert!(retired);
         assert!(!source.keys.contains_key(&code));
         assert!(!source.physical_keys.contains(&code));
         assert!(!source.lock_escape_keys.contains(&code));
@@ -885,50 +887,265 @@ fn replacement_local_up_retires_only_local_routes_and_their_physical_observation
     }
 }
 
-#[test]
-fn replacement_local_up_preserves_remote_crossed_and_locally_injected_press_routes() {
-    for targets in [
-        vec![Target::Remote(SOURCE)],
-        vec![Target::Local, Target::Remote(SOURCE)],
-        vec![Target::LocalInjected],
-    ] {
-        let mut source = router(Os::Windows);
-        source.keys.insert(KeyCode::LEFT_GUI, targets.clone());
-        source.physical_keys.insert(KeyCode::LEFT_GUI);
-        let release = CapturedEvent {
-            event: InputEvent::Key {
-                code: KeyCode::LEFT_GUI,
-                pressed: false,
-            },
+fn replacement_up(source: &mut Router, code: KeyCode) -> Disposition {
+    source.on_local_event(
+        &CapturedEvent {
+            event: InputEvent::Key { code, pressed: false },
             physical: false,
-            source: oink_foundation::input::SourceKind::Unknown,
-            time_us: 1,
+            source: SourceKind::Unknown,
+            time_us: 2,
             cursor: None,
+        },
+        2,
+    )
+}
+
+#[test]
+fn replacement_up_clears_remote_and_crossed_modifier_observations_including_gap() {
+    for crossed in [false, true] {
+        let mut source = router(Os::Windows);
+        source.test_connect(SOURCE, 0);
+        source.peers.get_mut(&SOURCE).unwrap().os = Os::Windows;
+        source.fresh_join = false;
+        let code = KeyCode::LEFT_CTRL;
+        let disposition = if crossed {
+            Disposition::Pass
+        } else {
+            Disposition::Swallow
         };
-        assert!(!source.release_local_passed_key(&release, 1));
-        assert_eq!(source.keys.get(&KeyCode::LEFT_GUI), Some(&targets));
-        assert!(source.physical_keys.contains(&KeyCode::LEFT_GUI));
-        assert!(source.drain_outputs().is_empty());
+        if !crossed {
+            source.holder = SOURCE;
+        }
+        assert_eq!(physical(&mut source, code, true), disposition);
+        source.holder = SOURCE;
+        source.retarget_modifiers();
+        assert!(source.keys[&code].contains(&Target::Remote(SOURCE)));
+        source.gap_input.modifiers.insert((ME, code), SOURCE);
+        source.gap_input.modifiers.insert((SOURCE, code), ME);
+        source.drain_outputs();
+        assert_eq!(replacement_up(&mut source, code), disposition);
+        assert!(!source.keys.contains_key(&code));
+        assert!(!source.physical_keys.contains(&code));
+        assert!(!source.lock_escape_keys.contains(&code));
+        assert!(!source.keyboard_pointer_modifiers().contains(&code));
+        assert!(!source.gap_input.modifiers.contains_key(&(ME, code)));
+        assert!(source.gap_input.modifiers.contains_key(&(SOURCE, code)));
+        assert_eq!(source.drain_outputs().iter().filter(|o| matches!(o,
+            Output::Send {to: SOURCE, msg: Message::Input(InputMsg::Key {code: sent, pressed: false}), ..} if *sent == code
+        )).count(), 1);
+        assert!(source.heartbeat_messages(SOURCE).iter().all(|m| !matches!(m,
+            Message::Input(InputMsg::HeldSync { keys, .. }) if keys.contains(&code)
+        )));
     }
 }
 
 #[test]
-fn forwarded_replacement_local_up_also_retires_the_local_physical_observation() {
-    let mut source = router(Os::Windows);
-    assert_eq!(physical(&mut source, KeyCode::LEFT_GUI, true), Disposition::Pass);
-    let release = CapturedEvent {
-        event: InputEvent::Key {
-            code: KeyCode::LEFT_GUI,
-            pressed: false,
-        },
-        physical: false,
-        source: oink_foundation::input::SourceKind::Unknown,
-        time_us: 1,
-        cursor: None,
+fn replacement_up_releases_the_original_mapping_only_after_the_last_source() {
+    thread_local! {
+        static EDGES: std::cell::RefCell<Vec<(KeyCode, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let code = KeyCode::LEFT_CTRL;
+    for original in [code, KeyCode::LEFT_GUI] {
+        for peer_first in [true, false] {
+            let mut r = router(Os::Windows);
+            r.test_connect(SOURCE, 0);
+            r.peers.get_mut(&SOURCE).unwrap().os = Os::Windows;
+            r.set_injected_key_observer(|key, held| EDGES.with_borrow_mut(|edges| edges.push((key, held))));
+            // Even the identity Ctrl is locally injected alongside a remap.
+            let mut transform = InputTransform::initial("windows");
+            transform.windows.keyboard = custom(KeyCode::LEFT_GUI, code);
+            r.set_local_input_transform(transform);
+            if peer_first {
+                r.target_key(SOURCE, code, true);
+            }
+            assert_eq!(physical(&mut r, original, true), Disposition::Swallow);
+            if !peer_first {
+                r.target_key(SOURCE, code, true);
+            }
+            assert_eq!(keys(&mut r), [(code, true)]);
+            assert_eq!(r.key_refs[&code], 2);
+            r.set_local_input_transform(InputTransform::initial("windows"));
+            assert_eq!(replacement_up(&mut r, original), Disposition::Swallow);
+            assert!(!r.keys.contains_key(&original));
+            assert!(!r.physical_keys.contains(&original));
+            assert!(!r.held[&ME].keys.contains_key(&original));
+            assert_eq!(r.key_refs[&code], 1);
+            EDGES.with_borrow(|edges| assert_eq!(edges.as_slice(), [(code, true)]));
+            assert!(keys(&mut r).is_empty());
+            r.target_key(SOURCE, code, false);
+            assert_eq!(keys(&mut r), [(code, false)]);
+            assert!(!r.key_refs.contains_key(&code));
+            assert_eq!(EDGES.take(), [(code, true), (code, false)]);
+        }
+    }
+}
+
+#[test]
+fn remapped_voice_modifier_does_not_replay_on_snapshot_repeat_focus_or_mapping_change() {
+    let mut b = router(Os::Windows);
+    b.test_connect(SOURCE, 0);
+    b.peers.get_mut(&SOURCE).unwrap().os = Os::Windows;
+    b.fresh_join = false;
+    let code = KeyCode::keyboard(4);
+    let mut transform = InputTransform::initial("windows");
+    transform.windows.keyboard = custom(code, KeyCode::RIGHT_ALT);
+    b.set_input_transforms([(SOURCE, transform)].into());
+    let press = |b: &mut Router, pressed| {
+        b.remote_press(
+            SOURCE,
+            SOURCE,
+            0,
+            HeldItem::Key(code),
+            pressed,
+            InputMsg::Key { code, pressed },
+        );
     };
-    assert_eq!(source.on_local_event(&release, 1), Disposition::Pass);
-    assert!(!source.keys.contains_key(&KeyCode::LEFT_GUI));
-    assert!(!source.physical_keys.contains(&KeyCode::LEFT_GUI));
-    assert!(!source.lock_escape_keys.contains(&KeyCode::LEFT_GUI));
-    assert!(!source.keyboard_pointer_modifiers().contains(&KeyCode::LEFT_GUI));
+    press(&mut b, true);
+    assert_eq!(keys(&mut b), [(KeyCode::RIGHT_ALT, true)]);
+    // The receiver's IME can change native state without an input message.
+    b.held_sync(SOURCE, SOURCE, &[code], &[]);
+    b.remote_repeat(SOURCE, 0, code, 1, InputMsg::KeyRepeat { code, n: 1 });
+    b.become_source(2, SOURCE);
+    b.become_holder(3, None);
+    b.set_input_transforms(Default::default());
+    press(&mut b, true);
+    b.remote_repeat(SOURCE, 0, code, 2, InputMsg::KeyRepeat { code, n: 2 });
+    assert!(keys(&mut b).is_empty());
+    press(&mut b, false);
+    assert_eq!(keys(&mut b), [(KeyCode::RIGHT_ALT, false)]);
+    b.held_sync(SOURCE, SOURCE, &[code], &[]);
+    press(&mut b, false);
+    assert!(keys(&mut b).is_empty());
+    assert!(!b.is_held(SOURCE, HeldItem::Key(code)));
+    assert!(b.key_refs.is_empty());
+}
+
+#[test]
+fn windows_num_lock_stays_native_across_focus_changes_even_with_other_mappings() {
+    let mut r = router(Os::Windows);
+    r.fresh_join = false;
+    r.test_connect(SOURCE, 0);
+    r.peers.get_mut(&SOURCE).unwrap().os = Os::MacOS;
+    let mut s = InputTransform::initial("windows");
+    s.windows.keyboard = custom(KeyCode::LEFT_CTRL, KeyCode::LEFT_ALT);
+    r.set_local_input_transform(s);
+    for next in [SOURCE, ME] {
+        assert_eq!(physical(&mut r, NUM_LOCK, true), Disposition::Pass);
+        r.holder = next;
+        r.retarget_modifiers();
+        assert_eq!(physical(&mut r, NUM_LOCK, true), Disposition::Pass);
+        assert_eq!(r.keys[&NUM_LOCK], [Target::Local]);
+        assert!(r.heartbeat_messages(SOURCE).iter().all(|m| !matches!(m,
+            Message::Input(InputMsg::HeldSync { keys, .. }) if keys.contains(&NUM_LOCK)
+        )));
+        assert_eq!(physical(&mut r, NUM_LOCK, false), Disposition::Pass);
+        assert!(!r.keys.contains_key(&NUM_LOCK));
+        assert!(!r.physical_keys.contains(&NUM_LOCK));
+        assert!(!r.drain_outputs().iter().any(|o| matches!(
+            o,
+            Output::Send {
+                msg: Message::Input(InputMsg::Key { .. } | InputMsg::KeyRepeat { .. }),
+                ..
+            } | Output::Inject(InjectEvent::Key { .. })
+        )));
+    }
+}
+
+#[test]
+fn legacy_num_lock_is_silent_but_mac_clear_and_explicit_key_maps_still_work() {
+    let digit = KeyCode::keyboard(0x60);
+    for source in [Os::Windows, Os::MacOS] {
+        for target in [Os::Windows, Os::MacOS] {
+            let mut r = router(target);
+            r.test_connect(SOURCE, 0);
+            r.peers.get_mut(&SOURCE).unwrap().os = source;
+            r.target_key(SOURCE, NUM_LOCK, true);
+            r.remote_repeat(SOURCE, 0, NUM_LOCK, 1, InputMsg::KeyRepeat { code: NUM_LOCK, n: 1 });
+            r.target_key(SOURCE, NUM_LOCK, false);
+            if source == Os::MacOS && target == Os::MacOS {
+                assert_eq!(keys(&mut r), [(NUM_LOCK, true), (NUM_LOCK, true), (NUM_LOCK, false)]);
+            } else {
+                assert!(keys(&mut r).is_empty());
+            }
+            for (from, to) in [(NUM_LOCK, digit), (digit, NUM_LOCK)] {
+                let mut s = InputTransform::default();
+                s.overrides.push(TargetOverride {
+                    target: ME,
+                    reverse_wheel: None,
+                    keyboard: Some(custom(from, to)),
+                });
+                r.set_input_transforms([(SOURCE, s)].into());
+                r.target_key(SOURCE, from, true);
+                r.set_input_transforms(HashMap::new());
+                r.target_key(SOURCE, from, false);
+                assert_eq!(keys(&mut r), [(to, true), (to, false)]);
+                assert!(r.key_refs.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn num_lock_and_numpad_hotkeys_and_target_overrides_precede_default_routing() {
+    for (code, name) in [(NUM_LOCK, "NumLock"), (KeyCode::keyboard(0x60), "Numpad8")] {
+        let mut r = router(Os::Windows);
+        r.test_connect(SOURCE, 0);
+        r.holder = SOURCE;
+        r.fresh_join = false;
+        let mut s = InputTransform::default();
+        s.overrides.push(TargetOverride {
+            target: SOURCE,
+            reverse_wheel: None,
+            keyboard: Some(custom(code, KeyCode::ESCAPE)),
+        });
+        r.set_local_input_transform(s);
+        r.set_hotkeys(vec![HotkeyBinding {
+            chord: crate::Chord::parse(&[name]).unwrap(),
+            action: "test".into(),
+        }]);
+        for pressed in [true, true, false] {
+            assert_eq!(physical(&mut r, code, pressed), Disposition::Swallow);
+        }
+        let out = r.drain_outputs();
+        assert_eq!(
+            out.iter()
+                .filter(|o| matches!(o, Output::Status(StatusEvent::Hotkey { .. })))
+                .count(),
+            1
+        );
+        assert!(!out.iter().any(|o| matches!(
+            o,
+            Output::Send {
+                msg: Message::Input(InputMsg::Key { .. }),
+                ..
+            }
+        )));
+        r.set_hotkeys(Vec::new());
+        assert_eq!(physical(&mut r, code, true), Disposition::Swallow);
+        r.set_local_input_transform(InputTransform::default());
+        r.holder = ME;
+        assert_eq!(physical(&mut r, code, false), Disposition::Swallow);
+        let sent: Vec<_> = r
+            .drain_outputs()
+            .into_iter()
+            .filter_map(|o| match o {
+                Output::Send {
+                    to: SOURCE,
+                    msg: Message::Input(InputMsg::Key { code, pressed }),
+                    ..
+                } => Some((code, pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [(code, true), (code, false)]);
+        assert!(!r.keys.contains_key(&code));
+
+        let mut disabled = InputTransform::initial("windows");
+        disabled.windows.keyboard = custom(code, KeyCode::NONE);
+        r.set_local_input_transform(disabled);
+        for pressed in [true, false] {
+            assert_eq!(physical(&mut r, code, pressed), Disposition::Swallow);
+        }
+        assert!(keys(&mut r).is_empty());
+    }
 }

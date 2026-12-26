@@ -1,5 +1,4 @@
 //! Read the user's UI language independently of the embedded browser profile.
-#[cfg(any(target_os = "macos", test))]
 use oink_agent::config::UiLanguage;
 
 #[cfg(target_os = "macos")]
@@ -47,9 +46,26 @@ pub fn preferred_languages() -> Vec<String> {
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub fn auto_language() -> UiLanguage {
     UiLanguage::Auto.resolve(preferred_languages().first().map(String::as_str).unwrap_or(""))
+}
+
+#[cfg(windows)]
+pub fn startup_language() -> UiLanguage {
+    use std::io::Read;
+    let read = || {
+        let path = oink_foundation::paths::data_dir().join(oink_agent::config::SETTINGS_FILE);
+        let file = std::fs::File::open(path).ok()?;
+        let value: serde_json::Value = serde_json::from_reader(file.take(8 * 1024 * 1024)).ok()?;
+        if value.get("schema")?.as_u64()? != 1 {
+            return None;
+        }
+        serde_json::from_value::<UiLanguage>(value.get("local")?.get("ui_language")?.clone()).ok()
+    };
+    match read().unwrap_or_default() {
+        UiLanguage::Auto => auto_language(),
+        language => language,
+    }
 }
 
 pub fn initialization_script() -> String {
@@ -58,6 +74,14 @@ pub fn initialization_script() -> String {
     format!(
         "Object.defineProperty(window, '__OINK_SYSTEM_LANGUAGES__', {{value: {}}});",
         serde_json::to_string(&preferred_languages()).expect("language strings are JSON")
+    )
+}
+
+#[cfg(windows)]
+pub fn startup_language_script() -> String {
+    format!(
+        "Object.defineProperty(window, '__OINK_STARTUP_LANGUAGE__', {{value: {}}});",
+        serde_json::to_string(&startup_language()).expect("UI language is JSON")
     )
 }
 

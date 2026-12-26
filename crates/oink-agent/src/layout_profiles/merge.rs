@@ -100,6 +100,7 @@ impl Catalog {
         for p in &source.active().content.placements {
             if !live.placements.iter().any(|v| v.device == p.device) {
                 live.placements.push(p.clone());
+                set_corner_block(&mut live, p.device, corner_block(&source.active().content, p.device));
                 live.native.extend(
                     source
                         .active()
@@ -138,6 +139,7 @@ impl Catalog {
                 target_members: &target_members,
                 current_members: &source_members.union(&target_members).copied().collect(),
                 live: &live,
+                projected_origins: &Default::default(),
             },
         )
     }

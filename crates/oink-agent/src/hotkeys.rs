@@ -301,18 +301,17 @@ impl Node {
 
     fn next_pointer_device(&self) -> Option<DeviceId> {
         let config = self.link_config().ok()?;
+        // A paused member remains online for configuration. Use the same
+        // input snapshot for the current holder and controllable peers.
+        let status = self.input_status().ok()?;
         let online = config
             .members()
             .members
             .iter()
-            .filter(|m| m.is_self || m.online)
+            .filter(|m| m.is_self || (m.online && status.peers.iter().any(|p| p.peer == m.device && p.online)))
             .map(|m| m.device)
             .collect::<Vec<_>>();
-        let current = self
-            .input_status()
-            .ok()
-            .and_then(|status| status.group_focus.holder)
-            .unwrap_or(self.id());
+        let current = status.group_focus.holder.unwrap_or(self.id());
         next_device(&online, &config.applied().device_order, current)
     }
 
@@ -818,6 +817,74 @@ mod tests {
         let slots = [(a, Some(0))].into();
         let saved = vec![hk(HotkeyAction::LockFocus, &["Alt", "Ctrl", "1"], true)];
         assert!(validate(&effective(Some(saved), &slots)).is_ok());
+    }
+
+    #[test]
+    fn next_pointer_skips_a_paused_member_that_remains_online() {
+        use crate::snapshot_tests::{Displays, common, start_with_clip};
+        crate::test_watchdog::run(module_path!(), "next pointer across pause", Some(4), async {
+            let dir = tempfile::tempdir().unwrap();
+            let configs = ["a", "b", "c"].map(|name| oink_test_support::network_config(dir.path().join(name), name, 0));
+            let a = start_with_clip(&configs[0], &Displays::new("a"), None).await;
+            let b = start_with_clip(&configs[1], &Displays::new("b"), None).await;
+            let c = start_with_clip(&configs[2], &Displays::new("c"), None).await;
+            common::pair(&a, &b).await;
+            common::pair(&a, &c).await;
+            common::active(&[&a, &b, &c]).await;
+            let config = a.link_config().unwrap();
+            common::until("all three devices in group order", || {
+                let order = config.applied();
+                order.device_order.len() == 3
+                    && [&b, &c]
+                        .iter()
+                        .all(|n| n.link_config().unwrap().applied().device_order == order.device_order)
+            })
+            .await;
+            let order = config.applied();
+            let mut nodes = [&a, &b, &c];
+            nodes.sort_by_key(|n| oink_network::device_order::sort_key(&order.device_order, n.id()));
+            let [source, middle, last] = nodes;
+            // The link becomes Ready before the config owner publishes its
+            // member table. Both input openings can finish in that interval.
+            let members = source.link_config().unwrap();
+            // A link change can also interrupt the other peer during the pause.
+            // Require both members online and the intended input sessions in each phase.
+            let ready = |paused: bool| {
+                let status = source.input_status().unwrap();
+                let table = members.members();
+                let online = |id| table.members.iter().any(|m| m.device == id && m.online);
+                let controllable = |id| status.peers.iter().any(|p| p.peer == id && p.online);
+                online(middle.id())
+                    && online(last.id())
+                    && controllable(last.id())
+                    && if paused {
+                        !status.peers.iter().any(|p| p.peer == middle.id() && p.attached)
+                    } else {
+                        controllable(middle.id())
+                    }
+            };
+            common::until("both peers are online and controllable", || ready(false)).await;
+            assert_eq!(source.next_pointer_device(), Some(middle.id()));
+
+            middle
+                .set_local_paused(crate::device_controls::runtime::fresh_request_id(), true)
+                .unwrap();
+            common::until("paused member detached, other member controllable", || {
+                middle.fully_paused() && !middle.pause_status().settling && ready(true)
+            })
+            .await;
+            assert_eq!(source.next_pointer_device(), Some(last.id()));
+
+            middle
+                .set_local_paused(crate::device_controls::runtime::fresh_request_id(), false)
+                .unwrap();
+            common::active(&nodes).await;
+            common::until("the resumed peer can be controlled again", || ready(false)).await;
+            assert_eq!(source.next_pointer_device(), Some(middle.id()));
+            for node in nodes {
+                node.shutdown().await;
+            }
+        });
     }
 
     #[test]

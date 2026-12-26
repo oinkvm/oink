@@ -7,6 +7,7 @@ import { useHistory } from './useHistory';
 
 // A native desktop fixture with negative origins, a step, a portrait screen,
 // and a single-screen computer. It uses the production adapter and group history.
+// `corner=20` in the URL gives every computer a corner block.
 function fixture(rearranged = false): Layout {
   const rows = [
     {
@@ -70,6 +71,7 @@ function fixture(rearranged = false): Layout {
       offset: 4500,
     },
   ];
+  const corner_block = Number(new URLSearchParams(location.search).get('corner') ?? 0);
   return {
     revision: 1,
     source: 'manual',
@@ -95,6 +97,7 @@ function fixture(rearranged = false): Layout {
         size: { w: row.w / 4096, h: row.h / 4096 },
         size_source: 'reported',
         gain: 1,
+        corner_block,
         hidden: false,
         device_disabled: false,
         online: true,

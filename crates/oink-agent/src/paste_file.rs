@@ -45,16 +45,20 @@ pub fn language(value: UiLanguage) -> &'static str {
     let system = preferred_language();
     match value.resolve(&system) {
         UiLanguage::SimplifiedChinese => "zh-Hans",
+        UiLanguage::TraditionalChinese => "zh-Hant",
         UiLanguage::Japanese => "ja",
         UiLanguage::Korean => "ko",
+        UiLanguage::BrazilianPortuguese => "pt-BR",
         _ => "en",
     }
 }
 pub fn title(language: &str) -> &'static str {
     match language {
         "zh-Hans" => "粘贴为文件",
+        "zh-Hant" => "貼上為檔案",
         "ja" => "ファイルとして貼り付け",
         "ko" => "파일로 붙여넣기",
+        "pt-BR" => "Colar como arquivo",
         _ => "Paste as File",
     }
 }

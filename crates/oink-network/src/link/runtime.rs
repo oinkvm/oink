@@ -28,6 +28,25 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+const SERVICE_SLOTS: usize = 5;
+
+// One visit to each connection slot per cursor rotation, even across budget
+// boundaries. Work or a wake starts a new sweep. With no established connections
+// we still need to poll the endpoint and handshakes once.
+fn connection_sweep_pending(empty: usize, physical: usize) -> bool {
+    empty / SERVICE_SLOTS < physical.max(1)
+}
+
+fn take_datagram(
+    queue: &queue::DatagramQueue,
+    flow: u32,
+    buffer: &mut [u8; frame::MAX_DATAGRAM],
+) -> Option<bytes::Bytes> {
+    let len = queue.take_into(&mut buffer[4..]).ok()??;
+    buffer[..4].copy_from_slice(&flow.to_le_bytes());
+    Some(bytes::Bytes::copy_from_slice(&buffer[..4 + len]))
+}
+
 struct Signal(Arc<tokio::sync::Notify>);
 impl std::task::Wake for Signal {
     fn wake(self: Arc<Self>) {
@@ -121,7 +140,7 @@ struct Network {
     cursors: [usize; 3],
     idle_visits: [usize; 3],
     datagram_cursor: usize,
-    datagram_buffer: Vec<u8>,
+    datagram_buffer: [u8; frame::MAX_DATAGRAM],
     connection_cursor: usize,
     n1: HashMap<ConnectionId, Arc<super::tcp::N1>>,
     n1_retry: HashMap<ConnectionId, Instant>,
@@ -174,13 +193,15 @@ pub(super) async fn run(
     let setup = || -> Result<_, crate::NetError> {
         let (server, client) = transport(&credentials)?;
         #[cfg(any(target_os = "macos", test))]
-        let socket = udp::Socket::from_std_observed(udp_socket, shared.wake.clone(), send_errors.clone())?;
+        let socket = udp::Socket::from_std_observed(
+            udp_socket,
+            shared.wake.clone(),
+            send_errors.clone(),
+            #[cfg(target_os = "macos")]
+            shared.priority.clone(),
+        )?;
         #[cfg(not(any(target_os = "macos", test)))]
-        let socket = {
-            let socket = udp_socket;
-            crate::qos::set_service_type(&socket, crate::qos::ServiceType::Voice);
-            crate::qos::wrap_udp_socket_observed(socket, send_errors.clone())?
-        };
+        let socket = crate::qos::wrap_udp_socket_observed(udp_socket, send_errors.clone())?;
         let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
             Default::default(),
             Some(server),
@@ -251,7 +272,7 @@ pub(super) async fn run(
         cursors: [0; 3],
         idle_visits: [0; 3],
         datagram_cursor: 0,
-        datagram_buffer: Vec::with_capacity(frame::MAX_DATAGRAM),
+        datagram_buffer: [0; frame::MAX_DATAGRAM],
         connection_cursor: 0,
         n1: HashMap::new(),
         n1_retry: HashMap::new(),
@@ -1152,6 +1173,8 @@ impl Network {
                             address,
                             self.shared.wake.clone(),
                             self.send_errors.clone(),
+                            #[cfg(target_os = "macos")]
+                            self.shared.priority.clone(),
                         )
                         .map_err(|e| AddressProbeError::from_io(&e))?;
                         let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -1255,7 +1278,7 @@ impl Network {
         // streams, requiring a complete sweep in one 100/250/150 us slice would
         // otherwise keep a wholly idle network awake forever.
         let mut empty = self.idle_visits[class as usize];
-        let visits = 5
+        let visits = SERVICE_SLOTS
             * (1 + self
                 .writers
                 .len()
@@ -1272,14 +1295,16 @@ impl Network {
             }
             visited = true;
             let cursor = self.cursors[class as usize];
-            self.cursors[class as usize] = (cursor + 1) % 5;
+            self.cursors[class as usize] = (cursor + 1) % SERVICE_SLOTS;
             let work = match cursor {
                 0 => self.write_one(class, cx),
                 1 => self.read_one(class, cx),
                 2 => self.pipe_one(class, cx),
-                3 if class == 1 => self.datagram_one(cx),
+                3 if class == 1 && connection_sweep_pending(empty, self.physical.len()) => self.datagram_one(cx),
                 3 if class == 2 => self.command(),
-                4 if class == 2 => self.connections_one(now, cx),
+                4 if class == 2 && connection_sweep_pending(empty, self.physical.len()) => {
+                    self.connections_one(now, cx)
+                }
                 _ => false,
             };
             self.effects();
@@ -1562,8 +1587,7 @@ impl Network {
             )));
             return;
         }
-        let encoded = raw_header.encode().expect("validated stream header");
-        let Ok(Some((header, _))) = StreamHeader::decode(&encoded) else {
+        let Ok(header) = StreamHeader::from_wire(&raw_header) else {
             reader.stop(StreamCode::Unsupported);
             return;
         };
@@ -1872,13 +1896,8 @@ impl Network {
                 );
             for (index, (flow, queue)) in sources.enumerate().skip(skip).take(take) {
                 *cursor = index;
-                self.datagram_buffer.clear();
-                self.datagram_buffer.extend_from_slice(&flow.to_le_bytes());
-                let prefix = self.datagram_buffer.len();
-                self.datagram_buffer.resize(frame::MAX_DATAGRAM, 0);
-                if let Ok(Some(len)) = queue.take_into(&mut self.datagram_buffer[prefix..]) {
-                    self.datagram_buffer.truncate(prefix + len);
-                    let _ = connection.send_datagram(bytes::Bytes::copy_from_slice(&self.datagram_buffer));
+                if let Some(bytes) = take_datagram(queue, flow, &mut self.datagram_buffer) {
+                    let _ = connection.send_datagram(bytes);
                     return true;
                 }
             }
@@ -1983,11 +2002,13 @@ impl Network {
             self.remove_physical(uid);
             progress = true;
         }
-        let keys: Vec<_> = self.physical.keys().copied().collect();
-        if !keys.is_empty() {
-            self.connection_cursor = (self.connection_cursor + 1) % keys.len();
-            let uid = keys[self.connection_cursor];
-            let physical = self.physical.get_mut(&uid).expect("physical");
+        if !self.physical.is_empty() {
+            self.connection_cursor = (self.connection_cursor + 1) % self.physical.len();
+            let (&uid, physical) = self
+                .physical
+                .iter_mut()
+                .nth(self.connection_cursor)
+                .expect("physical cursor");
             let connection = physical.connection.clone();
             if let Poll::Ready(Ok(stream)) = physical.incoming.poll(cx, || {
                 let connection = connection.clone();

@@ -95,7 +95,11 @@ impl Node {
                 let system_power = inner
                     .native_services
                     .then(oink_audio::power::Monitor::new)
-                    .and_then(Result::ok);
+                    .and_then(|result| {
+                        result
+                            .inspect_err(|error| tracing::warn!(%error,"system sleep observation unavailable"))
+                            .ok()
+                    });
                 let mut mirror_hold = oink_input::power::Hold::default();
                 let mut mirror_activity = None;
                 let mut mirror_error = None;
@@ -115,6 +119,9 @@ impl Node {
                 let mut last_pointer = None;
                 let mut last_capture_application = None;
                 let mut last_session = None;
+                let mut lock_baseline = None;
+                let mut closed_since = None;
+                let mut lock_generation = oink_input::lock_activity::generation();
                 let mut unlock_edge = crate::auto_unlock::sync::UnlockEdge::default();
                 let mut display_revision = 0;
                 let mut enumerated = None;
@@ -150,7 +157,12 @@ impl Node {
                     let observation_started = Instant::now();
                     let session_observation = backend.session_lock_observation();
                     let session = session_observation.state;
-                    if last_session != Some(session) {
+                    let generation = oink_input::lock_activity::generation();
+                    if last_session != Some(session) || generation != lock_generation {
+                        if generation != lock_generation {
+                            lock_baseline = None;
+                        }
+                        lock_generation = generation;
                         crate::auto_unlock::record_session_lock_diagnostic_timed(
                             session_observation,
                             1,
@@ -159,6 +171,16 @@ impl Node {
                         input.send(InputCommand::SessionLocked(session));
                         last_session = Some(session);
                     }
+                    let console = if remote_desktop
+                        || previous_power.sleeping
+                        || system_power.as_ref().is_some_and(|m| m.state() != previous_power)
+                    {
+                        None
+                    } else {
+                        session
+                    };
+                    crate::auto_unlock::lock::observe(&node, lock_baseline, console, closed_since);
+                    lock_baseline = console;
                     if unlock_edge.observe(session) {
                         // Ordinary pool: the Windows own-unlock check is a local RPC.
                         let edge = node.clone();
@@ -197,7 +219,10 @@ impl Node {
                             display_retry_at = Some(Instant::now() + Duration::from_millis(250));
                             continue;
                         }
-                        match node.current_displays() {
+                        let observed = node.current_displays();
+                        #[cfg(windows)]
+                        let observed = observed.and_then(|displays| node.windows_wake_displays(displays));
+                        match observed {
                             Ok(displays) => {
                                 if displays.is_empty() {
                                     if display_retry_at.is_none() {
@@ -257,6 +282,12 @@ impl Node {
                     if let Some(monitor) = &system_power {
                         let state = monitor.state();
                         if state != previous_power {
+                            // The monitor starts awake at epoch 1 and advances on
+                            // system power transitions only. Preserve a wake even
+                            // if the whole cycle fits between observer samples.
+                            if !state.sleeping && state.epoch > 1 {
+                                environment.system_wake = state.epoch;
+                            }
                             previous_power = state;
                             pending_power = Some(state);
                             environment.system_sleeping = state.sleeping;
@@ -292,6 +323,14 @@ impl Node {
                         || last_preferences.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(2))
                     {
                         last_preferences = Some(Instant::now());
+                        // Track stable clamshell mode on the existing slow cadence.
+                        let track_lid =
+                            node.inner.native_services && lock(&node.inner.config).settings.sync_lock_others;
+                        if track_lid && oink_input::lock_activity::lid_closed() {
+                            closed_since.get_or_insert_with(Instant::now);
+                        } else {
+                            closed_since = None;
+                        }
                         let capabilities = (
                             backend.caps_lock_switches_input_source(),
                             node.contacts_injection_available(),
@@ -415,14 +454,33 @@ impl Node {
 }
 
 impl Node {
+    fn suspend_unavailable_recorder(&self) {
+        oink_input::native_lifecycle::set_lifecycle(false);
+        self.drain_input_trace();
+        #[cfg(target_os = "macos")]
+        if self.inner.native_services {
+            crate::logs::suspend_native_exception_capture();
+        }
+        #[cfg(windows)]
+        if self.inner.native_services && self.inner.reports.status().local_diagnostics_instance.is_some() {
+            self.inner.reports.set_local_capture(None, false);
+            self.emit(ApiEvent::ReportStatusChanged(self.inner.reports.status()));
+        }
+    }
+
     pub(super) fn start_observers(&self) -> anyhow::Result<()> {
         self.start_platform_observer()?;
         #[cfg(target_os = "macos")]
         if self.native_services_enabled() {
             lock(&self.inner.tasks).push(crate::file_provider::spawn(self));
         }
-        let mut diagnostic_status = self.inner.diagnostics.get().unwrap().recorder.status_changes();
+        let recorder = self.inner.diagnostics.get().unwrap().recorder.clone();
+        let mut diagnostic_status = recorder.status_changes();
         let mut diagnostic_revision = *diagnostic_status.borrow_and_update();
+        let mut unavailable = recorder.ensure_available().is_err();
+        if unavailable {
+            self.suspend_unavailable_recorder();
+        }
         let mut changes = self.link_config()?.subscribe();
         let mut stop = self.stop_receiver();
         let node = self.clone();
@@ -438,8 +496,12 @@ impl Node {
                     result = diagnostic_status.changed() => {
                         if result.is_err() { break; }
                         let revision = *diagnostic_status.borrow_and_update();
-                        let status = node.inner.diagnostics.get().unwrap().recorder.status();
+                        let status = recorder.status();
                         if revision.0 != diagnostic_revision.0 {
+                            if !unavailable && recorder.ensure_available().is_err() {
+                                unavailable = true;
+                                node.suspend_unavailable_recorder();
+                            }
                             node.emit(ApiEvent::DiagnosticsStatus(status.clone()));
                         }
                         if revision.1 != diagnostic_revision.1 {

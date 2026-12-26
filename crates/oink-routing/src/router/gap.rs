@@ -103,6 +103,7 @@ fn screen_position(s: &ScreenPlacement, p: Point) -> ScreenPos {
 
 /// Split at outer walls before sliding, rather than drawing a shortcut from
 /// start to a clamped endpoint (which could hit the wrong screen).
+#[cfg(test)]
 fn plane_motion(
     p: Point,
     d: (f64, f64),
@@ -110,7 +111,7 @@ fn plane_motion(
     screens: &[ScreenPlacement],
     leaving: Option<&ScreenPlacement>,
 ) -> (Point, Option<ScreenPlacement>, bool) {
-    let (p, target, departed, _) = plane_motion_zone(p, d, bounds, screens, leaving, None);
+    let (p, target, departed, _) = plane_motion_zone(p, d, bounds, screens, leaving, None, &|_, _| false);
     (p, target, departed)
 }
 
@@ -121,6 +122,7 @@ fn plane_motion_zone(
     screens: &[ScreenPlacement],
     mut leaving: Option<&ScreenPlacement>,
     zone: Option<&ZoneTravel>,
+    blocked: &dyn Fn(Point, (f64, f64)) -> bool,
 ) -> (Point, Option<ScreenPlacement>, bool, bool) {
     let mut departed = leaving.is_none();
     for _ in 0..3 {
@@ -146,6 +148,14 @@ fn plane_motion_zone(
                                 .map(|v| (first + v, s))
                         })
                         .min_by(|(a, sa), (b, sb)| a.total_cmp(b).then_with(|| sa.id.cmp(&sb.id)));
+                    // A corner block keeps the pointer on this device; a screen
+                    // of the same device right behind the edge stays reachable.
+                    if let Some(old) = leaving
+                        && blocked(exit, segment)
+                        && hit.as_ref().is_none_or(|(_, s)| s.id.device != old.id.device)
+                    {
+                        return (p, None, false, false);
+                    }
                     let zone_hit = zone.and_then(|z| z.entry_time(p, segment).map(|t| (t, z)));
                     if let Some((t, z)) = zone_hit
                         && hit.as_ref().is_none_or(|(normal, _)| t < *normal)
@@ -177,7 +187,7 @@ fn plane_motion_zone(
 
 impl Router {
     pub(super) fn gap_allowed(&self) -> bool {
-        self.holder == self.me()
+        (self.fresh_join || self.holder == self.me())
             && !self.leave_blocked()
             && !self.pointer_buttons_held()
             && self.dnd_state_name() == "idle"
@@ -211,7 +221,7 @@ impl Router {
             DecisionReason::GapTravel,
             self.pointer.as_ref(),
         );
-        if self.holder == self.me() {
+        if self.fresh_join || self.holder == self.me() {
             self.local_mouse_hidden = false;
             let position = self
                 .pointer
@@ -264,6 +274,9 @@ impl Router {
     /// releases keep their recorded targets, including Local while frozen.
     pub(super) fn gap_local_event(&mut self, event: &InputEvent) -> Option<Disposition> {
         let item = match *event {
+            // Num Lock belongs to Windows even between screens. Preserve
+            // normal hotkey, transform and first-DOWN ownership handling.
+            InputEvent::Key { code: NUM_LOCK, .. } if self.cfg.os == Os::Windows => return None,
             InputEvent::Key { code, pressed } => Some((HeldItem::Key(code), pressed)),
             InputEvent::Button { button, pressed } => Some((HeldItem::Button(button), pressed)),
             _ => None,
@@ -422,12 +435,53 @@ impl Router {
         {
             return None; // The OS already completed a same-device crossing.
         }
+        let (from, delta) = &self.reported_departure(from, delta, cursor);
         let t = self.layout.gap_topology()?;
         let id = oink_display::layout::ScreenId::new(from.screen.device, from.screen.display.clone());
         let s = t.screen(&id)?;
         let gain = t.plane_gain(&id)?;
         let (x, y) = s.physical_scale();
         self.gap_motion(from, (delta.0 * x / gain, delta.1 * y / gain), self.me(), now)
+    }
+
+    /// Where a local motion starts for deciding its departure. Normally that is
+    /// the last position: its path crosses the edge at the true departure point.
+    /// The cursor can also have been placed elsewhere without a motion event.
+    /// Then the last position says nothing about this push; departing from it
+    /// would leave through an edge the pointer is not at, past a corner block.
+    /// Use the reported position and only the pressure against its edges, like
+    /// stitched crossings do.
+    fn reported_departure(
+        &self,
+        from: &ScreenPos,
+        delta: (f64, f64),
+        cursor: Option<Point>,
+    ) -> (ScreenPos, (f64, f64)) {
+        let unchanged = (from.clone(), delta);
+        if self.gap.is_some() {
+            return unchanged; // The parked cursor does not follow the virtual pointer.
+        }
+        let Some((c, b)) = cursor.and_then(|c| self.locate(c).map(|(_, b)| (b.clamp(c), b))) else {
+            return unchanged;
+        };
+        let predicted = b.clamp(Point::new(from.local.x + delta.0, from.local.y + delta.1));
+        if (predicted.x - c.x).abs() <= EDGE_UNITS && (predicted.y - c.y).abs() <= EDGE_UNITS {
+            return unchanged;
+        }
+        let pressure = |d: f64, at: f64, lo: f64, hi: f64| {
+            if d > 0. && at >= hi - EDGE_UNITS || d < 0. && at < lo + EDGE_UNITS {
+                d
+            } else {
+                0.
+            }
+        };
+        (
+            ScreenPos::new(from.screen.clone(), c),
+            (
+                pressure(delta.0, c.x, b.x, b.right()),
+                pressure(delta.1, c.y, b.y, b.bottom()),
+            ),
+        )
     }
 
     /// Pass keeps native edge pressure live; a remote Pass is injected as a wall
@@ -512,12 +566,15 @@ impl Router {
             .filter(|s| t.is_active(&s.id) && self.input_ready(s.id.device))
             .map(|s| s.placement.clone())
             .collect();
-        let (head, target, departed, through_zone) = if zone.is_some() {
-            plane_motion_zone(head, delta, bounds, &screens, started.then_some(&source), zone.as_ref())
-        } else {
-            let (head, target, departed) = plane_motion(head, delta, bounds, &screens, started.then_some(&source));
-            (head, target, departed, false)
-        };
+        let (head, target, departed, through_zone) = plane_motion_zone(
+            head,
+            delta,
+            bounds,
+            &screens,
+            started.then_some(&source),
+            zone.as_ref(),
+            &|exit, motion| t.departure_blocked(&source.id, exit, motion),
+        );
         if !departed {
             return None;
         }
@@ -595,7 +652,7 @@ impl Router {
             // this device. Returning to it must not revive an interrupted pan.
             self.drop_scroll_remainder();
             self.local_cursor = self.pointer.clone();
-            self.local_mouse_hidden = self.mouse_local();
+            self.local_mouse_hidden = self.cfg.settings.mouse_mode == InputMode::Local;
             self.out.push(Output::SetMode(CaptureMode::Remote {
                 park: self.park_point(),
             }));

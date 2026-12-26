@@ -215,10 +215,13 @@ wire_map!(Rect, no_validation, {
     4 => h: f64 = required;
 });
 
+// Key 5 is only a local projection of Register.layout_visibility, like
+// DevicePlacement keys 5 and 6; wire layouts never carry it.
 wire_map!(LayoutValue, no_validation, {
     1 => devices: List<DevicePlacement,256> = required;
     2 => source: LayoutSource = required;
     4 => topology: TopologySettings = required;
+    5 => crossing_resistance: u32 = 0;
 });
 
 wire_map!(InputTransformValue, no_validation, {

@@ -12,6 +12,13 @@ use std::collections::BTreeSet;
 pub const SCHEMA: u32 = 2;
 /// Highest minimumUpdaterSchema a v2 client installs by itself.
 pub const UPDATER_CAPABILITY: u32 = 3;
+/// 1001..=1999 encode manual discovery plus the real minimum capability.
+/// Keep the signed value intact through download and installation. Older
+/// clients see an unsupported capability on normal and critical routes.
+const MANUAL_CHECK_BASE: u32 = 1000;
+pub fn manual_check_only(schema: u32) -> bool {
+    (MANUAL_CHECK_BASE + 1..2 * MANUAL_CHECK_BASE).contains(&schema)
+}
 pub const MAX_RELEASES: usize = 32;
 pub const MAX_RULES: usize = 64;
 
@@ -223,12 +230,20 @@ impl VerifiedCatalog {
             RuleKind::Manual => Kind::Manual,
         };
         let eligible = |r: &Release, any_os: bool| {
+            let marked = manual_check_only(r.minimum_updater_schema);
+            let minimum = if marked {
+                r.minimum_updater_schema - MANUAL_CHECK_BASE
+            } else {
+                r.minimum_updater_schema
+            };
             r.build > s.installed_build.max(s.successful_build)
                 && !s.quarantine.contains(&r.build)
                 && r.channel <= s.channel
                 && r.protocol_baseline == 1
-                // The user installs a manual target from its release page.
-                && (kind == Kind::Manual || r.minimum_updater_schema <= UPDATER_CAPABILITY)
+                // Visibility precedes severity and release-page routing. Only
+                // the latter bypasses the capability needed for in-app install.
+                && (!marked || s.check == Check::Manual)
+                && (kind == Kind::Manual || minimum <= UPDATER_CAPABILITY)
                 && (any_os || OsVersion::parse(&r.minimum_os).is_ok_and(|minimum| minimum <= s.os))
         };
         let pick = |any_os: bool| {

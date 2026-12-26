@@ -33,6 +33,8 @@ mod diagnostics;
 mod pairing_api;
 #[path = "recovery.rs"]
 mod recovery;
+#[path = "repair.rs"]
+mod repair;
 #[path = "runtime_state.rs"]
 mod state_owner;
 /// Maximum idle interval on a greeted, unadmitted C0, including one opened
@@ -134,6 +136,7 @@ struct Query {
     released: bool,
 }
 struct Connecting {
+    address: SocketAddr,
     id: PairId,
     device: DeviceId,
     endpoint: api::PairEndpoint,
@@ -217,9 +220,13 @@ pub(super) struct Owner {
     pending_effects: VecDeque<oink_network::pair_merge::Effect>,
     projection_retry: Option<Instant>,
     pending_revocation: Option<State>,
+    repair: Option<repair::Repair>,
     projection_announced: Option<[u8; 32]>,
     recovery_projected: Vec<(LinkId, Option<Message>, bool)>,
     state: State,
+    // The pre-login instance shares the user's DeviceId but runs on a
+    // disposable snapshot. Authoring there would reuse the user's counters.
+    author_group_registers: bool,
     pointer_shortcuts_pending: bool,
     needs_apply: bool,
     stored: group_store::StoredGroupState,
@@ -279,6 +286,32 @@ pub(super) struct Owner {
     diagnostic_emitted: Option<crate::diagnostics::layout::Inputs>,
 }
 impl ConfigModule {
+    /// Serialize with previously queued observations. After a temporary
+    /// mode, the last transition may change only the native dimensions.
+    #[cfg(windows)]
+    pub(crate) fn windows_wake_frame(&self, primary: String, count: usize) -> ApiResult<Option<detached::NativeFrame>> {
+        self.call(move |owner| {
+            let returning =
+                owner.displays.len() < count || owner.displays.iter().any(|d| d.is_primary && d.key != primary);
+            let Some(frame) = owner.detached.frame.as_ref().filter(|f| {
+                owner.author_group_registers
+                    && (returning || f.waiting_for_mode)
+                    && f.missing
+                    && f.device == owner.identity.id()
+                    && f.screens.len() == count
+            }) else {
+                return Ok(None);
+            };
+            // observe_frame normally notices canvas edits on import. Fence
+            // the Windows write too: import happens after that write.
+            let register = owner.state.layout().map_err(internal)?;
+            let value = v1::layout::register_value(&register).map_err(internal)?;
+            Ok(layout_wire::frame_matches_placement(&value, frame)
+                .map_err(internal)?
+                .then(|| frame.clone()))
+        })
+    }
+
     pub(super) fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Owner) -> ApiResult<R> + Send + 'static,
@@ -296,7 +329,11 @@ impl ConfigModule {
     }
 }
 impl Owner {
-    pub fn start(deps: ConfigDeps, config: oink_network::NetworkConfig) -> Result<ConfigModule, StartError> {
+    pub fn start(
+        deps: ConfigDeps,
+        config: oink_network::NetworkConfig,
+        author_group_registers: bool,
+    ) -> Result<ConfigModule, StartError> {
         let fail = |e: &dyn std::fmt::Display| StartError::Unreadable(e.to_string());
         let device = deps.identity.id();
         let path = deps.data_dir.join(group_store::STATE_FILE);
@@ -316,14 +353,20 @@ impl Owner {
         // A committed pairing projection must be acknowledged against its
         // exact signed target state before the one-time legacy visibility seed
         // can advance the shared layout register.
-        let defer_visibility_seed = journal.pending_projection().map_err(|e| fail(&e))?.is_some();
+        let defer_visibility_seed =
+            stored.has_join_visibility() || journal.pending_projection().map_err(|e| fail(&e))?.is_some();
         if let Some(projected) = journal.pending_projection().map_err(|e| fail(&e))? {
             if let Some(bundle) = journal.pending_bundle().map_err(|e| fail(&e))? {
                 let intent = bundle.certificate().and_then(|c| c.intent()).map_err(|e| fail(&e))?;
+                let plan = bundle.plan().map_err(|e| fail(&e))?;
+                if author_group_registers && stored.group().0 != projected.group().map_err(|e| fail(&e))?.0 {
+                    stored.stage_join_visibility(&plan).map_err(|e| fail(&e))?;
+                }
                 deps.application
-                    .prepare_profile_join_with_target(
+                    .prepare_profile_join_with_projection(
                         &intent,
-                        &bundle.plan().and_then(|p| p.target_base()).map_err(|e| fail(&e))?,
+                        &plan.target_base().map_err(|e| fail(&e))?,
+                        &projected,
                     )
                     .map_err(StartError::Unreadable)?;
             }
@@ -338,7 +381,12 @@ impl Owner {
         let mut state = State::verify(stored.to_wire(), anchor).map_err(|e| fail(&e))?;
         if !state.roster().contains(device) {
             state = State::create(&deps.identity, &config.device_name, &config.os, now_ms()).map_err(|e| fail(&e))?;
-            stored.state = state.wire().clone();
+            if author_group_registers {
+                stored.restart_alone(state.wire().clone()).map_err(|e| fail(&e))?;
+                state = State::verify(stored.to_wire(), state.roster().anchor()).map_err(|e| fail(&e))?;
+            } else {
+                stored.state = state.wire().clone();
+            }
             group_store::save(&path, &stored).map_err(|e| fail(&e))?;
         }
         // One-time upgrade of this device's legacy owner visibility. This is
@@ -365,7 +413,12 @@ impl Owner {
                     == Some(device)
             })
             .is_some_and(|group| group.screens().is_ok_and(|screens| !screens.0.is_empty()));
-        if !defer_visibility_seed && !seed_marker.exists() && !has_visibility && owner_has_screen {
+        if author_group_registers
+            && !defer_visibility_seed
+            && !seed_marker.exists()
+            && !has_visibility
+            && owner_has_screen
+        {
             let version = register.version().map_err(|e| fail(&e))?;
             if stored
                 .edit_layout(&version, |raw| {
@@ -377,7 +430,7 @@ impl Owner {
                 group_store::save(&path, &stored).map_err(|e| fail(&e))?;
                 oink_foundation::storage::atomic_write(&seed_marker, b"1").map_err(|e| fail(&e))?;
             }
-        } else if !defer_visibility_seed && !seed_marker.exists() && !owner_has_screen {
+        } else if author_group_registers && !defer_visibility_seed && !seed_marker.exists() && !owner_has_screen {
             oink_foundation::storage::atomic_write(&seed_marker, b"1").map_err(|e| fail(&e))?;
         }
         let anchor = state.roster().anchor();
@@ -496,10 +549,10 @@ impl Owner {
         let (commands_tx, commands) = mpsc::unbounded_channel();
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
         let blocks = crate::config::records::BlockList::load(&deps.data_dir).ok();
-        let presence = crate::config::records::PresenceStore::load(&deps.data_dir).map_err(|e| fail(&e))?;
-        let address_book = super::local_records::AddressStore::load(&deps.data_dir).map_err(|e| fail(&e))?;
-        let cache = super::local_records::FactsCache::load(&deps.data_dir).map_err(|e| fail(&e))?;
-        let detached = detached::load(&deps.data_dir.join(detached::DETACHED_FILE)).map_err(|e| fail(&e))?;
+        let presence = crate::config::records::PresenceStore::load_at_startup(&deps.data_dir).map_err(|e| fail(&e))?;
+        let address_book = super::local_records::AddressStore::load_at_startup(&deps.data_dir).map_err(|e| fail(&e))?;
+        let cache = super::local_records::FactsCache::load_at_startup(&deps.data_dir).map_err(|e| fail(&e))?;
+        let detached = detached::load_at_startup(&deps.data_dir.join(detached::DETACHED_FILE)).map_err(|e| fail(&e))?;
         let links = deps.links.clone();
         let mut owner = Self {
             config: deps.config,
@@ -507,9 +560,11 @@ impl Owner {
             pending_effects: VecDeque::new(),
             projection_retry: None,
             pending_revocation: None,
+            repair: None,
             projection_announced: None,
             recovery_projected: Vec::new(),
             state,
+            author_group_registers,
             pointer_shortcuts_pending: true,
             needs_apply: false,
             stored,
@@ -568,17 +623,14 @@ impl Owner {
             router_compilation: None,
             diagnostic_emitted: None,
         };
-        owner
-            .application
-            .apply_state(&owner.stored)
-            .map_err(StartError::Unreadable)?;
+        owner.apply_projected_state().map_err(|e| fail(&e))?;
         if owner.journal.pending_projection().map_err(|e| fail(&e))?.is_some() {
             owner
                 .journal
                 .projected(owner.state.digest().map_err(|e| fail(&e))?)
                 .map_err(|e| fail(&e))?;
         }
-        if defer_visibility_seed {
+        if author_group_registers && defer_visibility_seed {
             let owner_visibility = {
                 let config_guard = owner.config.lock().map_err(|e| fail(&e))?;
                 layout_wire::owner_preferences(&config_guard.owner().preferences()).map_err(|e| fail(&e))?
@@ -778,6 +830,13 @@ impl Owner {
                 } else {
                     None
                 };
+                let mut advert = self.advert.borrow().clone();
+                self.bind_repair_link(id, peer, event.path, outbound);
+                let roster = self.repair_source(id).unwrap_or(&self.state).roster();
+                if self.proposed_link(id) {
+                    advert.group = roster.anchor().group;
+                    advert.count = 1;
+                }
                 let result = relay.transpose().and_then(|relay| {
                     admission::GreetingSession::new(
                         self.links.boot(),
@@ -786,9 +845,9 @@ impl Owner {
                         self.links.profile().clone(),
                         event.negotiation,
                         relay,
-                        self.advert.borrow().clone(),
-                        self.state.roster().anchor(),
-                        self.state.roster().digest()?,
+                        advert,
+                        roster.anchor(),
+                        roster.digest()?,
                         Instant::now(),
                     )
                 });
@@ -826,12 +885,14 @@ impl Owner {
                         peer: None,
                         sent: None,
                         accepted: None,
+                        legacy_maximums: BTreeMap::new(),
                         ready: false,
                         admitted_anchor: None,
                         departing: false,
                         tx: event.control_tx,
                         reader,
                         outbox: VecDeque::new(),
+                        opened: Instant::now(),
                         deadline: Some(Instant::now() + admission::GREETING_TIMEOUT),
                     },
                 );
@@ -841,6 +902,9 @@ impl Owner {
             }
             ConfigEvent::Lost { link, peer, path, .. } => {
                 self.drop_link(link);
+                if self.dial_repair_after_release(link) {
+                    return;
+                }
                 // A delayed retirement must not change the replacement's retry
                 // state (including an inbound replacement still admitting C0).
                 if self
@@ -968,6 +1032,11 @@ impl Owner {
                 facts,
                 supports("oink.input.accessibility/1"),
             )?)
+        } else if let Message::ConfigState(ref state) = message
+            && !self.supports_config_fork_repair(id)
+        {
+            let maximums = &self.sessions.get(&id).ok_or(v1::ErrorCode::NotReady)?.legacy_maximums;
+            Message::ConfigState(oink_network::group_state::legacy_wire(state, maximums)?)
         } else {
             message
         };
@@ -1016,6 +1085,7 @@ impl Owner {
     fn drop_link(&mut self, id: LinkId) {
         if let Some(link) = self.sessions.remove(&id) {
             link.reader.abort();
+            self.repair_link_lost(id);
             self.transactions.drop_link(id.0);
             self.proof_objects.drop_link(id.0);
             self.proof_expected.retain(|(link, _), _| *link != id);
@@ -1037,11 +1107,15 @@ impl Owner {
                 // including while the old C0 retires with no selected replacement
                 // yet. Keep that unbound query pending under its original total
                 // deadline; it has not lost a prepared result.
-                self.fail_queries_matching(
-                    link.peer_boot.device_id,
-                    Some(link.peer_boot),
-                    dto::PairCode::PreparedPeerLost,
-                );
+                // A removed peer's 200 ms reply window cannot be a human UI lease.
+                // Keep the client's verified device/address, never the old C0.
+                if link.departing || !self.removal_window(&link) {
+                    self.fail_queries_matching(
+                        link.peer_boot.device_id,
+                        Some(link.peer_boot),
+                        dto::PairCode::PreparedPeerLost,
+                    );
+                }
             }
             let _ = self.publish();
         }
@@ -1125,6 +1199,10 @@ impl Owner {
                 };
                 let _ = self.address_book.remember(peer.device_id, listen);
             }
+            if self.proposed_link(id) {
+                self.start_connecting(peer.device_id);
+                return Ok(());
+            }
             // Same-root membership claims are not authority. A newly introduced
             // peer must retry after an already trusted member updates our roster.
             // Different-root direct C0 remains available to the existing PAKE flow.
@@ -1133,9 +1211,13 @@ impl Owner {
                     return Err(v1::ErrorCode::AuthenticationFailed.into());
                 }
                 // A locally recorded removed member still needs the existing
-                // bounded revocation reply to leave its stale group. This lane
-                // never consumes its state or waits for membership to arrive.
+                // bounded revocation reply to leave its stale group. An explicit
+                // pairing can inspect the opposite removal, never adopt its state.
                 self.sessions.get_mut(&id).expect("link").deadline = Some(Instant::now() + Duration::from_millis(200));
+                if self.sessions[&id].path == LinkPath::Direct {
+                    self.finish_queries(peer.device_id);
+                    self.start_connecting(peer.device_id);
+                }
                 return Ok(());
             }
             self.finish_queries(peer.device_id);
@@ -1151,6 +1233,19 @@ impl Owner {
         }
         let message = v1::frame::OpaqueFrame::parse_exact(bytes, v1::limits::CONFIG_FRAME)?.decode()?;
         let hash = self.sessions[&id].peer.as_ref().expect("greeting").hash()?;
+        if let Message::ConfigReply(reply) = &message
+            && self.handle_repair_reply(id, reply)?
+        {
+            return Ok(());
+        }
+        // A released peer may ask about an old missing receipt on greeting.
+        // Leave its recovery pending for a normal connection after the PAKE.
+        if self.repair_link(id) && matches!(message, Message::ConfigPairDecisionQuery(_)) {
+            return Ok(());
+        }
+        if self.proposed_link(id) && !self.repair_message_allowed(id, &message) {
+            return Err(v1::ErrorCode::InvalidChannel.into());
+        }
         if let Message::ConfigPairDecisionReply(reply) = &message {
             let pair = wire::read_pair(&reply.pair_id()?)?;
             if self.transactions.contains(pair)
@@ -1205,35 +1300,48 @@ impl Owner {
         }
         match message {
             Message::ConfigRequest(request) => {
+                let fork_repair = self.supports_config_fork_repair(id);
                 if !self.state.roster().contains(peer.device_id) {
                     if self.sessions[&id].peer.as_ref().expect("greeting").anchor()? != self.state.roster().anchor()
                         || self.state.roster().next_epoch(peer.device_id)? == 1
                     {
                         return Err(v1::ErrorCode::AuthenticationFailed.into());
                     }
+                    let state = if fork_repair {
+                        self.state.clone()
+                    } else {
+                        self.state.legacy_view(&self.sessions[&id].legacy_maximums)?
+                    };
                     self.send(
                         id,
-                        admission::reply(
-                            &self.state,
-                            self.identity.id(),
-                            hash,
-                            self.links.links().ready_count() as u8,
-                        )?,
+                        admission::reply(&state, self.identity.id(), hash, self.links.links().ready_count() as u8)?,
                     )?;
                     self.sessions.get_mut(&id).unwrap().deadline = Some(Instant::now() + Duration::from_millis(200));
+                    self.yield_simultaneous_repair(id);
                     return Ok(());
                 }
-                if let Some(candidate) =
-                    admission::request_revocation(&self.state, &request, self.identity.id(), peer.device_id, hash)?
-                {
-                    self.receive_revocation(candidate)?;
-                    return Ok(());
-                }
-
                 let candidate =
-                    admission::receive_request(&self.state, &request, self.identity.id(), peer.device_id, hash)?;
+                    match admission::admit_request(&self.state, &request, self.identity.id(), peer.device_id, hash)? {
+                        admission::Admission::Revoked(candidate) => {
+                            self.receive_revocation(candidate)?;
+                            return Ok(());
+                        }
+                        admission::Admission::Accepted(accepted) => accepted,
+                    };
+                if !fork_repair {
+                    if let Some(state) = request.state()? {
+                        self.observe_legacy_maximums(id, &state)?;
+                    } else if let Some(grant) = request.grant()? {
+                        self.observe_legacy_maximums(id, &grant.state()?)?;
+                    }
+                }
                 self.commit(candidate.clone())
                     .map_err(|_| v1::ErrorCode::StateConflict)?;
+                let candidate = if fork_repair {
+                    candidate
+                } else {
+                    candidate.legacy_view(&self.sessions[&id].legacy_maximums)?
+                };
                 let advanced = self.sessions[&id]
                     .accepted
                     .as_ref()
@@ -1256,14 +1364,21 @@ impl Owner {
             Message::ConfigReply(reply) => {
                 self.require_known_member(id)?;
                 let sent = self.sessions[&id].sent.as_ref().ok_or(v1::ErrorCode::StateConflict)?;
-                if let Some(candidate) =
-                    admission::reply_revocation(&self.state, sent, &reply, self.identity.id(), peer.device_id, hash)?
-                {
-                    self.receive_revocation(candidate)?;
-                    return Ok(());
-                }
-                let accepted =
-                    admission::receive_reply(&self.state, sent, &reply, self.identity.id(), peer.device_id, hash)?;
+                let accepted = match admission::admit_reply(
+                    &self.state,
+                    sent,
+                    &reply,
+                    self.identity.id(),
+                    peer.device_id,
+                    hash,
+                )? {
+                    admission::Admission::Revoked(candidate) => {
+                        self.receive_revocation(candidate)?;
+                        return Ok(());
+                    }
+                    admission::Admission::Accepted(accepted) => accepted,
+                };
+                self.observe_legacy_maximums(id, accepted.acknowledged.wire())?;
                 self.commit(accepted.merged).map_err(|_| v1::ErrorCode::StateConflict)?;
                 // Done can reach the peer before this owner gets to ready().
                 // Its first Facts may then reach N0 immediately. Fence the
@@ -1275,20 +1390,17 @@ impl Owner {
                 // Done acknowledges the peer's frozen Reply, while commit may
                 // preserve a newer local register or reconcile pointer slots.
                 // Publish that union only after ordered Done has made the peer ready.
-                if self.state.digest()? != accepted.acknowledged.digest()? {
-                    self.send(id, Message::ConfigState(self.state.wire().clone()))?;
-                }
+                self.send_state_if_differs(id, accepted.acknowledged.digest()?)?;
             }
             Message::ConfigDone(done) => {
-                admission::receive_done(
-                    self.sessions[&id]
-                        .accepted
-                        .as_ref()
-                        .ok_or(v1::ErrorCode::StateConflict)?,
-                    &done,
-                    hash,
-                )?;
+                let accepted = self.sessions[&id]
+                    .accepted
+                    .as_ref()
+                    .ok_or(v1::ErrorCode::StateConflict)?;
+                admission::receive_done(accepted, &done, hash)?;
+                let acknowledged = accepted.digest()?;
                 self.ready(id)?;
+                self.send_state_if_differs(id, acknowledged)?;
             }
             Message::ConfigFacts(facts) => {
                 if wire::read_boot(&facts.boot()?)? != peer {
@@ -1353,22 +1465,15 @@ impl Owner {
                     held.push((id, state));
                     return Ok(());
                 }
-                let incoming_layout = state
-                    .registers()?
-                    .0
-                    .into_iter()
-                    .find(|register| register.kind() == Ok(2))
-                    .ok_or(v1::ErrorCode::MalformedFrame)?;
-                let order_kind = oink_network::device_order::REGISTER_KIND;
-                let incoming_order = state.registers()?.0.into_iter().find(|r| r.kind() == Ok(order_kind));
                 let candidate = self.state.receive_update(&state, peer.device_id, self.identity.id())?;
-                // A stale or losing concurrent layout update is valid input,
-                // but the sender must learn the register selected by our
-                // counter-only merge and device-id tie-break. The device order
-                // register converges the same way; a 0.3.x sender without it
-                // relays it opaquely once it has been sent.
-                let resend_layout =
-                    candidate.layout()? != incoming_layout || candidate.register(order_kind)? != incoming_order;
+                let resend_state = if self.supports_config_fork_repair(id) {
+                    candidate.wire() != &state
+                } else {
+                    self.observe_legacy_maximums(id, &state)?;
+                    let maximums = &self.sessions[&id].legacy_maximums;
+                    candidate.legacy_view(maximums)?.wire()
+                        != &oink_network::group_state::legacy_wire(&state, maximums)?
+                };
                 let local_removed = !candidate.roster().contains(self.identity.id());
                 let removed = self
                     .sessions
@@ -1393,7 +1498,7 @@ impl Owner {
                     // it does not invalidate the peer's C0 admission.
                     tracing::warn!(%error, "saved group update awaits native application");
                 }
-                if resend_layout {
+                if resend_state {
                     self.send(id, Message::ConfigState(self.state.wire().clone()))?;
                 }
                 for link in removed {
@@ -1619,6 +1724,41 @@ impl Owner {
         }
         Ok(())
     }
+    fn supports_config_fork_repair(&self, id: LinkId) -> bool {
+        self.sessions
+            .get(&id)
+            .and_then(|session| session.peer.as_ref())
+            .is_some_and(|peer| peer.agreement.contains(v1::registry::REGISTER_FORK_REPAIR))
+    }
+
+    fn send_state_if_differs(&mut self, id: LinkId, acknowledged: [u8; 32]) -> v1::Result<()> {
+        let digest = if self.supports_config_fork_repair(id) {
+            self.state.digest()?
+        } else {
+            self.state.legacy_view(&self.sessions[&id].legacy_maximums)?.digest()?
+        };
+        if digest != acknowledged {
+            self.send(id, Message::ConfigState(self.state.wire().clone()))?;
+        }
+        Ok(())
+    }
+
+    fn observe_legacy_maximums(&mut self, id: LinkId, state: &dto::GroupState) -> v1::Result<()> {
+        if !self.supports_config_fork_repair(id) {
+            let mut maximums = BTreeMap::new();
+            for register in state.registers()?.0 {
+                if register.version()?.counter()? == u64::MAX {
+                    maximums.insert(register.kind()?, register);
+                }
+            }
+            self.sessions
+                .get_mut(&id)
+                .ok_or(v1::ErrorCode::NotReady)?
+                .legacy_maximums = maximums;
+        }
+        Ok(())
+    }
+
     fn begin_admission(&mut self, id: LinkId) -> v1::Result<()> {
         self.require_known_member(id)?;
         let hash = self.sessions[&id]
@@ -1626,7 +1766,11 @@ impl Owner {
             .as_ref()
             .ok_or(v1::ErrorCode::NotReady)?
             .hash()?;
-        let request = admission::request(
+        let request = if self.supports_config_fork_repair(id) {
+            admission::request
+        } else {
+            admission::request_roster
+        }(
             &self.state,
             self.identity.id(),
             hash,
@@ -1761,7 +1905,7 @@ impl Owner {
         let recovery_peers = self
             .sessions
             .iter()
-            .filter_map(|(id, s)| (!s.departing && s.peer.is_some()).then_some(*id))
+            .filter_map(|(id, s)| (!s.departing && s.peer.is_some() && !self.repair_link(*id)).then_some(*id))
             .collect::<Vec<_>>();
         for id in recovery_peers {
             let _ = self.reconcile_peer(id);
@@ -1802,7 +1946,7 @@ impl Owner {
                 peer_id = session.peer_boot.device_id.to_hex().as_str(), link = id.0,
                 stage = if session.peer.is_none() { "instance" } else { "config_ready" },
                 result = "failed", reason = "handshake_timeout",
-                duration_ms = ADMISSION_TIMEOUT.as_millis() as u64,
+                duration_ms = now.saturating_duration_since(session.opened).as_millis() as u64,
                 "Configuration admission stalled; closing link for normal redial");
             self.close(id, Disconnect::HandshakeTimeout);
         }

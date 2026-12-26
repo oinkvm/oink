@@ -18,6 +18,7 @@ pub(crate) const MAX_FRAME: usize = if MAX_SNAPSHOT_FRAME > MAX_LAUNCH_FRAME {
     MAX_LAUNCH_FRAME
 };
 const MAGIC: &[u8; 4] = b"OBL1";
+pub(crate) const INVALID_FRAME: &str = "invalid backend launch frame";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BackendLaunch {
@@ -25,6 +26,13 @@ pub(crate) enum BackendLaunch {
         environment: Vec<u16>,
         directory: Vec<u16>,
     },
+    /// Opt in to typed update replies. Old Start clients get the same Failed
+    /// frame they already understand.
+    StartWithStage {
+        environment: Vec<u16>,
+        directory: Vec<u16>,
+    },
+    AwaitingReboot,
     Reopen {
         environment: Vec<u16>,
         directory: Vec<u16>,
@@ -61,24 +69,35 @@ pub(crate) enum BackendLaunch {
     },
 }
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid backend launch frame")
+    io::Error::new(io::ErrorKind::InvalidData, INVALID_FRAME)
 }
 impl BackendLaunch {
+    pub(crate) fn observes_service_readiness(&self) -> bool {
+        matches!(self, Self::Start { .. } | Self::StartWithStage { .. })
+    }
+
     pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         match self {
-            Self::Start { environment, directory } | Self::Reopen { environment, directory } => {
+            Self::Start { environment, directory }
+            | Self::Reopen { environment, directory }
+            | Self::StartWithStage { environment, directory } => {
                 if environment.len() > MAX_ENVIRONMENT || directory.len() > MAX_DIRECTORY {
                     return Err(invalid());
                 }
-                out.push(if matches!(self, Self::Start { .. }) { 0 } else { 1 });
+                out.push(match self {
+                    Self::Start { .. } => 0,
+                    Self::Reopen { .. } => 1,
+                    _ => 10,
+                });
                 out.extend_from_slice(&(environment.len() as u32).to_le_bytes());
                 out.extend_from_slice(&(directory.len() as u32).to_le_bytes());
                 for unit in environment.iter().chain(directory) {
                     out.extend_from_slice(&unit.to_le_bytes());
                 }
             }
+            Self::AwaitingReboot => out.push(11),
             Self::Started { pid, process_handle } => {
                 out.push(2);
                 out.extend_from_slice(&pid.to_le_bytes());
@@ -139,7 +158,7 @@ impl BackendLaunch {
             ))
         };
         match bytes[4] {
-            kind @ (0 | 1) => {
+            kind @ (0 | 1 | 10) => {
                 let environment_len = number(5)? as usize;
                 let directory_len = number(9)? as usize;
                 // Bounds and the exact frame length are checked before allocating vectors.
@@ -160,12 +179,13 @@ impl BackendLaunch {
                 };
                 let environment = read(&bytes[13..split]);
                 let directory = read(&bytes[split..]);
-                Ok(if kind == 0 {
-                    Self::Start { environment, directory }
-                } else {
-                    Self::Reopen { environment, directory }
+                Ok(match kind {
+                    0 => Self::Start { environment, directory },
+                    1 => Self::Reopen { environment, directory },
+                    _ => Self::StartWithStage { environment, directory },
                 })
             }
+            11 if bytes.len() == 5 => Ok(Self::AwaitingReboot),
             2 if bytes.len() == 17 => Ok(Self::Started {
                 pid: number(5)?,
                 process_handle: u64::from_le_bytes(bytes[9..17].try_into().map_err(|_| invalid())?),
@@ -231,12 +251,38 @@ impl BackendLaunch {
 mod tests {
     use super::*;
     #[test]
+    fn both_start_commands_observe_service_readiness() {
+        let environment = vec![0, 0];
+        let directory = vec![0];
+        assert!(
+            BackendLaunch::Start {
+                environment: environment.clone(),
+                directory: directory.clone(),
+            }
+            .observes_service_readiness()
+        );
+        assert!(
+            BackendLaunch::StartWithStage {
+                environment: environment.clone(),
+                directory: directory.clone(),
+            }
+            .observes_service_readiness()
+        );
+        assert!(!BackendLaunch::Reopen { environment, directory }.observes_service_readiness());
+    }
+
+    #[test]
     fn fixed_recipe_codec_preserves_utf16_and_rejects_nonframes() {
         let requests = [
             BackendLaunch::Start {
                 environment: vec![0xd800, 0, 0],
                 directory: vec![0xdfff, 0],
             },
+            BackendLaunch::StartWithStage {
+                environment: vec![0xd800, 0, 0],
+                directory: vec![0xdfff, 0],
+            },
+            BackendLaunch::AwaitingReboot,
             BackendLaunch::Reopen {
                 environment: vec![1, 0, 0],
                 directory: vec![2, 0],

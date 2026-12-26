@@ -2,6 +2,7 @@
 //! logs and device lifetime stay on the owning ordinary thread.
 use crate::{
     dsp, handoff,
+    media::Kind,
     playback::{FadeOut, Playback, PlaybackInfo, PlaybackMetrics, PlaybackOptions, PullBlock, PullInput},
 };
 use std::{
@@ -9,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 mod dropouts;
@@ -22,7 +23,7 @@ static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 const MIX_SAMPLES: usize = 240;
 const INPUT_BATCH: usize = 8;
 #[cfg(test)]
-use std::thread;
+use std::{thread, time::Duration};
 #[derive(Clone, Copy, Debug)]
 pub struct Packet {
     pub burst: u64,
@@ -49,6 +50,7 @@ struct Snapshot {
     stats: dsp::Stats,
     rejections: dsp::Rejections,
 }
+#[cfg(test)]
 /// Optional diagnostic copy of decoded source samples before mixing.
 #[derive(Clone, Copy, Debug)]
 pub struct Rendered {
@@ -64,26 +66,22 @@ struct Status {
     // Packet handoff plus existing receiver occupancy share this exact budget.
     // There is no second jitter reserve in front of Receiver.
     occupied: AtomicUsize,
-    accepted: AtomicU64,
     dropout_counters: Arc<std::sync::OnceLock<Arc<DropoutCounters>>>,
-    highest_accepted: AtomicU64,
-    accepted_at_ns: AtomicU64,
-    epoch: Instant,
-    feedback_dropped: AtomicU64,
+    #[cfg(test)]
     rendered_dropped: AtomicU64,
 }
 /// Ordinary-thread endpoint; the underlying DSP exists only on the native callback.
 pub struct Source {
     tx: handoff::Producer<Packet>,
-    outcomes: handoff::Consumer<Option<Outcome>>,
+    outcomes: Option<handoff::Consumer<Option<Outcome>>>,
     snapshots: handoff::Consumer<Snapshot>,
     status: Arc<Status>,
     config: dsp::Config,
     budget: usize,
     stats: dsp::Stats,
     rejections: dsp::Rejections,
-    observed_accepted: u64,
     local_rejected: u64,
+    #[cfg(test)]
     rendered: Option<handoff::Consumer<Option<Rendered>>>,
 }
 impl std::fmt::Debug for Source {
@@ -103,9 +101,11 @@ impl Source {
     pub fn set_sleep_detector(&self, sleeping: Arc<dyn Fn(Instant) -> bool + Send + Sync>) {
         let _ = self.status.sleeping.set(sleeping);
     }
+    #[cfg(test)]
     pub fn rendered(&mut self) -> Option<Rendered> {
         self.rendered.as_mut()?.pop().flatten()
     }
+    #[cfg(test)]
     pub fn rendered_dropped(&self) -> u64 {
         self.status.rendered_dropped.load(Ordering::Relaxed)
     }
@@ -179,16 +179,7 @@ impl Source {
         }
     }
     pub fn outcome(&mut self) -> Option<Outcome> {
-        self.outcomes.pop().flatten()
-    }
-    pub fn accepted(&mut self) -> Option<(u64, Instant)> {
-        let count = self.status.accepted.load(Ordering::Acquire);
-        if count == self.observed_accepted {
-            return None;
-        }
-        self.observed_accepted = count;
-        let at = self.status.epoch + Duration::from_nanos(self.status.accepted_at_ns.load(Ordering::Acquire));
-        Some((self.status.highest_accepted.load(Ordering::Acquire), at))
+        self.outcomes.as_mut()?.pop().flatten()
     }
     /// Optional local diagnostics counter, retained across port/burst resets by the owner.
     pub fn set_dropout_counters(&self, counter: Arc<DropoutCounters>) {
@@ -214,10 +205,11 @@ struct SourceState {
     splice: quality::SpliceRamp,
     fade: FadeOut,
     packets: handoff::Consumer<Packet>,
-    outcomes: handoff::Producer<Option<Outcome>>,
+    outcomes: Option<handoff::Producer<Option<Outcome>>>,
     snapshots: handoff::Producer<Snapshot>,
     status: Arc<Status>,
     receiver: dsp::Receiver,
+    #[cfg(test)]
     rendered: Option<handoff::Producer<Option<Rendered>>>,
     codec_budget: usize,
     retire_pending: bool,
@@ -226,7 +218,19 @@ struct SourceState {
     quality: quality::Interruptions,
 }
 impl SourceState {
-    fn prepare(config: dsp::Config, observe: bool) -> Result<(Source, Box<Self>), String> {
+    #[cfg(test)]
+    fn prepare_observed(config: dsp::Config) -> Result<(Source, Box<Self>), String> {
+        let (mut source, mut state) = Self::prepare(config)?;
+        let (tx, rx) = handoff::channel(32, None);
+        state.rendered = Some(tx);
+        source.rendered = Some(rx);
+        Ok((source, state))
+    }
+    #[cfg(test)]
+    fn prepare(config: dsp::Config) -> Result<(Source, Box<Self>), String> {
+        Self::prepare_for(config, Kind::Speaker)
+    }
+    fn prepare_for(config: dsp::Config, kind: Kind) -> Result<(Source, Box<Self>), String> {
         let mut receiver = dsp::Receiver::new_with_config(config)?;
         let capacity = receiver.packet_capacity();
         let status = Arc::new(Status {
@@ -235,12 +239,8 @@ impl SourceState {
             playing: AtomicBool::new(true),
             active: AtomicBool::new(true),
             occupied: AtomicUsize::new(0),
-            accepted: AtomicU64::new(0),
             dropout_counters: Default::default(),
-            highest_accepted: AtomicU64::new(0),
-            accepted_at_ns: AtomicU64::new(0),
-            epoch: Instant::now(),
-            feedback_dropped: AtomicU64::new(0),
+            #[cfg(test)]
             rendered_dropped: AtomicU64::new(0),
         });
         receiver.set_dropout_store(status.dropout_counters.clone());
@@ -256,7 +256,10 @@ impl SourceState {
                 source_emit: None,
             },
         );
-        let (outcomes, feedback) = handoff::channel(capacity * 2, None);
+        // Only speaker control reads packet outcomes. Both paths keep snapshots and quality counters.
+        let (outcomes, feedback) = (kind == Kind::Speaker)
+            .then(|| handoff::channel(capacity * 2, None))
+            .unzip();
         let stats = receiver.stats();
         let (snapshots, observation) = handoff::channel(
             8,
@@ -265,17 +268,12 @@ impl SourceState {
                 rejections: dsp::Rejections::default(),
             },
         );
-        let (rendered, rendered_rx) = if observe {
-            let (tx, rx) = handoff::channel(32, None);
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
         let state = Box::new(SourceState {
             id: NEXT_SOURCE.fetch_add(1, Ordering::Relaxed),
             splice: quality::SpliceRamp::default(),
             fade: FadeOut::default(),
-            rendered,
+            #[cfg(test)]
+            rendered: None,
             packets,
             outcomes,
             snapshots,
@@ -288,7 +286,8 @@ impl SourceState {
             quality: Default::default(),
         });
         let source = Source {
-            rendered: rendered_rx,
+            #[cfg(test)]
+            rendered: None,
             tx,
             outcomes: feedback,
             snapshots: observation,
@@ -297,7 +296,6 @@ impl SourceState {
             budget: capacity * config.frame_size(),
             stats,
             rejections: dsp::Rejections::default(),
-            observed_accepted: 0,
             local_rejected: 0,
         };
         Ok((source, state))
@@ -362,32 +360,17 @@ impl SourceState {
             let retired =
                 (buffered_before + self.receiver.config().frame_size()).saturating_sub(self.receiver.buffered_frames());
             self.status.occupied.fetch_sub(retired, Ordering::AcqRel);
-            if accepted {
-                let highest = self
-                    .status
-                    .highest_accepted
-                    .load(Ordering::Relaxed)
-                    .max(packet.sequence);
-                self.status.highest_accepted.store(highest, Ordering::Release);
-                self.status.accepted_at_ns.store(
-                    now.saturating_duration_since(self.status.epoch)
-                        .as_nanos()
-                        .min(u128::from(u64::MAX)) as u64,
-                    Ordering::Release,
-                );
-                self.status.accepted.fetch_add(1, Ordering::Release);
-            }
-            let outcome = Outcome {
-                sequence: packet.sequence,
-                arrived: packet.arrived,
-                network_read: packet.network_read,
-                inserted: now,
-                source_emit: packet.source_emit,
-                accepted,
-                late: self.receiver.take_late_packet(),
-            };
-            if self.outcomes.push(Some(outcome)).is_err() {
-                self.status.feedback_dropped.fetch_add(1, Ordering::Relaxed);
+            let late = self.receiver.take_late_packet();
+            if let Some(outcomes) = &mut self.outcomes {
+                let _ = outcomes.push(Some(Outcome {
+                    sequence: packet.sequence,
+                    arrived: packet.arrived,
+                    network_read: packet.network_read,
+                    inserted: now,
+                    source_emit: packet.source_emit,
+                    accepted,
+                    late,
+                }));
             }
         }
         initial_budget - budget
@@ -414,6 +397,7 @@ impl SourceState {
             self.splice.apply(frame, *kind, self.receiver.output_rate());
             self.fade.apply(frame, *kind != quality::OutputKind::Intentional);
         }
+        #[cfg(test)]
         if let Some(rendered) = &mut self.rendered {
             let mut samples = [0.0; MIX_SAMPLES];
             samples[..out.len()].copy_from_slice(out);
@@ -732,9 +716,9 @@ impl Sink {
             .retain(|(slot, _)| !self.registry.slots[*slot].load(Ordering::Acquire).is_null());
     }
     pub fn source(&mut self, config: dsp::Config) -> Result<Source, String> {
-        self.source_inner(config, false)
+        self.source_for(config, Kind::Speaker)
     }
-    fn source_inner(&mut self, config: dsp::Config, observe: bool) -> Result<Source, String> {
+    pub fn source_for(&mut self, config: dsp::Config, kind: Kind) -> Result<Source, String> {
         self.reap();
         let index = self
             .registry
@@ -742,7 +726,7 @@ impl Sink {
             .iter()
             .position(|slot| slot.load(Ordering::Acquire).is_null())
             .ok_or("audio source slots awaiting retirement")?;
-        let (source, mut state) = SourceState::prepare(config, observe)?;
+        let (source, mut state) = SourceState::prepare_for(config, kind)?;
         state.receiver.set_output_rate(self.playback.info().sample_rate);
         let ptr = &mut *state as *mut SourceState;
         self.states.push((index, state));
@@ -791,9 +775,7 @@ impl Sink {
         self.registry.drained.store(false, Ordering::Release);
     }
     pub fn idle_drained(&self) -> bool {
-        self.registry.drained.load(Ordering::Acquire)
-            && self.playback.queued_frames() == 0
-            && self.playback.idle_drained()
+        self.registry.drained.load(Ordering::Acquire) && self.playback.idle_drained()
     }
     pub fn device_invalidated(&self) -> bool {
         self.playback.device_invalidated()
@@ -815,12 +797,64 @@ impl Drop for Sink {
 mod tests {
     use super::*;
     #[test]
+    fn microphone_skips_outcomes_but_matches_speaker_pcm_stats_and_dropouts() {
+        let config = dsp::Config::low_latency_opus();
+        let (mut speaker, mut reference) = SourceState::prepare_for(config, Kind::Speaker).unwrap();
+        let (mut mic, mut current) = SourceState::prepare_for(config, Kind::Microphone).unwrap();
+        assert!(mic.outcomes.is_none() && current.outcomes.is_none());
+        let speaker_quality = Arc::new(DropoutCounters::default());
+        let mic_quality = Arc::new(DropoutCounters::default());
+        speaker.set_dropout_counters(speaker_quality.clone());
+        mic.set_dropout_counters(mic_quality.clone());
+        let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
+        let payload = encoder.encode(&[0.2; 480]).unwrap();
+        let start = Instant::now();
+        let mut audible = false;
+        for i in 0..200 {
+            // Include a late packet and a sequence gap after the old queue would fill.
+            let sequence = if i == 120 { 5 } else { i };
+            let at = start + Duration::from_millis(i * 5);
+            for source in [&mut speaker, &mut mic] {
+                assert!(source.push(sequence, &payload, at, None, None));
+            }
+            crate::allocation_audit::assert_no_heap(|| {
+                reference.receive(at);
+                current.receive(at);
+                for offset in [0, 2500] {
+                    let now = at + Duration::from_micros(offset);
+                    let mut expected = [0.0; MIX_SAMPLES];
+                    let mut actual = [0.0; MIX_SAMPLES];
+                    reference.render(now, 120, &mut expected);
+                    current.render(now, 120, &mut actual);
+                    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                    audible |= actual.iter().any(|sample| sample.abs() > 0.01);
+                }
+                reference.snapshot();
+                current.snapshot();
+            });
+            speaker.poll();
+            mic.poll();
+            assert_eq!(mic.stats(), speaker.stats());
+            assert!(mic.outcome().is_none());
+            let outcome = speaker.outcome().unwrap();
+            assert_eq!(outcome.sequence, sequence);
+            if i == 120 {
+                assert!(!outcome.accepted && outcome.late.is_some());
+            }
+        }
+        assert!(audible);
+        assert!(mic.stats().late > 0);
+        let at = (crate::diagnostics::monotonic_us(start + Duration::from_secs(1)).max(0) / 1000) as u64;
+        assert_eq!(mic_quality.snapshot(at), speaker_quality.snapshot(at));
+    }
+
+    #[test]
     fn dormant_source_drains_without_plc_or_quality_events_while_another_source_plays() {
         let config = dsp::Config::low_latency_pcm();
         let now = Instant::now();
         let registry = Registry::new();
-        let (mut dormant, mut quiet_state) = SourceState::prepare(config, false).unwrap();
-        let (mut active, mut active_state) = SourceState::prepare(config, false).unwrap();
+        let (mut dormant, mut quiet_state) = SourceState::prepare(config).unwrap();
+        let (mut active, mut active_state) = SourceState::prepare(config).unwrap();
         registry.slots[0].store(&mut *quiet_state, Ordering::Release);
         registry.slots[1].store(&mut *active_state, Ordering::Release);
         let sleep = Arc::new(AtomicBool::new(false));
@@ -890,7 +924,7 @@ mod tests {
     fn callback_work_counts_bad_decode_plc_and_resets_for_each_pull_transaction() {
         let config = dsp::Config::low_latency_opus();
         let now = Instant::now();
-        let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+        let (mut source, mut state) = SourceState::prepare(config).unwrap();
         let registry = Registry::new();
         registry.slots[0].store(&mut *state, Ordering::Release);
         let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
@@ -942,7 +976,7 @@ mod tests {
                 false
             }
         }
-        let (source, mut state) = SourceState::prepare(dsp::Config::low_latency_pcm(), false).unwrap();
+        let (source, mut state) = SourceState::prepare(dsp::Config::low_latency_pcm()).unwrap();
         let counters = Arc::new(DropoutCounters::default());
         source.set_dropout_counters(counters.clone());
         let registry = Registry::new();
@@ -970,7 +1004,7 @@ mod tests {
     fn packet_gap_recovery_has_no_pcm_step_or_added_frames() {
         let config = dsp::Config::low_latency_pcm();
         let origin = Instant::now();
-        let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+        let (mut source, mut state) = SourceState::prepare(config).unwrap();
         let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
         for seq in [0, 1, 3, 4, 5, 6, 7] {
             let value = if seq < 2 { 0.5 } else { -0.5 };
@@ -1012,7 +1046,7 @@ mod tests {
         }
         for packets in [1, 12] {
             let now = Instant::now();
-            let (mut source, mut state) = SourceState::prepare(dsp::Config::low_latency_pcm(), false).unwrap();
+            let (mut source, mut state) = SourceState::prepare(dsp::Config::low_latency_pcm()).unwrap();
             let mut encoder = dsp::Encoder::new_with_config(dsp::Config::low_latency_pcm()).unwrap();
             let payload = encoder.encode(&[0.25; 240]).unwrap();
             for sequence in 0..packets {
@@ -1073,7 +1107,7 @@ mod tests {
     fn exit_pop_retirement_does_not_replay_paused_pcm() {
         let config = dsp::Config::low_latency_pcm();
         let now = Instant::now();
-        let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+        let (mut source, mut state) = SourceState::prepare(config).unwrap();
         let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
         let payload = encoder.encode(&[0.25; 240]).unwrap();
         for sequence in 0..12 {
@@ -1104,7 +1138,7 @@ mod tests {
         let mut config = dsp::Config::low_latency_opus();
         config.jitter.adaptive = false;
         let origin = Instant::now();
-        let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+        let (mut source, mut state) = SourceState::prepare(config).unwrap();
         let counter = Arc::new(DropoutCounters::default());
         source.set_dropout_counters(counter.clone());
         let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
@@ -1135,7 +1169,7 @@ mod tests {
     fn local_dropout_counter_uses_receiver_classification_and_survives_bursts() {
         let config = dsp::Config::low_latency_pcm();
         let origin = Instant::now();
-        let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+        let (mut source, mut state) = SourceState::prepare(config).unwrap();
         let counter = Arc::new(DropoutCounters::default());
         source.set_dropout_counters(counter.clone());
         let at = (crate::diagnostics::monotonic_us(origin).max(0) / 1000) as u64;
@@ -1176,7 +1210,7 @@ mod tests {
         let mut config = dsp::Config::low_latency_pcm();
         config.jitter.adaptive = false;
         let origin = Instant::now();
-        let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+        let (mut source, mut state) = SourceState::prepare(config).unwrap();
         let registry = Registry::new();
         registry.slots[0].store(&mut *state, Ordering::Release);
         let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
@@ -1221,7 +1255,7 @@ mod tests {
     #[test]
     fn direct_reader_runs_with_stalled_control_and_keeps_receiver_on_pause() {
         let config = dsp::Config::low_latency_pcm();
-        let (source, mut state) = SourceState::prepare(config, true).unwrap();
+        let (source, mut state) = SourceState::prepare_observed(config).unwrap();
         let sequence = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(true));
         let cursor = sequence.clone();
@@ -1280,7 +1314,7 @@ mod tests {
             dsp::Config::low_latency_pcm(),
         ] {
             let registry = Registry::new();
-            let (mut source, mut state) = SourceState::prepare(config, true).unwrap();
+            let (mut source, mut state) = SourceState::prepare_observed(config).unwrap();
             registry.slots[0].store(&mut *state, Ordering::Release);
             let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
             let mut payload = [0; dsp::MAX_PACKET_BYTES];
@@ -1339,7 +1373,7 @@ mod tests {
             }
         });
         for _ in 0..1000 {
-            let (mut source, mut state) = SourceState::prepare(dsp::Config::low_latency_pcm(), false).unwrap();
+            let (mut source, mut state) = SourceState::prepare(dsp::Config::low_latency_pcm()).unwrap();
             let status = source.status.clone();
             assert!(registry.slots[0].load(Ordering::Acquire).is_null());
             registry.slots[0].store(&mut *state, Ordering::Release);
@@ -1367,7 +1401,7 @@ mod wake_tests {
     fn startup_backlog_keeps_complete_pcm_onset_through_real_receiver() {
         let config = dsp::Config::low_latency_pcm();
         let now = Instant::now();
-        let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+        let (mut source, mut state) = SourceState::prepare(config).unwrap();
         let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
         // Ten ms pre-roll, twenty ms nonzero linear PCM, then twenty ms digital zero.
         // Device opening took fifty ms; arrival timestamps retain their original spacing.
@@ -1448,7 +1482,7 @@ mod wake_tests {
         }
         let config = dsp::Config::low_latency_pcm();
         let now = Instant::now();
-        let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+        let (mut source, mut state) = SourceState::prepare(config).unwrap();
         // The dormant owner received a finite beep, and a very slow open finished
         // after the thirty-second no-packet timeout. No ingress queue overflowed.
         let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
@@ -1505,7 +1539,7 @@ mod wake_tests {
             dsp::Config::opus_10ms(),
         ] {
             let now = Instant::now();
-            let (mut source, mut state) = SourceState::prepare(config, false).unwrap();
+            let (mut source, mut state) = SourceState::prepare(config).unwrap();
             let mut encoder = dsp::Encoder::new_with_config(config).unwrap();
             let mut payload = [0; dsp::MAX_PACKET_BYTES];
             let len = encoder
@@ -1586,6 +1620,9 @@ impl Simulator {
         }
     }
     pub fn source(&mut self, config: dsp::Config) -> Result<Source, String> {
+        self.source_for(config, Kind::Speaker)
+    }
+    pub fn source_for(&mut self, config: dsp::Config, kind: Kind) -> Result<Source, String> {
         self.states
             .retain(|(index, _)| !self.registry.slots[*index].load(Ordering::Acquire).is_null());
         let index = self
@@ -1594,7 +1631,7 @@ impl Simulator {
             .iter()
             .position(|slot| slot.load(Ordering::Acquire).is_null())
             .ok_or("source slots awaiting retirement")?;
-        let (source, mut state) = SourceState::prepare(config, false)?;
+        let (source, mut state) = SourceState::prepare_for(config, kind)?;
         let ptr = &mut *state as *mut SourceState;
         self.states.push((index, state));
         self.registry.slots[index].store(ptr, Ordering::Release);
@@ -1659,12 +1696,12 @@ mod mixed_rates_tests {
             let mut sources = Vec::new();
             let mut encoders = Vec::new();
             for (index, config) in configs.iter().copied().enumerate() {
-                let (source, mut state) = SourceState::prepare(config, false).unwrap();
+                let (source, mut state) = SourceState::prepare(config).unwrap();
                 state.receiver.set_output_rate(rate);
                 registry.slots[index].store(&mut *state, Ordering::Release);
                 storage.push(state);
                 let single = Arc::new(Registry::new());
-                let (reference, mut state) = SourceState::prepare(config, false).unwrap();
+                let (reference, mut state) = SourceState::prepare(config).unwrap();
                 state.receiver.set_output_rate(rate);
                 single.slots[0].store(&mut *state, Ordering::Release);
                 storage.push(state);

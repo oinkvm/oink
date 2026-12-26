@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { OinkProvider, Toaster, toast } from 'oink-ui';
 import { agent } from '../api/store';
-import type { Overview } from '../api/types';
+import type { DiagnosticRecorderStatus, Overview } from '../api/types';
 import { ApiFailure, api as backend, shell } from '../api/client';
 import type { AutoUnlockStatus } from '../api/client';
-import { setLanguage } from '../i18n';
+import { setLanguage, tr } from '../i18n';
+import { flushDragCommits } from './dragCommit';
+import type { DeviceCardsView } from '../api/cards';
 import { SettingsPage, type PermState } from './SettingsPage';
 import { DEFAULT_PREFS, type PermissionId, type PrefsApi } from './prefs';
 import { sectionsFor, searchSections } from './schema';
@@ -18,25 +20,25 @@ beforeAll(() => {
   HTMLElement.prototype.scrollTo = () => {};
   HTMLElement.prototype.scrollIntoView = () => {};
 });
-afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.adopt('overview', null); agent.adopt('receivedFiles',null); });
+afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.adopt('overview', null); agent.adopt('receivedFiles',null); agent.adopt('diagnostics', null); });
 const prefs = { prefs: DEFAULT_PREFS, set() {}, canEdit: () => true } as unknown as PrefsApi;
 const perms: Record<PermissionId, PermState> = { accessibility: 'granted', input: 'granted', network: 'not_required', files: 'granted', audio: 'granted' };
-const view = (platform: 'mac' | 'win' = 'mac') => <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={prefs} capsIme={false} query="" jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={() => {}} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/><Toaster/></OinkProvider>;
+const view = (platform: 'mac' | 'win' = 'mac', query = '') => <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={prefs} capsIme={false} query={query} jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={() => {}} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/><Toaster/></OinkProvider>;
 const usage = (total: number) => ({ categories: [], total_bytes: total, incomplete: true });
 
-it.each(['en', 'zh-Hans', 'ja', 'ko'] as const)('shows cached files without an incomplete note or an open-folder button in %s', async language => {
+it.each(['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'pt-BR'] as const)('shows cached files without an incomplete note or an open-folder button in %s', async language => {
   setLanguage(language);
   agent.adopt('overview', { this_device: { id: 'self' } } as unknown as Overview);
   vi.spyOn(backend, 'cacheUsage').mockResolvedValue([{ device: 'self', usage: usage(2000) }]);
   const clear = vi.spyOn(backend, 'clearCache').mockResolvedValue({ device: 'self', result: { removed_bytes: 1000, kept_bytes: 1000, usage: usage(1000) } });
   const { container } = render(view());
   const row = container.querySelector<HTMLElement>('[data-item="cache"]')!;
-  await waitFor(() => expect(row.textContent).toContain('2.0 KB'));
+  await waitFor(() => expect(row.textContent).toContain(language === 'pt-BR' ? '2,0 KB' : '2.0 KB'));
   expect(within(row).getAllByRole('button')).toHaveLength(1);
   expect(row.textContent).not.toMatch(/incomplete|统计未完成|集計|집계/);
   fireEvent.click(within(row).getByRole('button'));
   await waitFor(() => expect(clear).toHaveBeenCalledOnce());
-  const kept = { en: 'Kept 1.0 KB', 'zh-Hans': '保留 1.0 KB', ja: '1.0 KB', ko: '1.0 KB' }[language];
+  const kept = { en: 'Kept 1.0 KB', 'zh-Hans': '保留 1.0 KB', 'zh-Hant': '已保留 1.0 KB', ja: '1.0 KB', ko: '1.0 KB', 'pt-BR': '1,0 KB mantidos' }[language];
   await waitFor(() => expect(row.querySelector('.ok-row__desc')?.textContent).toContain(kept));
   expect(row.textContent).not.toMatch(/incomplete|统计未完成|集計|집계/);
 });
@@ -79,6 +81,25 @@ it('keeps the per-screen pointer speeds collapsed until the panel is opened', ()
   expect(within(panel).getByRole('region').textContent).toContain('Unavailable');
 });
 
+it.each(['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'pt-BR'] as const)('shows unavailable diagnostics inline without advertising recording in %s', language => {
+  setLanguage(language);
+  agent.adopt('diagnostics', {
+    enabled: false, configured_enabled: true, recovering: false, suspended: false,
+    unavailable: { reason: 'full', operation: 'write', location: 'Logs/Diagnostics/buffer', code: 28 },
+  } as DiagnosticRecorderStatus);
+  const { container } = render(view());
+  const row = container.querySelector<HTMLElement>('[data-item="diagnostics"]')!;
+  expect(row.textContent).toContain('Logs/Diagnostics/buffer (28)');
+  if (language === 'zh-Hans') expect(row.textContent).toContain('诊断记录暂不可用 · 存储空间不足');
+  if (language === 'en') expect(row.textContent).toContain('Diagnostic recording is temporarily unavailable · Not enough storage space');
+  const toggle = within(row).getByRole('switch', { checked: false });
+  expect(toggle.matches(':disabled')).toBe(true);
+  const bundle = container.querySelector<HTMLElement>('[data-item="bundle"]')!;
+  expect(within(bundle).getAllByRole('button').every(button => button.matches(':disabled'))).toBe(true);
+  expect(within(document.body).getAllByText(tr('诊断记录暂不可用'), { exact: false })).toHaveLength(1);
+  expect(row.textContent).toContain(tr('诊断记录暂不可用'));
+});
+
 it.each([['saves', true], ['fails to save', false]] as const)('offers to open the diagnostics folder when it %s', async (_, ok) => {
   setLanguage('en');
   const open = vi.spyOn(shell, 'openDiagnosticsFolder').mockResolvedValue();
@@ -114,7 +135,7 @@ describe('Layout section', () => {
     expect(ids.slice(0, 3)).toEqual(['general', 'appearance', 'layout']);
     const section = container.querySelector<HTMLElement>('[data-section="layout"]')!;
     expect(within(section).getByRole('heading', { level: 2 }).textContent).toBe('Layout');
-    expect(Array.from(section.querySelectorAll<HTMLElement>('[data-item]'), i => i.dataset.item)).toEqual(['manageLayouts', 'syncSystemArrangement', 'pointerGain', 'screenPointerGains']);
+    expect(Array.from(section.querySelectorAll<HTMLElement>('[data-item]'), i => i.dataset.item)).toEqual(['manageLayouts', 'syncSystemArrangement', 'cornerBlock', 'crossingResistance', 'pointerGain', 'screenPointerGains']);
     const input = container.querySelector<HTMLElement>('[data-section="input"]')!;
     expect(input.querySelector('[data-item="pointerGain"], [data-item="screenPointerGains"]')).toBeNull();
   });
@@ -168,14 +189,14 @@ describe('Layout section', () => {
   });
 });
 
-it.each(['en','zh-Hans','ja','ko'] as const)('received files have one folder action with an icon and received-time policy in %s',async language=>{
+it.each(['en','zh-Hans','zh-Hant','ja','ko','pt-BR'] as const)('received files have one folder action with an icon and received-time policy in %s',async language=>{
   setLanguage(language);
   vi.spyOn(backend,'receivedFilesUsage').mockResolvedValue({materialized_bytes:2000,incomplete:false,time_basis:'received',cleanup:'never'});
   const open=vi.spyOn(backend,'openReceivedFiles').mockResolvedValue(null);
   vi.spyOn(backend,'cacheUsage').mockResolvedValue([]);
   const {container}=render(view());
   const row=container.querySelector<HTMLElement>('[data-item="receivedFiles"]')!;
-  await waitFor(()=>expect(row.textContent).toContain('2.0 KB'));
+  await waitFor(()=>expect(row.textContent).toContain(language === 'pt-BR' ? '2,0 KB' : '2.0 KB'));
   const buttons=within(row).getAllByRole('button');expect(buttons).toHaveLength(1);
   expect(buttons[0].querySelector('svg')).not.toBeNull();
   fireEvent.click(buttons[0]);
@@ -216,7 +237,7 @@ it('uses a standard microphone row with secondary copy and a stable anchor', asy
   await waitFor(() => expect(within(row).getByRole('button', {name:'安装'}).hasAttribute('disabled')).toBe(false));
 });
 
-it.each(['zh-Hans','en','ja','ko'] as const)('places the default-on DS_Store switch last in macOS Clipboard in %s', language => {
+it.each(['zh-Hans','zh-Hant','en','ja','ko','pt-BR'] as const)('places the default-on DS_Store switch last in macOS Clipboard in %s', language => {
   setLanguage(language);
   const {container} = render(view());
   const section = container.querySelector('[data-section="clipboard"]')!;
@@ -400,6 +421,35 @@ it.each([
   expect(row.querySelector('.setp__unlock-on')).toBeNull();
 });
 
+it('only polls a visible auto unlock row and stops when filtered out', async () => {
+  const read = vi.spyOn(backend, 'autoUnlockStatus').mockResolvedValue({ enabled: false, failure: null, windows_hello_only: false });
+  let visible!: (value: boolean) => void;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private callback: (entries: {isIntersecting:boolean}[]) => void) {}
+    observe(el: HTMLElement) {
+      if (el.dataset.item === 'autoUnlock') visible = value => this.callback([{ isIntersecting: value }]);
+    }
+    disconnect() {}
+    unobserve() {}
+  });
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const { rerender } = render(view());
+    expect(read).not.toHaveBeenCalled();
+    await act(async () => visible(true));
+    expect(read).toHaveBeenCalledOnce();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(read).toHaveBeenCalledTimes(2);
+    act(() => visible(false));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => visible(true));
+    rerender(view('mac', 'nosuchsetting'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(read).toHaveBeenCalledTimes(3);
+  } finally { vi.useRealTimers(); vi.stubGlobal('IntersectionObserver', undefined); }
+});
+
 it('disables Windows auto-unlock enablement with a Hello-only tooltip and polls every second', async () => {
   setLanguage('zh-Hans');
   let helloOnly = true;
@@ -483,6 +533,18 @@ it.each(['mac', 'win'] as const)('places the sync unlock switch right after auto
   expect(found.some(hit => hit === 'all' || hit.has('syncUnlock'))).toBe(true);
 });
 
+it.each(['mac', 'win'] as const)('places the sync lock switch right after sync unlock, off by default, on %s', platform => {
+  setLanguage('zh-Hans');
+  const { container } = render(view(platform));
+  const rows = [...container.querySelectorAll<HTMLElement>('[data-item]')].map(row => row.dataset.item);
+  expect(rows.indexOf('syncLock')).toBe(rows.indexOf('syncUnlock') + 1);
+  const row = container.querySelector<HTMLElement>('[data-item="syncLock"]')!;
+  expect((within(row).getByRole('switch', { name: '同步锁定其它设备' }) as HTMLInputElement).checked).toBe(false);
+  expect(row.querySelector('.ok-row__desc')?.textContent).toBe('手动锁定本机时，同步锁定其它已连接的设备');
+  const found = [...searchSections(platform, '一起锁定').values()];
+  expect(found.some(hit => hit === 'all' || hit.has('syncLock'))).toBe(true);
+});
+
 it.each([
   ['zh-Hans', 'lock_screen', '上次同步解锁未执行：锁屏画面未收起'],
   ['en', 'display_wake', 'Last sync unlock skipped: the display couldn’t be woken'],
@@ -507,4 +569,81 @@ it('keeps a real failure in red over a sync skip', async () => {
   const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
   await waitFor(() => expect(row.querySelector('.ok-row__desc')?.textContent).toBe('上次解锁失败：密码错误，请修改密码'));
   expect(row.querySelector('.setp__unlock-failed')).not.toBeNull();
+});
+
+function dragGain() {
+  vi.stubGlobal('PointerEvent', MouseEvent);
+  const save = vi.spyOn(prefs, 'set');
+  const page = render(view());
+  const row = page.container.querySelector<HTMLElement>('[data-item="pointerGain"]')!;
+  const slider = within(row).getByRole('slider');
+  slider.getBoundingClientRect = () => new DOMRect(0, 0, 490, 20);
+  fireEvent.pointerDown(slider, { button: 0, buttons: 1, clientX: 140 });
+  fireEvent.pointerMove(slider, { buttons: 1, clientX: 190 });
+  fireEvent.pointerMove(slider, { buttons: 1, clientX: 240 });
+  return { slider, save, page, row };
+}
+
+it.each(['release','cancel','blur','unmount'] as const)('saves only the last device gain on %s', end => {
+  setLanguage('en');
+  const { slider, save, page, row } = dragGain();
+  expect(save).not.toHaveBeenCalled();
+  expect(slider.getAttribute('aria-valuenow')).toBe('2.5');
+  expect((within(row).getByRole('textbox') as HTMLInputElement).value).toBe('2.50');
+  if (end === 'release') fireEvent.pointerUp(slider);
+  if (end === 'cancel') fireEvent.pointerCancel(slider);
+  if (end === 'blur') fireEvent.blur(window);
+  if (end === 'unmount') page.unmount();
+  expect(save).toHaveBeenCalledExactlyOnceWith('pointerGain', 2.5);
+});
+
+it('saves at disconnect even without a pointerup, and keeps any subsequent movement', () => {
+  const cards = (revision: string, section: string) => ({
+    schema: 1, stream: 'gain', revision, group: null, cards: [{device: 'peer', section}],
+  } as DeviceCardsView);
+  agent.adopt('cards', cards('1', 'online'));
+  const { slider, save, page } = dragGain();
+  act(() => agent.adopt('cards', cards('2', 'online')));
+  expect(save).not.toHaveBeenCalled();
+  act(() => agent.adopt('cards', cards('3', 'offline')));
+  expect(save).toHaveBeenCalledExactlyOnceWith('pointerGain', 2.5);
+  fireEvent.pointerMove(slider, { buttons: 1, clientX: 290 });
+  fireEvent.pointerUp(slider);
+  expect(save).toHaveBeenLastCalledWith('pointerGain', 3);
+  expect(save).toHaveBeenCalledTimes(2);
+  page.unmount();
+  agent.reset();
+});
+
+it.each([true, false])('waits for the final device gain before window destruction (still dragging %s)', async dragging => {
+  const { slider, save } = dragGain();
+  let complete!: () => void;
+  save.mockReturnValue(new Promise<void>(resolve => { complete = resolve; }));
+  if (!dragging) fireEvent.pointerUp(slider);
+  const destroy = vi.fn();
+  let closing!: Promise<void>;
+  act(() => { closing = flushDragCommits().then(destroy); });
+  expect(save).toHaveBeenCalledExactlyOnceWith('pointerGain', 2.5);
+  await Promise.resolve();
+  expect(destroy).not.toHaveBeenCalled();
+  complete();
+  await closing;
+  expect(destroy).toHaveBeenCalledOnce();
+  fireEvent.pointerUp(slider);
+  expect(save).toHaveBeenCalledOnce();
+});
+
+it('saves a typed device gain on blur and keyboard steps immediately', () => {
+  setLanguage('en');
+  const save = vi.spyOn(prefs, 'set');
+  const { container } = render(view());
+  const row = within(container.querySelector<HTMLElement>('[data-item="pointerGain"]')!);
+  fireEvent.keyDown(row.getByRole('slider'), { key: 'ArrowRight' });
+  expect(save).toHaveBeenCalledExactlyOnceWith('pointerGain', 1.05);
+  const field = row.getByRole('textbox');
+  fireEvent.change(field, { target: { value: '1.23' } });
+  expect(save).toHaveBeenCalledOnce();
+  fireEvent.blur(field);
+  expect(save).toHaveBeenLastCalledWith('pointerGain', 1.23);
+  expect(save).toHaveBeenCalledTimes(2);
 });

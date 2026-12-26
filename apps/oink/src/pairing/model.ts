@@ -10,8 +10,11 @@ export function presentPeer(peer:PeerView):Peer {
   return {compatible:true,id:peer.device,device:peer.device,deviceId:fingerprint(peer.device),name:peer.name,os:peer.os==='macos'?'mac':peer.os==='windows'?'win':peer.os==='linux'?'linux':'other',ip:addressText(peer.remote),port:peer.remote.port};
 }
 export { PairFailure } from '../api/pairing';
-export function pairProblemText(problem:Pick<PairProblem,'code'|'network_problem'>):string {
+export function pairProblemText(problem:Pick<PairProblem,'code'|'network_problem'> & {stage?:number}):string {
   if(problem.network_problem)return problemText(problem.network_problem);
+  if(problem.stage===1 && problem.code===28)return tr('设备组记录不一致，请先让原组的其他设备上线同步。');
+  if(problem.stage===1 && problem.code===33)return tr('请在另一台设备上确认已离组，再从新版 Oink 发起配对。');
+  if(problem.stage===5 && problem.code===30)return tr('无法保存配对结果，请检查磁盘空间后重新配对。');
   const messages:Record<number,MessageKey>={
     0:'请输入有效的 IPv4 地址',1:'端口应在 1–65535 之间',3:'不能与当前设备配对',
     4:'目标主机不可达',5:'连接被拒绝',6:'连接超时',7:'该地址上没有 Oink 设备',

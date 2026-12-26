@@ -24,6 +24,9 @@ use windows_sys::Win32::{
     System::LibraryLoader::*,
 };
 
+mod maintenance;
+mod watch;
+pub(crate) use maintenance::cleanup_changed;
 mod moved;
 pub(crate) mod native;
 mod population;
@@ -62,6 +65,8 @@ type Update = unsafe extern "system" fn(
     *mut i64,
     *mut windows_sys::Win32::System::IO::OVERLAPPED,
 ) -> i32;
+type GetKey = unsafe extern "system" fn(HANDLE, *mut i64) -> i32;
+type ReleaseKey = unsafe extern "system" fn(HANDLE, *const i64);
 type Execute = unsafe extern "system" fn(*const CF_OPERATION_INFO, *mut CF_OPERATION_PARAMETERS) -> i32;
 type Progress = unsafe extern "system" fn(CF_CONNECTION_KEY, i64, i64, i64) -> i32;
 type Platform = unsafe extern "system" fn(*mut CF_PLATFORM_INFO) -> i32;
@@ -70,6 +75,8 @@ type ReferenceProtected = unsafe extern "system" fn(HANDLE) -> bool;
 type ProtectedHandle = unsafe extern "system" fn(HANDLE) -> HANDLE;
 type CloseProtected = unsafe extern "system" fn(HANDLE);
 struct Api {
+    get_key: GetKey,
+    release_key: ReleaseKey,
     open_protected: OpenProtected,
     reference_protected: ReferenceProtected,
     win32_protected: ProtectedHandle,
@@ -193,6 +200,8 @@ impl Api {
                 .map(|pointer| std::mem::transmute::<unsafe extern "system" fn() -> isize, HydrationRanges>(pointer));
             let hydration_ranges = Self::select_hydration_query(info.IntegrationNumber, query);
             Ok(Arc::new(Api {
+                get_key: function!("CfGetTransferKey", GetKey),
+                release_key: function!("CfReleaseTransferKey", ReleaseKey),
                 open_protected: function!("CfOpenFileWithOplock", OpenProtected),
                 reference_protected: function!("CfReferenceProtectedHandle", ReferenceProtected),
                 win32_protected: function!("CfGetWin32HandleFromProtectedHandle", ProtectedHandle),
@@ -343,7 +352,7 @@ impl Offer {
             return Err(unavailable());
         }
         if let Some(delivery) = prepared.as_ref() {
-            if delivery.expired() {
+            if delivery.expired() || self.service.received.lock().unwrap().retired.contains(&delivery.id) {
                 return Err(unavailable());
             }
             return Ok(super::files::build_hdrop(&delivery.roots));
@@ -489,6 +498,53 @@ struct Request {
     progress: AtomicU64,
     cancelled: AtomicBool,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FetchRange {
+    callback: u64,
+    key: i64,
+    start: i64,
+    end: i64,
+}
+
+#[derive(Default)]
+struct FetchRanges(Vec<FetchRange>);
+
+impl FetchRanges {
+    fn cancel(&mut self, key: i64, start: i64, end: i64) {
+        // Windows 10 22H2 can supply RequestKey zero. Prefer an exact range
+        // match and retire only one callback's outstanding spans when keys
+        // coincide. Any overlapping consumer still needs a terminal status.
+        let mut matches = self.0.iter().filter(|r| r.key == key && r.start < end && start < r.end);
+        if let Some(r) = matches
+            .clone()
+            .find(|r| r.start == start && r.end == end)
+            .or_else(|| matches.next())
+        {
+            self.subtract(Some(r.callback), start, end);
+        }
+    }
+
+    // A cancellation may cover only the middle of a fetch. A data transfer,
+    // in contrast, satisfies all outstanding reads of the transferred bytes.
+    fn subtract(&mut self, callback: Option<u64>, start: i64, end: i64) {
+        let mut splits = Vec::new();
+        self.0.retain_mut(|range| {
+            if callback.is_some_and(|id| id != range.callback) || end <= range.start || start >= range.end {
+                return true;
+            }
+            if range.start < start {
+                if end < range.end {
+                    splits.push(FetchRange { start: end, ..*range });
+                }
+                range.end = start;
+                return true;
+            }
+            range.start = end;
+            range.start < range.end
+        });
+        self.0.extend(splits);
+    }
+}
 struct Work {
     _pin: native::ReaderPin,
     service: Arc<Service>,
@@ -499,6 +555,9 @@ struct Work {
     population: Option<Arc<population::Pending>>,
 }
 pub(super) struct Service {
+    queue: Arc<maintenance::Queue>,
+    maintenance: Mutex<()>,
+    watch: watch::Watch,
     received: Mutex<received::Journal>,
     reader_classes: HashMap<String, crate::received::Reader>,
     api: Arc<Api>,
@@ -506,10 +565,12 @@ pub(super) struct Service {
     owners: AtomicUsize,
     stopping: AtomicBool,
     connection: Mutex<Option<CF_CONNECTION_KEY>>,
-    context: Box<Weak<Service>>,
+    /// Passed to cfapi as the callback context and never freed: see `Service::new`.
+    context: &'static Weak<Service>,
     deliveries: Mutex<HashMap<u64, Arc<Delivery>>>,
     abandoned: Mutex<Vec<PathBuf>>,
     requests: Mutex<HashMap<u64, Arc<Request>>>,
+    fetches: Mutex<HashMap<i64, FetchRanges>>,
     jobs: mpsc::Sender<Work>,
     next: AtomicU64,
 }
@@ -566,15 +627,15 @@ impl Service {
             ProviderVersion: version.as_ptr(),
             ..Default::default()
         };
-        // FULL permits dehydrated placeholders and always completes the whole
-        // file, including ranges beyond the platform's truncated >1GiB request.
+        // Release individual reads as their ranges arrive. The worker still sends
+        // through EOF, including past the initial large-file callback range.
         // PARTIAL population publishes roots first; FETCH_PLACEHOLDERS discovers
         // direct children. OS dehydration is allowed for unpinned, in-sync files.
         // One-shot and detached local content retain PINNED protection.
         let policies = CF_SYNC_POLICIES {
             StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
             Hydration: CF_HYDRATION_POLICY {
-                Primary: CF_HYDRATION_POLICY_FULL,
+                Primary: CF_HYDRATION_POLICY_PROGRESSIVE,
                 Modifier: if api.can_evict_received() {
                     CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED
                 } else {
@@ -615,6 +676,9 @@ impl Service {
         })?;
         let (jobs, receiver) = mpsc::channel::<Work>();
         let service = Arc::new_cyclic(|weak| Self {
+            queue: Arc::default(),
+            maintenance: Mutex::new(()),
+            watch: watch::Watch::default(),
             received: Mutex::new(journal),
             reader_classes: received::reader_classes(),
             api,
@@ -622,10 +686,18 @@ impl Service {
             owners: AtomicUsize::new(1),
             stopping: AtomicBool::new(false),
             connection: Mutex::new(None),
-            context: Box::new(weak.clone()),
+            // CfDisconnectSyncRoot does not wait for callbacks. A standalone probe on
+            // Windows 10 22H2 (cldapi 10.0.19041.1682; 3000 disconnects under load)
+            // saw callbacks still running, and some only starting, after it had
+            // returned. Every callback reads this context first, so freeing it with
+            // the service would let a late one follow a dangling pointer. cfapi has
+            // no call that reports the last callback, hence one leaked Weak per
+            // provider connection; a late callback then fails to upgrade.
+            context: Box::leak(Box::new(weak.clone())),
             deliveries: Mutex::new(HashMap::new()),
             abandoned: Mutex::new(Vec::new()),
             requests: Mutex::new(HashMap::new()),
+            fetches: Mutex::default(),
             jobs,
             next: AtomicU64::new(1),
         });
@@ -644,7 +716,7 @@ impl Service {
             },
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
-                Callback: Some(cancel),
+                Callback: Some(cancel_fetch),
             },
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NOTIFY_FILE_OPEN_COMPLETION,
@@ -657,6 +729,10 @@ impl Service {
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
                 Callback: Some(received::dehydrating),
+            },
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,
+                Callback: Some(received::dehydrated),
             },
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NOTIFY_RENAME,
@@ -680,13 +756,13 @@ impl Service {
             },
         ];
         let mut key = CF_CONNECTION_KEY::default();
-        // SAFETY: callback table is terminated; the boxed weak context remains
-        // stable until disconnect drains all native callbacks.
+        // SAFETY: callback table is terminated; the leaked weak context stays
+        // valid for every callback, including those that outlive disconnect.
         hr(unsafe {
             (service.api.connect)(
                 wide(&service.root).as_ptr(),
                 callbacks.as_ptr(),
-                (&*service.context as *const Weak<Service>).cast(),
+                std::ptr::from_ref(service.context).cast(),
                 CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION
                     | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH
                     | CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
@@ -694,6 +770,10 @@ impl Service {
             )
         })?;
         *service.connection.lock().unwrap() = Some(key);
+        if let Err(error) = service.watch.start(&service) {
+            tracing::warn!(%error,"received directory watch unavailable");
+            service.queue.retry(|work| work.rewatch = true);
+        }
         service.recover_received()?;
         let receiver = Arc::new(Mutex::new(receiver));
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
@@ -708,16 +788,7 @@ impl Service {
                     }
                 })?;
         }
-        let weak = Arc::downgrade(&service);
-        std::thread::Builder::new()
-            .name("oink-cloud-retention".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_secs(10));
-                    let Some(service) = weak.upgrade() else { break };
-                    service.maintain();
-                }
-            })?;
+        service.start_maintenance()?;
         Ok(service)
     }
     #[cfg(test)]
@@ -805,6 +876,91 @@ impl Service {
         };
         let roots = root_names.into_iter().map(|name| path.join(name)).collect();
 
+        let delivery = Arc::new(Delivery {
+            service: self.context.clone(),
+            population: Mutex::new(()),
+            population_requests: Mutex::new(HashMap::new()),
+            download: OnceLock::new(),
+            downloading: AtomicBool::new(false),
+            id,
+            native_paths: Mutex::new(
+                entries
+                    .iter()
+                    .map(|entry| path.join(super::files::descriptor_path(&entry.path)))
+                    .collect(),
+            ),
+            path: path.clone(),
+            roots,
+            files: Mutex::new(
+                entries
+                    .into_iter()
+                    .map(|entry| Arc::new(DeliveredFile::new(entry, false)))
+                    .collect(),
+            ),
+            contents: Mutex::new(contents),
+            created,
+            readers: Arc::new(AtomicUsize::new(0)),
+        });
+        {
+            let mut journal = self.received.lock().unwrap();
+            if journal.retired.contains(&id) || journal.deliveries.contains_key(&id) {
+                drop(journal);
+                let _ = std::fs::remove_dir(&path);
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            journal.publishing.insert(id);
+            if let Some((descriptor, nodes)) = persistent {
+                journal.sources.insert(
+                    id,
+                    received::Source {
+                        descriptor: Some(descriptor),
+                        settlement: Default::default(),
+                        failed: HashSet::new(),
+                        pending: if lazy {
+                            nodes
+                                .iter()
+                                .filter(|node| node.kind == crate::model::NodeKind::Directory)
+                                .map(|node| node.id)
+                                .collect()
+                        } else {
+                            HashSet::new()
+                        },
+                        listed: HashSet::new(),
+                        nodes,
+                        base: delivery.path.strip_prefix(&self.root).map_err(io::Error::other)?.into(),
+                    },
+                );
+            }
+            journal.deliveries.insert(
+                id,
+                delivery
+                    .entries()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| received::Node {
+                        path: delivery.file_path(i).strip_prefix(&self.root).unwrap().into(),
+                        life: crate::received::Item::new(crate::received::now()),
+                        directory: e.is_dir,
+                        deleted: false,
+                        withdrawn: false,
+                        local_final: false,
+                        renamed_locally: false,
+                        handed_off: e.size == 0 && !provisional,
+                        length: e.size,
+                    })
+                    .collect(),
+            );
+            // Commit before creating children. A size rejection has published
+            // neither a slot nor a file, even if another process holds the batch
+            // directory open. Never enqueue cancellation for a rejected insert.
+            if let Err(error) = journal.commit_publication(id, &self.root) {
+                drop(journal);
+                let _ = std::fs::remove_dir(&path);
+                let _ = std::fs::remove_dir(&source);
+                return Err(error);
+            }
+        }
+        let entries = delivery.entries();
         let result = (|| {
             // Parent directories precede their children even for flat providers
             // whose descriptor table is not in traversal order.
@@ -873,89 +1029,27 @@ impl Service {
         })();
         crate::cache::changed(&self.root);
         if let Err(error) = result {
+            {
+                let mut journal = self.received.lock().unwrap();
+                journal.remove_batch(id);
+                let _ = journal.save(&self.root);
+            }
             let _mutation = crate::cache::Mutation(&self.root);
             if std::fs::remove_dir_all(&path).is_err() {
                 self.abandoned.lock().unwrap().push(path);
+                self.queue.retry(|work| work.abandoned = true);
             }
             let _ = std::fs::remove_dir(&source);
             return Err(error);
         }
-        let delivery = Arc::new(Delivery {
-            service: self.context.as_ref().clone(),
-            population: Mutex::new(()),
-            population_requests: Mutex::new(HashMap::new()),
-            download: OnceLock::new(),
-            downloading: AtomicBool::new(false),
-            id,
-            native_paths: Mutex::new(
-                entries
-                    .iter()
-                    .map(|entry| path.join(super::files::descriptor_path(&entry.path)))
-                    .collect(),
-            ),
-            path,
-            roots,
-            files: Mutex::new(
-                entries
-                    .into_iter()
-                    .map(|entry| Arc::new(DeliveredFile::new(entry, false)))
-                    .collect(),
-            ),
-            contents: Mutex::new(contents),
-            created,
-            readers: Arc::new(AtomicUsize::new(0)),
-        });
+        self.deliveries.lock().unwrap().insert(id, delivery.clone());
         {
             let mut journal = self.received.lock().unwrap();
-            if let Some((descriptor, nodes)) = persistent {
-                journal.sources.insert(
-                    id,
-                    received::Source {
-                        descriptor: Some(descriptor),
-                        settlement: Default::default(),
-                        failed: HashSet::new(),
-                        pending: if lazy {
-                            nodes
-                                .iter()
-                                .filter(|node| node.kind == crate::model::NodeKind::Directory)
-                                .map(|node| node.id)
-                                .collect()
-                        } else {
-                            HashSet::new()
-                        },
-                        listed: HashSet::new(),
-                        nodes,
-                        base: delivery.path.strip_prefix(&self.root).map_err(io::Error::other)?.into(),
-                    },
-                );
-            }
-            journal.deliveries.insert(
-                id,
-                delivery
-                    .entries()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| received::Node {
-                        path: delivery.file_path(i).strip_prefix(&self.root).unwrap().into(),
-                        life: crate::received::Item::new(crate::received::now()),
-                        directory: e.is_dir,
-                        deleted: false,
-                        withdrawn: false,
-                        local_final: false,
-                        renamed_locally: false,
-                        handed_off: e.size == 0 && !provisional,
-                        length: e.size,
-                    })
-                    .collect(),
-            );
-            let saved = journal.save(&self.root);
-            drop(journal);
-            if let Err(error) = saved {
-                self.cancel_received(id);
-                return Err(error);
+            journal.publishing.remove(&id);
+            if !journal.sources.contains_key(&id) {
+                self.queue.expire(id, created);
             }
         }
-        self.deliveries.lock().unwrap().insert(id, delivery.clone());
         if let Err(error) = native::bind(&delivery) {
             self.cancel_received(id);
             return Err(error);
@@ -972,7 +1066,7 @@ impl Service {
             count = delivery.entries().len(), "cloud file placeholders published");
         Ok(delivery)
     }
-    fn maintain(&self) {
+    fn report_progress(&self) {
         let key = *self.connection.lock().unwrap();
         let requests: Vec<_> = self
             .requests
@@ -1004,10 +1098,13 @@ impl Service {
                 }
             }
         }
-        self.received_sweep();
-        self.sweep(Instant::now());
     }
-    fn sweep(&self, now: Instant) {
+    #[cfg(test)]
+    fn maintain(&self) {
+        self.report_progress();
+        self.received_sweep();
+    }
+    fn cleanup_abandoned(&self) {
         self.abandoned.lock().unwrap().retain(|path| {
             let _mutation = crate::cache::Mutation(&self.root);
             match std::fs::remove_dir_all(path) {
@@ -1016,59 +1113,58 @@ impl Service {
                 Err(_) => true,
             }
         });
-        let mut protected: std::collections::HashSet<_> = self
-            .received
-            .lock()
-            .unwrap()
-            .deliveries
-            .iter()
-            .filter(|(_, nodes)| {
-                nodes
-                    .iter()
-                    .any(|n| !n.directory && !n.deleted && (n.handed_off || n.life.materialized))
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        protected.extend(self.received.lock().unwrap().sources.keys().copied());
-        self.deliveries.lock().unwrap().retain(|_, delivery| {
-            delivery.remove_withdrawn(self);
-            // User OS copies survive transfer expiry. Native deletion and the
-            // received policy operate per file before empty tree retirement.
-            if protected.contains(&delivery.id) {
-                return !delivery.expired() || delivery.active_reads() > 0;
-            }
-            let remove = cloud_files::retire(
-                if delivery.expired() {
-                    cloud_files::RETENTION_SECS
-                } else {
-                    now.saturating_duration_since(delivery.created).as_secs()
-                },
+        if !self.abandoned.lock().unwrap().is_empty() {
+            self.queue.retry(|work| work.abandoned = true);
+        }
+    }
+    #[cfg(test)]
+    fn sweep(&self, now: Instant) {
+        let ids: Vec<_> = self.deliveries.lock().unwrap().keys().copied().collect();
+        for id in ids {
+            self.retire_owner(id, now);
+        }
+    }
+    fn retire_owner(&self, id: u64, now: Instant) {
+        let mut deliveries = self.deliveries.lock().unwrap();
+        let Some(delivery) = deliveries.get(&id) else { return };
+        let journal = self.received.lock().unwrap();
+        if journal.sources.contains_key(&id) || journal.cancelled.contains(&id) {
+            return;
+        }
+        let protected = journal.deliveries.get(&id).is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|n| !n.directory && !n.deleted && (n.handed_off || n.life.materialized))
+        });
+        drop(journal);
+        let remove = if protected {
+            delivery.expired() && delivery.active_reads() == 0
+        } else {
+            cloud_files::retire(
+                now.saturating_duration_since(delivery.created).as_secs(),
                 delivery.consumed(),
                 Arc::strong_count(delivery).saturating_sub(1),
                 delivery.active_reads(),
-            );
-            if !remove {
-                return true;
-            }
-            // Retire only the transfer owner. The independent journal checks
-            // each OS identity, removes stale placeholders and prunes empty
-            // directories; never recursively delete a user-visible batch.
-            false
-        });
+            )
+        };
+        if remove {
+            deliveries.remove(&id);
+        }
     }
-}
-impl Service {
     fn stop(&self) {
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.queue.stop();
+        let _maintenance = self.maintenance.lock().unwrap();
+        self.watch.stop();
         for request in self.requests.lock().unwrap().values() {
             request.cancelled.store(true, Ordering::Release);
         }
         let key = self.connection.lock().unwrap().take();
         if let Some(key) = key {
-            // SAFETY: this is our connection; no mutex is held while native
-            // disconnect drains callbacks that may need to inspect the service.
+            // SAFETY: this is our connection. Callbacks may still run, or start, after
+            // this returns; they need these mutexes, so none is held here.
             let code = unsafe { (self.api.disconnect)(key) };
             if code < 0 {
                 tracing::warn!(code = code as u32, "cloud file disconnect failed");
@@ -1133,7 +1229,7 @@ unsafe extern "system" fn fetch(info: *const CF_CALLBACK_INFO, params: *const CF
     // scalar operation keys; never retain process/path/correlation pointers.
     // SAFETY: cfapi supplies valid FETCH_DATA callback arguments for this call.
     let (info, params) = unsafe { (&*info, (*params).Anonymous.FetchData) };
-    // SAFETY: this is our boxed Weak, retained until CfDisconnectSyncRoot returns.
+    // SAFETY: this is our leaked Weak context, valid for the process lifetime.
     let service = unsafe { &*info.CallbackContext.cast::<Weak<Service>>() }.upgrade();
     let Some(service) = service else { return };
     let reject = || {
@@ -1173,16 +1269,38 @@ unsafe extern "system" fn fetch(info: *const CF_CALLBACK_INFO, params: *const CF
         transfer: info.TransferKey,
         key: info.RequestKey,
         start: params.RequiredFileOffset,
-        end: params.RequiredFileOffset.saturating_add(params.RequiredLength),
+        end: if params.RequiredLength == -1 {
+            info.FileSize
+        } else {
+            params.RequiredFileOffset.saturating_add(params.RequiredLength)
+        },
         total: info.FileSize,
         progress: AtomicU64::new(0),
         cancelled: AtomicBool::new(false),
     });
+    // TransferKey identifies the placeholder. TRANSFER_DATA satisfies every
+    // overlapping IO on it, including seeks ahead of our sequential source.
     let request_id = service.next.fetch_add(1, Ordering::Relaxed);
-    service.requests.lock().unwrap().insert(request_id, request.clone());
     tracing::info!(target: "oink_file_diagnostics", file_stage = 2_u8,
-        file_request = request_id, file_index = index, size = info.FileSize,
-        bytes = params.RequiredLength, "cloud file fetch received");
+        file_request = request_id, file_index = index, size = info.FileSize, offset = request.start,
+        flags = params.Flags, bytes = params.RequiredLength, "cloud file fetch received");
+    let mut fetches = service.fetches.lock().unwrap();
+    let range = FetchRange {
+        callback: request_id,
+        key: request.key,
+        start: request.start,
+        end: request.end,
+    };
+    match fetches.entry(request.transfer) {
+        std::collections::hash_map::Entry::Occupied(mut group) => {
+            group.get_mut().0.push(range);
+            return;
+        }
+        std::collections::hash_map::Entry::Vacant(group) => {
+            group.insert(FetchRanges(vec![range]));
+        }
+    }
+    service.track_request(request_id, request.clone(), Instant::now());
     let work = Work {
         _pin: pin,
         service: service.clone(),
@@ -1195,7 +1313,9 @@ unsafe extern "system" fn fetch(info: *const CF_CALLBACK_INFO, params: *const CF
     // Unbounded queue, bounded data workers: native callback threads remain free
     // to deliver cancellation while an application waits for network content.
     if service.jobs.send(work).is_err() {
-        service.requests.lock().unwrap().remove(&request_id);
+        fetches.remove(&info.TransferKey);
+        drop(fetches);
+        service.untrack_request(request_id);
         reject();
     }
 }
@@ -1305,10 +1425,29 @@ unsafe extern "system" fn deleted(info: *const CF_CALLBACK_INFO, _: *const CF_CA
         received::deleted_path(info);
     }
 }
+unsafe extern "system" fn cancel_fetch(info: *const CF_CALLBACK_INFO, params: *const CF_CALLBACK_PARAMETERS) {
+    // SAFETY: CFAPI supplies these records during CANCEL_FETCH_DATA.
+    let (info, range) = unsafe { (&*info, (*params).Anonymous.Cancel.Anonymous.FetchData) };
+    // SAFETY: this is our leaked Weak context, valid for the process lifetime.
+    let Some(service) = (unsafe { &*info.CallbackContext.cast::<Weak<Service>>() }).upgrade() else {
+        return;
+    };
+    if let Some(waiters) = service.fetches.lock().unwrap().get_mut(&info.TransferKey) {
+        waiters.cancel(
+            info.RequestKey,
+            range.FileOffset,
+            if range.Length == -1 {
+                info.FileSize
+            } else {
+                range.FileOffset.saturating_add(range.Length)
+            },
+        );
+    }
+}
 unsafe extern "system" fn cancel(info: *const CF_CALLBACK_INFO, _: *const CF_CALLBACK_PARAMETERS) {
     // SAFETY: cfapi supplies valid cancellation arguments during this callback.
     let info = unsafe { &*info };
-    // SAFETY: this is our stable boxed Weak, drained before context destruction.
+    // SAFETY: this is our leaked Weak context, valid for the process lifetime.
     let Some(service) = (unsafe { &*info.CallbackContext.cast::<Weak<Service>>() }).upgrade() else {
         return;
     };
@@ -1322,7 +1461,7 @@ unsafe extern "system" fn cancel(info: *const CF_CALLBACK_INFO, _: *const CF_CAL
         request.cancelled.store(true, Ordering::Release);
         tracing::info!(target: "oink_file_diagnostics", file_stage = 3_u8,
             file_request = *id, "cloud file fetch canceled by platform");
-        // CANCEL_FETCH_DATA is a notification that the platform has already
+        // Cancellation is a notification that the platform has already
         // canceled this IO, not an operation requiring acknowledgement. Calling
         // CfExecute from it reenters the native cancellation path. Only signal
         // the worker here; no native API may run under the request-table lock.
@@ -1344,6 +1483,20 @@ impl Work {
             self.populate();
             return;
         }
+        // Before starting a receive, a canceled sole read has no work left.
+        // Once started, the receive owns the stream through EOF independently
+        // of readers closing or Explorer abandoning its destination.
+        {
+            let mut groups = self.service.fetches.lock().unwrap();
+            if groups
+                .get(&self.request.transfer)
+                .is_some_and(|ranges| ranges.0.is_empty())
+            {
+                groups.remove(&self.request.transfer);
+                self.service.untrack_request(self.id);
+                return;
+            }
+        }
         let key = *self.service.connection.lock().unwrap();
         if let Some(key) = key {
             let op = operation(key, self.request.transfer, self.request.key);
@@ -1360,15 +1513,24 @@ impl Work {
                         _ => STATUS_CLOUD_FILE_UNSUCCESSFUL,
                     }
                 };
-                let _ = transfer(
-                    &self.service.api,
-                    &op,
-                    self.request.start,
-                    self.request.end.saturating_sub(self.request.start),
-                    std::ptr::null(),
-                    status,
-                    self.trace(),
-                );
+                let waiters = self
+                    .service
+                    .fetches
+                    .lock()
+                    .unwrap()
+                    .remove(&self.request.transfer)
+                    .unwrap_or_default();
+                for waiter in waiters.0 {
+                    let _ = transfer(
+                        &self.service.api,
+                        &operation(key, self.request.transfer, waiter.key),
+                        waiter.start,
+                        waiter.end.saturating_sub(waiter.start),
+                        std::ptr::null(),
+                        status,
+                        self.trace(),
+                    );
+                }
                 let _ = self.delivery.fail_received(self.index);
                 if crate::content::reason(&error) == crate::model::Unavailable::NoSuchItem {
                     self.delivery.source_withdrawn(&self.service, self.index);
@@ -1378,9 +1540,12 @@ impl Work {
                     file_code = status as u32, file_reason = crate::content::reason(&error) as u8,
                     bytes = self.request.progress.load(Ordering::Relaxed),
                     "cloud file hydration failed");
+                self.service.untrack_request(self.id);
+                return;
             }
         }
-        self.service.requests.lock().unwrap().remove(&self.id);
+        self.service.fetches.lock().unwrap().remove(&self.request.transfer);
+        self.service.untrack_request(self.id);
     }
     fn hydrate(&self, op: &CF_OPERATION_INFO, selected: &mut (FileMetadata, Option<u64>)) -> io::Result<()> {
         if self.request.cancelled.load(Ordering::Acquire) {
@@ -1437,11 +1602,13 @@ impl Work {
             {
                 return Err(unavailable());
             }
-            self.check_hydration_target()?;
+            self.check_hydration_target(op.TransferKey)?;
             *selected = (metadata, Some(version));
             self.service.native_complete(self.delivery.id, self.index, 0);
             return Ok(());
         }
+        let transfer_key = self.trace().io(68, protection::TransferKey::acquire(self))?;
+        let background = operation(op.ConnectionKey, transfer_key.key, 0);
         *selected = (metadata, Some(version));
         tracing::info!(target: "oink_file_diagnostics", file_stage = 9_u8,
             file_request = self.id, file_index = self.index, size = metadata.size,
@@ -1474,7 +1641,7 @@ impl Work {
                     file_request = self.id, file_index = self.index, bytes = count,
                     "cloud file first source bytes verified");
             }
-            self.check_hydration_target()?;
+            self.check_hydration_target(background.TransferKey)?;
             if offset == 0 {
                 tracing::info!(target: "oink_file_diagnostics", file_stage = 11_u8,
                     file_request = self.id, file_index = self.index,
@@ -1484,7 +1651,7 @@ impl Work {
                 69,
                 transfer(
                     &self.service.api,
-                    op,
+                    &background,
                     offset as i64,
                     count as i64,
                     buffer.as_ptr().cast(),
@@ -1494,6 +1661,9 @@ impl Work {
             )?;
             offset += count as u64;
             self.request.progress.store(offset, Ordering::Relaxed);
+            if let Some(waiters) = self.service.fetches.lock().unwrap().get_mut(&self.request.transfer) {
+                waiters.subtract(None, 0, offset as i64);
+            }
             self.delivery
                 .file(self.index)
                 .hydrated
@@ -1512,6 +1682,7 @@ impl Work {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     mod move_observed;
+    mod received_maintenance;
     mod shell_ops;
     mod zip_drop;
     use super::*;
@@ -1592,6 +1763,11 @@ mod tests {
             service.deliveries.lock().unwrap().clear();
             drop(delivery);
             service.recover_received().unwrap();
+            if missing {
+                assert!(!path.exists(), "failed partial must be cleaned");
+                assert!(received::Journal::load(&service.root).unwrap().retired.contains(&id));
+                continue;
+            }
             let live = service.deliveries.lock().unwrap().get(&id).cloned();
             assert!(live.is_some(), "journal recovery did not bind the native delivery");
             service.maintain();
@@ -1603,21 +1779,16 @@ mod tests {
                     serde_json::to_string(&*journal).unwrap(),
                 )
             };
-            if missing {
-                assert!(source.failed.contains(&crate::model::NodeId(1)));
-                assert!(!path.exists(), "failed partial must be cleaned");
-            } else {
-                assert!(
-                    source.descriptor.is_none(),
-                    "old complete receive must become FinalLocal"
-                );
-                assert!(source.settlement.contains(crate::model::NodeId(1)));
-                assert!(!nodes[0].withdrawn);
-                assert_eq!(std::fs::read(&path).unwrap(), b"abc");
-                assert!(!saved.contains("digest"));
-                let again = received::Journal::load(&service.root).unwrap();
-                assert!(again.sources[&id].descriptor.is_none());
-            }
+            assert!(
+                source.descriptor.is_none(),
+                "old complete receive must become FinalLocal"
+            );
+            assert!(source.settlement.contains(crate::model::NodeId(1)));
+            assert!(!nodes[0].withdrawn);
+            assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+            assert!(!saved.contains("digest"));
+            let again = received::Journal::load(&service.root).unwrap();
+            assert!(again.sources[&id].descriptor.is_none());
         }
     }
 
@@ -2150,7 +2321,17 @@ mod tests {
                 CloseHandle(handle);
             }
         }
+        unsafe extern "system" fn get_key(_: HANDLE, key: *mut i64) -> i32 {
+            // SAFETY: the caller supplies a writable key for the fake placeholder.
+            unsafe {
+                *key = 1;
+            }
+            0
+        }
+        unsafe extern "system" fn release_key(_: HANDLE, _: *const i64) {}
         let api = Arc::new(Api {
+            get_key,
+            release_key,
             open_protected,
             reference_protected,
             win32_protected,
@@ -2172,24 +2353,27 @@ mod tests {
             progress,
         });
         let (jobs, receiver) = mpsc::channel();
-        (
-            Arc::new_cyclic(|weak| Service {
-                received: Mutex::default(),
-                reader_classes: HashMap::new(),
-                api,
-                root,
-                owners: AtomicUsize::new(1),
-                stopping: AtomicBool::new(false),
-                connection: Mutex::new(Some(CF_CONNECTION_KEY::default())),
-                context: Box::new(weak.clone()),
-                deliveries: Mutex::new(HashMap::new()),
-                abandoned: Mutex::new(Vec::new()),
-                requests: Mutex::new(HashMap::new()),
-                jobs,
-                next: AtomicU64::new(1),
-            }),
-            receiver,
-        )
+        let service = Arc::new_cyclic(|weak| Service {
+            queue: Arc::default(),
+            maintenance: Mutex::new(()),
+            watch: watch::Watch::default(),
+            received: Mutex::default(),
+            reader_classes: HashMap::new(),
+            api,
+            root,
+            owners: AtomicUsize::new(1),
+            stopping: AtomicBool::new(false),
+            connection: Mutex::new(Some(CF_CONNECTION_KEY::default())),
+            context: Box::leak(Box::new(weak.clone())),
+            deliveries: Mutex::new(HashMap::new()),
+            abandoned: Mutex::new(Vec::new()),
+            requests: Mutex::new(HashMap::new()),
+            fetches: Mutex::default(),
+            jobs,
+            next: AtomicU64::new(1),
+        });
+        service.received.lock().unwrap().queue = Arc::downgrade(&service.queue);
+        (service, receiver)
     }
     unsafe extern "system" fn owned_info(handle: HANDLE, _: i32, buffer: *mut c_void, _: u32, _: *mut u32) -> i32 {
         let mut path = [0u16; 32768];
@@ -2445,7 +2629,7 @@ mod tests {
         let mut identity = [0u8; 16];
         identity[..8].copy_from_slice(&delivery.id.to_le_bytes());
         let info = CF_CALLBACK_INFO {
-            CallbackContext: (&*service.context as *const Weak<Service>).cast_mut().cast(),
+            CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
             FileIdentity: identity.as_ptr().cast(),
             FileIdentityLength: 16,
             ..Default::default()
@@ -2536,7 +2720,7 @@ mod tests {
             let mut identity = [0u8; 16];
             identity[..8].copy_from_slice(&native.id.to_le_bytes());
             let info = CF_CALLBACK_INFO {
-                CallbackContext: (&*service.context as *const Weak<Service>).cast_mut().cast(),
+                CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
                 FileIdentity: identity.as_ptr().cast(),
                 FileIdentityLength: 16,
                 ..Default::default()
@@ -2610,7 +2794,7 @@ mod tests {
         let mut identity = [0u8; 16];
         identity[..8].copy_from_slice(&once.id.to_le_bytes());
         let info = CF_CALLBACK_INFO {
-            CallbackContext: (&*service.context as *const Weak<Service>).cast_mut().cast(),
+            CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
             FileIdentity: identity.as_ptr().cast(),
             FileIdentityLength: 16,
             ..Default::default()
@@ -3176,10 +3360,10 @@ mod tests {
         ) -> i32 {
             // SAFETY: all arguments belong to the fake native metadata call.
             let result = unsafe { owned_info(handle, kind, buffer, size, written) };
-            // The first two queries discover/pin the item. The third is the
+            // One query now discovers both identity and residency. The second is the
             // exclusive deletion handle's identity check after the initial
             // busy snapshot. Admit a new unread stream in precisely that gap.
-            if result >= 0 && QUERIES.fetch_add(1, Ordering::SeqCst) == 2 {
+            if result >= 0 && QUERIES.fetch_add(1, Ordering::SeqCst) == 1 {
                 let delivery = TARGET.lock().unwrap().upgrade().unwrap();
                 *LEASE.lock().unwrap() = Some(delivery.lease().unwrap());
             }
@@ -4031,7 +4215,7 @@ mod tests {
         let mut identity = [0u8; 16];
         identity[..8].copy_from_slice(&delivery.id.to_le_bytes());
         let mut info = CF_CALLBACK_INFO {
-            CallbackContext: (&*service.context as *const Weak<Service>).cast_mut().cast(),
+            CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
             FileIdentity: identity.as_ptr().cast(),
             FileIdentityLength: 16,
             TransferKey: 55,
@@ -4282,7 +4466,7 @@ mod tests {
         let request = pending_request();
         service.requests.lock().unwrap().insert(1, request.clone());
         let info = CF_CALLBACK_INFO {
-            CallbackContext: (&*service.context as *const Weak<Service>).cast_mut().cast(),
+            CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
             TransferKey: 7,
             ..Default::default()
         };
@@ -4409,39 +4593,61 @@ mod tests {
         index: usize,
         cancel_request: bool,
     ) -> bool {
+        queue_fetch(service, delivery, index, 0, None, cancel_request);
+        if let Ok(work) = receiver.try_recv() {
+            work.run();
+            true
+        } else {
+            false
+        }
+    }
+    fn native_file_id(native: &std::fs::File) -> i64 {
+        use std::os::windows::io::AsRawHandle;
+        let mut native_id = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: private metadata handle and fixed-size identity output.
+        let found = unsafe { GetFileInformationByHandle(native.as_raw_handle(), &mut native_id) };
+        assert_ne!(found, 0);
+        ((u64::from(native_id.nFileIndexHigh) << 32) | u64::from(native_id.nFileIndexLow)) as i64
+    }
+    fn queue_fetch(
+        service: &Arc<Service>,
+        delivery: &Arc<Delivery>,
+        index: usize,
+        key: i64,
+        range: Option<(i64, i64)>,
+        cancel_request: bool,
+    ) {
         let id = *service.deliveries.lock().unwrap().keys().next().unwrap();
         let mut identity = [0u8; 16];
         identity[..8].copy_from_slice(&id.to_le_bytes());
         identity[8..].copy_from_slice(&(index as u64).to_le_bytes());
-        use std::os::windows::io::AsRawHandle;
         let native = std::fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .open(delivery.file_path(index))
             .unwrap();
-        let mut native_id = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: private metadata handle and fixed-size identity output.
-        let found = unsafe { GetFileInformationByHandle(native.as_raw_handle(), &mut native_id) };
-        assert_ne!(found, 0);
-        let file_id = ((u64::from(native_id.nFileIndexHigh) << 32) | u64::from(native_id.nFileIndexLow)) as i64;
+        let file_id = native_file_id(&native);
         HYDRATION_TARGETS.lock().unwrap().retain(|(key, ..)| *key != file_id);
         HYDRATION_TARGETS
             .lock()
             .unwrap()
             .push((file_id, delivery.file_path(index), identity, service.api.info));
         let info = CF_CALLBACK_INFO {
-            CallbackContext: (&*service.context as *const Weak<Service>).cast_mut().cast(),
+            CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
             FileIdentity: identity.as_ptr().cast(),
             FileIdentityLength: 16,
             FileId: file_id,
             FileSize: delivery.file(index).selected.lock().unwrap().0.size as i64,
             TransferKey: 1,
+            RequestKey: key,
             ..Default::default()
         };
+        let (start, len) = range.unwrap_or((0, info.FileSize));
         let params = CF_CALLBACK_PARAMETERS {
             Anonymous: CF_CALLBACK_PARAMETERS_0 {
                 FetchData: CF_CALLBACK_PARAMETERS_0_1 {
-                    RequiredLength: info.FileSize,
+                    RequiredFileOffset: start,
+                    RequiredLength: len,
                     ..Default::default()
                 },
             },
@@ -4451,15 +4657,57 @@ mod tests {
         unsafe {
             fetch(&info, &params);
             if cancel_request {
-                cancel(&info, &params);
+                let mut cancel_params = CF_CALLBACK_PARAMETERS::default();
+                cancel_params.Anonymous.Cancel.Anonymous.FetchData.FileOffset = start;
+                cancel_params.Anonymous.Cancel.Anonymous.FetchData.Length = len;
+                cancel_fetch(&info, &cancel_params);
             }
         }
-        if let Ok(work) = receiver.try_recv() {
-            work.run();
-            true
-        } else {
-            false
-        }
+    }
+    #[test]
+    fn partial_cancel_keeps_both_sides_and_the_other_request() {
+        let range = FetchRange {
+            callback: 1,
+            key: 0,
+            start: 0,
+            end: 16384,
+        };
+        let other = FetchRange { callback: 2, ..range };
+        let mut waiting = FetchRanges(vec![range, other]);
+        waiting.cancel(0, 4096, 8192);
+        assert_eq!(
+            waiting.0,
+            vec![
+                FetchRange { end: 4096, ..range },
+                other,
+                FetchRange { start: 8192, ..range }
+            ]
+        );
+    }
+    #[test]
+    fn overlapping_fetches_share_one_worker_and_fail_each_remaining_range() {
+        let _serial = SERIAL.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (service, receiver) = fake(temp.path().join("CloudFiles"));
+        let source = Arc::new(Versioned {
+            size: 16384,
+            missing: false,
+            fail_eof: true,
+            selected: AtomicU64::new(0),
+        });
+        let delivery = service
+            .publish(vec![entry("file", 16384, false)], source, Instant::now())
+            .unwrap();
+        queue_fetch(&service, &delivery, 0, 1, Some((0, 8192)), false);
+        queue_fetch(&service, &delivery, 0, 2, Some((4096, 8192)), true);
+        queue_fetch(&service, &delivery, 0, 3, Some((8192, 8192)), false);
+        receiver.try_recv().unwrap().run();
+        assert!(receiver.try_recv().is_err());
+        let transfers = TRANSFERS.lock().unwrap();
+        assert_eq!(transfers.len(), 2);
+        assert_eq!((transfers[0].0, transfers[1].0), (0, 8192));
+        assert_eq!(transfers[0].2, transfers[1].2);
+        assert_ne!(transfers[0].2, STATUS_SUCCESS);
     }
     fn notify(service: &Arc<Service>, index: usize, open: bool, deleted: bool) {
         let id = *service.deliveries.lock().unwrap().keys().next().unwrap();
@@ -4471,7 +4719,7 @@ mod tests {
             ..Default::default()
         };
         let info = CF_CALLBACK_INFO {
-            CallbackContext: (&*service.context as *const Weak<Service>).cast_mut().cast(),
+            CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
             ProcessInfo: &mut process,
             FileIdentity: identity.as_ptr().cast(),
             FileIdentityLength: 16,
@@ -4596,7 +4844,7 @@ mod tests {
         );
     }
     #[test]
-    fn cancelled_fetch_returns_cloud_error_without_opening_source() {
+    fn cancelled_queued_fetch_releases_worker_without_opening_source() {
         let _serial = SERIAL.lock().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let (service, receiver) = fake(temp.path().join("CloudFiles"));
@@ -4606,13 +4854,9 @@ mod tests {
             .unwrap();
         request(&service, &delivery, &receiver, 0, true);
         assert_eq!(bytes.opens.load(Ordering::Relaxed), 0);
-        assert!(
-            TRANSFERS
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|(_, _, status)| *status == STATUS_CLOUD_FILE_REQUEST_CANCELED)
-        );
+        assert!(TRANSFERS.lock().unwrap().is_empty());
+        assert!(service.fetches.lock().unwrap().is_empty());
+        assert!(service.requests.lock().unwrap().is_empty());
     }
     #[test]
     fn creation_failure_leaves_no_empty_source_folder_and_expiry_releases_transfer_owner() {
@@ -4721,6 +4965,32 @@ mod tests {
         assert!(root.exists(), "backend exit retains the registered received root");
         assert!(offer.hdrop().is_err());
         assert_eq!(contents.opens.load(Ordering::Relaxed), 0);
+        assert!(receiver.try_recv().is_err());
+    }
+    #[test]
+    fn callbacks_after_disconnect_find_a_live_context_without_a_service() {
+        let _serial = SERIAL.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (service, receiver) = fake(temp.path().join("CloudFiles"));
+        let identity = [0u8; 16];
+        let info = CF_CALLBACK_INFO {
+            CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
+            FileIdentity: identity.as_ptr().cast(),
+            FileIdentityLength: 16,
+            ..Default::default()
+        };
+        let params = CF_CALLBACK_PARAMETERS::default();
+        drop(Owner(service));
+        // SAFETY: the same ABI as cfapi. The native API can deliver these after
+        // CfDisconnectSyncRoot returned and the last service owner is gone.
+        unsafe {
+            assert!((&*info.CallbackContext.cast::<Weak<Service>>()).upgrade().is_none());
+            fetch(&info, &params);
+            population::fetch(&info, &params);
+            cancel(&info, &params);
+            closed(&info, &params);
+        }
+        assert!(TRANSFERS.lock().unwrap().is_empty());
         assert!(receiver.try_recv().is_err());
     }
     #[test]

@@ -55,7 +55,7 @@ it.each([true, false])('input-device menus use the shared hint for both permissi
   const grant = vi.fn(), noop = () => {};
   const props = { devices: [{ ...base, group: local ? 'self' : 'online', inputPermissionMissing: true, microphone: { ...base.microphone!, permissionGranted: false } }],
     requests: [], nearby: [], onGrantPermission: grant, onShare: noop, onHideScreen: noop, onScreensHidden: noop, onGameMode: noop, onPause: noop, onLeave: noop,
-    onEditAddress: noop, onShowWindow: noop, onAbout: noop, onQuit: noop, onSpeaker: noop, onAccept: noop, onReject: noop, onPair: noop, onBlock: noop } satisfies Omit<SideContextMenuProps, 'children'>;
+    onEditAddress: noop, onSpeaker: noop, onAccept: noop, onReject: noop, onPair: noop, onBlock: noop } satisfies Omit<SideContextMenuProps, 'children'>;
   render(<OinkProvider defaultMotion="reduced"><SideContextMenu {...props}><button data-ctx="device:device">Target</button></SideContextMenu></OinkProvider>);
   fireEvent.contextMenu(screen.getByText('Target'));
   const inputs = await screen.findByRole('menuitem', { name: 'Input devices' });

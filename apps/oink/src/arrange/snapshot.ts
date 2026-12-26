@@ -17,6 +17,7 @@ export function sameArrangement(a: ArrangementSnapshot | null, b: ArrangementSna
     [...s.native].sort(byKey(n => n.device)).map(n => [n.device, screenKey(n.primary),
       [...n.screens].sort(byKey(x => screenKey(x.screen))).map(x => [screenKey(x.screen), x.origin.x, x.origin.y, x.size.w, x.size.h])]),
     [...s.placements].sort(byKey(p => p.device)).map(p => [p.device, s.screen_shared?.find(d => d.device === p.device)?.shared ?? true]),
+    [...s.corner_blocks ?? []].sort(byKey(b => b.device)).map(b => [b.device, b.percent]),
     s.topology,
   ]); // JSON writes -0 as 0.
   return canonical(a) === canonical(b);

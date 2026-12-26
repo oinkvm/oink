@@ -191,6 +191,12 @@ impl Provider for Current {
     }
 }
 impl Namespace for Current {
+    fn contains_local_destination(&self, directory: &Path) -> io::Result<bool> {
+        self.0
+            .real
+            .as_ref()
+            .map_or(Ok(false), |files| files.contains_local_destination(directory))
+    }
     fn prepare(&self) -> io::Result<()> {
         if self.0.anchors.is_empty() {
             return Ok(());

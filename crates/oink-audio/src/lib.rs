@@ -52,7 +52,7 @@ mod windows_playback;
 #[cfg(windows)]
 pub(crate) mod windows_timer;
 #[cfg(target_os = "macos")]
-pub use macos::{Capture, MacCaptureOptions};
+pub use macos::{Capture, HeldSourceMute, MacCaptureOptions};
 #[cfg(windows)]
 pub use windows::{Capture, endpoint_state, recover};
 

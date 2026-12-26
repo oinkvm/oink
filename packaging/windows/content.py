@@ -141,13 +141,14 @@ def verify_relaunch(tables):
             ui.get('NoUpgradeLaunch', ['', ''])[1] != 'WIX_UPGRADE_DETECTED' or 'NoUpgradeLaunch' in execute or
             not int(ui['FindRelatedProducts'][2]) < int(ui['NoUpgradeLaunch'][2]) < int(ui['ExecuteAction'][2])):
         raise RuntimeError('MSI upgrade must not offer or perform a second Finish launch')
-    if ['OinkExitDlg', 'RestartNote', 'Show', 'UILevel = 5 AND NOT REMOVE AND (Installed OR WIX_UPGRADE_DETECTED)'] not in tables.get('ControlCondition', []):
-        raise RuntimeError('MSI upgrade completion must only notify about the automatic restart')
+    restart = 'UILevel = 5 AND NOT REMOVE AND WixUI_InstallMode <> "Remove" AND (Installed OR WIX_UPGRADE_DETECTED)'
+    if ['OinkExitDlg', 'RestartNote', 'Show', restart] not in tables.get('ControlCondition', []):
+        raise RuntimeError('MSI automatic restart notice must appear only on upgrade or repair')
 
 
 def verify_user_session_ui(tables):
     actions = {row[0]: row for row in tables.get('CustomAction', [])}
-    if actions.get('PrepareUserSessions', [])[1:4] != ['1', 'InstallerCA', 'PrepareUserSessions']:
+    if actions.get('PrepareUserSessions', [])[1:4] != ['65', 'InstallerCA', 'PrepareUserSessions']:
         raise RuntimeError('MSI graceful Quit must be immediate impersonating execute-sequence code')
     properties = dict(tables.get('Property', []))
     if ('OINK_GRACEFUL_STOP' in properties or
@@ -161,8 +162,8 @@ def verify_user_session_ui(tables):
             any(row[2] == 'DoAction' and row[3] in stop_actions for row in tables.get('ControlEvent', [])) or
             not int(ui['OinkWelcomeDlg'][2]) < int(ui['ProgressDlg'][2]) < int(ui['ExecuteAction'][2]) or
             not int(ui['MaintenanceWelcomeDlg'][2]) < int(ui['ProgressDlg'][2]) or
-            execute.get('PrepareUserSessions', ['', ''])[1] != 'NOT UPGRADINGPRODUCTCODE' or
-            not int(execute['CostFinalize'][2]) < int(execute['PrepareUserSessions'][2]) < int(execute['InstallValidate'][2]) < int(execute['InstallInitialize'][2]) or
+            execute.get('PrepareUserSessions', ['', ''])[1] != 'NOT UPGRADINGPRODUCTCODE AND ($InputService = 3 OR &Product = 2 OR REMOVE~="ALL")' or
+            not int(execute['CostFinalize'][2]) < int(execute['CheckInstallPath'][2]) < int(execute['PrepareUserSessions'][2]) < int(execute['InstallValidate'][2]) < int(execute['InstallInitialize'][2]) or
             any(name in ui or name in execute or name in actions for name in ('RefreshUserSessions', 'OinkRunningDlg'))):
         raise RuntimeError('MSI must request Quit only in the execute sequence, after full-UI confirmation and before files-in-use detection')
 
@@ -184,29 +185,41 @@ def verify_start_registration(tables, identity):
         raise RuntimeError('MSI Start menu registration must map real app targets and stable identity to a removable ARP product')
 
 
+FULL_UNINSTALL = 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE'
+FINAL_UNINSTALL = FULL_UNINSTALL + ' AND NOT OinkSharedRemoval'
+USER_CLEANUP = FINAL_UNINSTALL + ' AND NOT OinkWorkerRemoval'
+
+
 def verify_credential_provider_unregister(tables):
-    # Issue #46: removal of the auto unlock provider and vault runs as a deferred
-    # SYSTEM DLL action that logs the service image's failing step, on
-    # standalone uninstall only, after the service stopped and before its files go.
+    # The immutable provider binary can be gone already: the MSI embeds its
+    # cleanup code and only deletes credentials in the non-fatal commit script.
     actions = {row[0]: row for row in tables.get('CustomAction', [])}
     execute = {row[0]: row for row in tables.get('InstallExecuteSequence', [])}
     row = execute.get('UnregisterCredentialProvider')
-    if (actions.get('UnregisterCredentialProvider', [])[1:4] != ['3073', 'InstallerCA', 'UnregisterCredentialProvider'] or
-            not row or row[1] != 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' or
-            not int(execute['StopServices'][2]) < int(row[2]) < int(execute['RemoveFiles'][2]) or
+    if (actions.get('UnregisterCredentialProvider', [])[1:4] != ['3649', 'InstallerCA', 'UnregisterCredentialProvider'] or
+            not row or row[1] != USER_CLEANUP or
+            not int(execute['QuiesceUninstall'][2]) < int(row[2]) < int(execute['CleanupUserData'][2]) < int(execute['InstallFinalize'][2]) or
             any(r[0] == 'UnregisterCredentialProvider' for r in tables.get('InstallUISequence', []))):
-        raise RuntimeError('MSI credential provider removal must be a fatal deferred SYSTEM DLL action on standalone uninstall, '
-                           'after StopServices and before RemoveFiles')
+        raise RuntimeError('MSI credential provider removal must be a non-fatal SYSTEM commit action on standalone uninstall')
 
 
 def verify_data_cleanup(tables):
     actions = {row[0]: row for row in tables.get('CustomAction', [])}
     execute = {row[0]: row for row in tables.get('InstallExecuteSequence', [])}
-    if (actions.get('CleanupUserData', [])[1:4] != ['3649', 'InstallerCA', 'CleanupUserData'] or
-            execute.get('CleanupUserData', ['', ''])[1] != 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' or
-            not int(execute['CheckQuiescence'][2]) < int(execute['CleanupUserData'][2]) < int(execute['CleanupMaintenance'][2]) < int(execute['InstallFinalize'][2]) or
-            any(row[0] == 'CleanupUserData' for row in tables.get('InstallUISequence', []))):
-        raise RuntimeError('MSI user data cleanup must be non-fatal SYSTEM commit-only, on committed standalone uninstall before maintenance cleanup')
+    cleanups = {'RemoveLoginEntry': USER_CLEANUP, 'CleanupUserData': USER_CLEANUP, 'CleanupInstalledFiles': FINAL_UNINSTALL, 'CleanupUninstallService': FINAL_UNINSTALL, 'CleanupFirewall': FINAL_UNINSTALL}
+    for action, condition in cleanups.items():
+        if (actions.get(action, [])[1:4] != ['3649', 'InstallerCA', action] or
+                execute.get(action, ['', ''])[1] != condition or
+                not int(execute['QuiesceUninstall'][2]) < int(execute[action][2]) < int(execute['CleanupMaintenance'][2]) or
+                any(row[0] == action for row in tables.get('InstallUISequence', []))):
+            raise RuntimeError(f'MSI {action} must be non-fatal, SYSTEM commit-only and ordered before maintenance cleanup')
+    if execute.get('Wix5SchedFirewallExceptionsInstall_X64', ['', ''])[1] != 'VersionNT >= 600 AND NOT OinkFirewallCurrent':
+        raise RuntimeError('MSI must exclude existing Oink firewall rules from install rollback')
+    if execute.get('Wix5SchedFirewallExceptionsUninstall_X64', ['', ''])[1] != f'VersionNT >= 600 AND NOT ({FULL_UNINSTALL})':
+        raise RuntimeError('MSI firewall cleanup must use owned rule objects on standalone uninstall')
+    for action in ('RemoveFiles', 'RemoveFolders'):
+        if execute.get(action, ['', ''])[1] != f'NOT ({FULL_UNINSTALL})':
+            raise RuntimeError(f'MSI {action} cannot traverse product paths during standalone uninstall')
 
 
 def verify_registration(tables, metadata, identity):
@@ -225,26 +238,94 @@ def verify_registration(tables, metadata, identity):
     if len(root) != 1 or root[0][2] != 'INSTALLFOLDER' or not int(root[0][3]) & 256:
         raise RuntimeError('MSI ARP display version must use the machine-wide 64-bit component')
     sequence = {row[0]: int(row[2]) for row in tables.get('InstallExecuteSequence', [])}
-    ordered = ['InstallInitialize', 'RemoveRegistryValues', 'RegisterProduct',
-               'WriteRegistryValues', 'InstallExecute', 'RemoveExistingProducts', 'StartServices', 'InstallFinalize']
+    publication = ('RegisterUser', 'RegisterProduct', 'WriteRegistryValues', 'PublishFeatures', 'PublishProduct')
+    ordered = ['InstallInitialize', 'RemoveRegistryValues', 'InstallExecute', 'RemoveExistingProducts',
+               *publication, 'ConfigureServiceRecovery', 'StartServices', 'InstallFinalize']
     if any(name not in sequence for name in ordered) or any(
             sequence[left] >= sequence[right] for left, right in zip(ordered, ordered[1:])) or any(
             row[1] for row in tables.get('InstallExecuteSequence', [])
-            if row[0] in ('RegisterProduct', 'WriteRegistryValues')):
-        raise RuntimeError('MSI registration sequence would overwrite ARP or escape the upgrade transaction')
-    guards = ['InstallInitialize', 'CheckMaintenanceLock', 'StopServices', 'CheckProtectedState', 'CheckQuiescence',
-              'DeleteServices', 'RemoveFiles']
-    if any(name not in sequence for name in guards) or any(
+            if row[0] in publication):
+        raise RuntimeError('MSI registration sequence would publish the new product before nested removal or overwrite ARP')
+    guards = ['InstallInitialize', 'ForgetManualRecovery', 'CheckMaintenanceLock', 'ProcessComponents', 'StopServices',
+              'RestoreUpdateState', 'CheckProtectedState', 'FinishUpdateState',
+              'RollbackMsiSwitchSignal', 'BeginMsiSwitchSignal', 'CheckQuiescence', 'QuiesceUninstall',
+              'DeleteServices', 'RemoveFiles', 'InstallFiles', 'CheckReplacedProcesses', 'FlushUpgradePayload', 'RepairServiceRegistration', 'InstallServices', 'InstallExecute',
+              'RemoveExistingProducts', 'ReleaseMsiSwitchSignal', 'FinishManualRecovery', 'RelaunchUserSessions', 'InstallFinalize']
+    conditions = {row[0]: row[1] for row in tables.get('InstallExecuteSequence', [])}
+    expected = {action: 'NOT REMOVE~="ALL"' for action in (
+        'CheckMaintenanceLock', 'RestoreUpdateState', 'CheckProtectedState', 'FinishUpdateState')}
+    expected['CheckInstallPath'] = 'NOT UPGRADINGPRODUCTCODE AND NOT REMOVE~="ALL" AND &Product <> 2'
+    expected.update(ClassifyRemoval=FULL_UNINSTALL, CheckQuiescence='NOT REMOVE~="ALL" AND $InputService = 3',
+                    QuiesceUninstall=FINAL_UNINSTALL,
+                    RepairServiceRegistration='NOT REMOVE~="ALL" AND $InputService = 3',
+                    ConfigureServiceRecovery='NOT REMOVE~="ALL" AND $InputService = 3')
+    expected.update({action: f'NOT ({FULL_UNINSTALL})' for action in ('StopServices', 'DeleteServices')})
+    expected['RemoveRegistryValues'] = f'NOT ({USER_CLEANUP})'
+    # Full uninstall leaves these rows to CleanupMaintenance and MSI's own
+    # ARP unpublishing. A new namespace would otherwise survive cleanup.
+    owned_registry = {identity['windows']['registry_key'].casefold(), key.casefold()}
+    if any(row[1] != '2' or row[2].casefold() not in owned_registry for row in tables.get('Registry', [])):
+        raise RuntimeError('MSI registry row is outside the standalone uninstall inventory')
+    if tables.get('RemoveRegistry') != [['RemoveUninstallIntentOnInstall', '2', identity['windows']['registry_key'],
+                                         'UninstallProductCode', 'InstallRoot']]:
+        raise RuntimeError('MSI install and repair must transactionally clear only the standalone uninstall intent')
+    intent = ('ForgetUninstallIntent', 'RecordUninstallIntent')
+    if (any(conditions.get(action) != USER_CLEANUP for action in intent) or
+            not sequence['CheckQuiescence'] < sequence.get(intent[0], 0) < sequence.get(intent[1], 0) < sequence['QuiesceUninstall']):
+        raise RuntimeError('MSI must schedule intent rollback and persist the uninstall intent before stopping Oink')
+    removal = {
+        'BindRemovalRecovery': ('65', 'BindRemovalRecovery'),
+        'ForgetRemovalRecovery': ('3393', 'RetireManualRecovery'),
+        'PrepareRemovalRecovery': ('3137', 'PrepareRemovalRecovery'),
+        'FinishRemovalRecovery': ('65', 'FinishRemovalRecovery'),
+    }
+    if (any(conditions.get(action) != USER_CLEANUP for action in removal) or
+            not sequence['ClassifyRemoval'] < sequence.get('BindRemovalRecovery', 0) < sequence['InstallInitialize'] or
+            not sequence[intent[1]] < sequence.get('ForgetRemovalRecovery', 0) <
+            sequence.get('PrepareRemovalRecovery', 0) < sequence['QuiesceUninstall'] or
+            not sequence['InstallFinalize'] < sequence.get('FinishRemovalRecovery', 0)):
+        raise RuntimeError('MSI must stage uninstall recovery before stopping Oink and retire only after InstallFinalize')
+    switch_actions = {
+        'RollbackMsiSwitchSignal': ('3393', 'ReleaseMsiSwitchSignal'),
+        'BeginMsiSwitchSignal': ('3073', 'BeginMsiSwitchSignal'),
+        'CheckReplacedProcesses': ('3073', 'CheckReplacedProcesses'),
+        'FlushUpgradePayload': ('3073', 'FlushUpgradePayload'),
+        'ReleaseMsiSwitchSignal': ('3649', 'ReleaseMsiSwitchSignal'),
+    }
+    expected.update({action: 'WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3'
+                     for action in (*switch_actions, 'ForgetManualRecovery', 'FinishManualRecovery')})
+    if (any(name not in sequence for name in guards) or any(
             sequence[left] >= sequence[right] for left, right in zip(guards, guards[1:])) or any(
-            row[1] for row in tables.get('InstallExecuteSequence', [])
-            if row[0] in ('CheckMaintenanceLock', 'CheckProtectedState', 'CheckQuiescence')):
-        raise RuntimeError('MSI quiescence guards must cover upgrade, uninstall and repair around StopServices')
+            conditions.get(action) != condition for action, condition in expected.items()) or
+            not sequence['InstallValidate'] < sequence['ClassifyRemoval'] < sequence['InstallInitialize']):
+        raise RuntimeError('MSI replacement gates and non-fatal uninstall quiescence must run at their respective service checkpoints')
+    actions = {row[0]: row for row in tables.get('CustomAction', [])}
+    if any(actions.get(action, [])[1:4] != [mode, 'InstallerCA', entry]
+           for action, (mode, entry) in removal.items()):
+        raise RuntimeError('MSI uninstall recovery privilege or failure behavior changed')
+    if any(actions.get(action, [])[1:4] != [mode, 'InstallerCA', 'UninstallIntent']
+           for action, mode in zip(intent, ('3393', '3137'))):
+        raise RuntimeError('MSI standalone uninstall intent must be non-fatal and SYSTEM-owned in both directions')
+    if any(actions.get(action, [])[1:4] != [mode, 'InstallerCA', entry]
+           for action, (mode, entry) in switch_actions.items()):
+        raise RuntimeError('MSI startup signal must start as SYSTEM and release at commit or rollback')
+    if actions.get('CheckMaintenanceLock', [])[1:4] != ['3073', 'InstallerCA', 'CheckMaintenanceLock']:
+        raise RuntimeError('MSI must arm manual upgrade recovery as SYSTEM before registering components')
+    if any(actions.get(action, [])[1:4] != [mode, 'InstallerCA', 'RetireManualRecovery']
+           for action, mode in (('ForgetManualRecovery', '3393'), ('FinishManualRecovery', '3649'))):
+        raise RuntimeError('MSI manual upgrade recovery must retire through SYSTEM rollback and commit')
+    if any(actions.get(action, [])[1:4] != [mode, 'InstallerCA', 'RestoreUpdateState']
+           for action, mode in (('RestoreUpdateState', '3393'), ('FinishUpdateState', '3649'))):
+        raise RuntimeError('MSI must restore archived updates on rollback and retire their tasks only at commit')
+    if actions.get('RepairServiceRegistration', [])[1:4] != ['3073', 'InstallerCA', 'RepairServiceRegistration']:
+        raise RuntimeError('Only the elevated service installation may replace an owned broken registration')
+    if actions.get('ConfigureServiceRecovery', [])[1:4] != ['3073', 'InstallerCA', 'ConfigureServiceRecovery']:
+        raise RuntimeError('MSI service recovery configuration must run as SYSTEM before StartServices')
     cleanup = [row for row in tables.get('CustomAction', []) if row[0] == 'CleanupMaintenance']
     maintenance = [row for row in tables.get('Component', []) if row[0] == 'MaintenanceRoot']
-    conditions = {row[0]: row[1] for row in tables.get('InstallExecuteSequence', [])}
     if (len(cleanup) != 1 or int(cleanup[0][1]) != 3649 or cleanup[0][2:4] != ['InstallerCA', 'CleanupMaintenance'] or
             len(maintenance) != 1 or int(maintenance[0][3]) & 16 or
-            conditions.get('CleanupMaintenance') != 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' or
+            conditions.get('CleanupMaintenance') != USER_CLEANUP or
             not sequence.get('StartServices', 0) < sequence.get('CleanupMaintenance', 0) < sequence['InstallFinalize']):
         raise RuntimeError('MSI must clean maintenance non-fatally only on committed standalone full uninstall, after service restart')
     verify_start_registration(tables, identity)
@@ -305,8 +386,10 @@ def verify_msi(manifest, extracted, identity, tables):
     expected = {
         ('INSTALLFOLDER', 'CreateFolder', 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)', ''),
         ('MAINTENANCEFOLDER', 'CreateFolder', 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)', ''),
+        ('InputServiceInstall', 'ServiceInstall',
+         'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)', ''),
     }
-    if (len(permissions) != 2 or {tuple(row[1:]) for row in permissions} != expected or
+    if (len(permissions) != len(expected) or {tuple(row[1:]) for row in permissions} != expected or
             len(folders) != 2 or {tuple(row) for row in folders} !=
             {('INSTALLFOLDER', 'InstallRoot'), ('MAINTENANCEFOLDER', 'MaintenanceRoot')}):
         raise RuntimeError('MSI protected installation/maintenance ACLs missing')

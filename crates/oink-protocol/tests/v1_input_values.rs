@@ -152,3 +152,47 @@ fn optional_wheel_steps_preserve_legacy_lines_and_absence_defaults_to_lines() {
         assert_eq!(required::<ScrollPhase>(&legacy, 5).unwrap(), ScrollPhase::None);
     }
 }
+
+#[test]
+fn direction_is_optional_and_preserves_frozen_scroll_and_swipe_fields() {
+    let scroll: RawMap = [
+        (1, V::Uint(1)),
+        (2, V::F64(-3.)),
+        (3, V::F64(7.)),
+        (4, V::Uint(2)),
+        (5, V::Uint(1)),
+    ]
+    .into();
+    let swipe: RawMap = [(1, V::Uint(0)), (2, V::Uint(2)), (3, V::F64(-0.625)), (4, V::F64(1.25))].into();
+    for bit in [None, Some(false), Some(true)] {
+        for (base, key) in [(&scroll, 104), (&swipe, 5)] {
+            let mut raw = base.clone();
+            if let Some(value) = bit {
+                raw.insert(key, V::Bool(value));
+            }
+            let encoded = bytes(&raw);
+            if key == 104 {
+                assert_eq!(InputScroll::decode(&encoded, 8192).unwrap().inverted().unwrap(), bit);
+                assert_eq!(
+                    hot::View::<InputScroll>::parse(&encoded, 8192)
+                        .unwrap()
+                        .inverted()
+                        .unwrap(),
+                    bit
+                );
+            } else {
+                assert_eq!(DockSwipe::decode(&encoded, 8192).unwrap().inverted().unwrap(), bit);
+                assert_eq!(
+                    hot::View::<DockSwipe>::parse(&encoded, 8192)
+                        .unwrap()
+                        .inverted()
+                        .unwrap(),
+                    bit
+                );
+            }
+            let mut legacy = v1::cbor::decode_map(&encoded, 8192).unwrap();
+            assert_eq!(legacy.remove(&key), bit.map(V::Bool));
+            assert_eq!(&legacy, base);
+        }
+    }
+}

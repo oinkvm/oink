@@ -112,6 +112,7 @@ impl Tracker {
                 phase,
                 progress,
                 velocity,
+                ..
             } => (
                 match axis {
                     SwipeAxis::Vertical => GestureKind::Vertical,
@@ -226,6 +227,7 @@ mod tests {
             phase,
             progress,
             velocity: 1.25,
+            inverted: None,
         }
     }
     const OBSERVED: Outcome = Outcome {

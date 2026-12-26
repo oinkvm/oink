@@ -95,6 +95,8 @@ pub(super) fn sample() -> Option<CaptureSample> {
             windows: Some(WindowsSample {
                 sampled_at,
                 fullscreen,
+                at_edge: fullscreen
+                    && bounds(monitor.rcMonitor).outermost_pixel(after.ptScreenPos.x, after.ptScreenPos.y),
                 motion: std::mem::take(&mut *motion),
             }),
             hidden,

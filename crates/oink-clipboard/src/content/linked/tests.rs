@@ -110,6 +110,55 @@ fn link(replies: Vec<Vec<ContentMsg>>) -> Arc<Link> {
 }
 
 #[tokio::test]
+async fn directory_waits_for_the_page_or_failure_after_preparing() {
+    let mut descriptor = descriptor(0);
+    descriptor.roots[0].kind = NodeKind::Directory;
+    let node = descriptor.roots[0].id;
+    let offer = descriptor.offer;
+    let preparing = ContentMsg::Preparing { offer, node };
+    let page = DirectoryPage {
+        directory: node,
+        version: 1,
+        entries: vec![],
+        next: None,
+    };
+    let reply = ContentMsg::Directory {
+        offer,
+        page: page.clone(),
+    };
+    let failed = ContentMsg::DirectoryFailed {
+        offer,
+        node,
+        reason: Unavailable::Permission,
+    };
+    let wrong_node = ContentMsg::Preparing { offer, node: NodeId(2) };
+    let wrong_offer = ContentMsg::Preparing {
+        offer: OfferId { generation: 1, ..offer },
+        node,
+    };
+    let link = link(vec![
+        vec![preparing.clone(), reply.clone()],
+        vec![preparing.clone(), preparing.clone(), failed],
+        vec![wrong_node, reply.clone()],
+        vec![wrong_offer, reply.clone()],
+        vec![reply, preparing],
+    ]);
+    let files = Linked::restore(descriptor, link, tokio::runtime::Handle::current()).unwrap();
+    assert_eq!(files.directory(node, None).await.unwrap(), page);
+    assert_eq!(
+        reason(&files.directory(node, None).await.unwrap_err()),
+        Unavailable::Permission
+    );
+    // Mismatched notices and any frame after a terminal reply are invalid.
+    for _ in 0..3 {
+        assert_eq!(
+            reason(&files.directory(node, None).await.unwrap_err()),
+            Unavailable::InvalidData
+        );
+    }
+}
+
+#[tokio::test]
 async fn promise_offer_expands_only_the_requested_native_groups() {
     use crate::content::native_metadata::{MacPromiseGroup, NativeFileMetadata};
     let descriptor = descriptor(11);
@@ -584,7 +633,18 @@ fn restored_native_index_never_enumerates_offline_and_rejects_path_escape() {
 
 // Real registry and source identity store, with bounded transport in both
 // directions. No collector can quietly download the file behind a slow reader.
-pub(crate) struct RegistryLink(pub(crate) Arc<super::super::Registry>);
+pub(crate) struct RegistryLink {
+    registry: Arc<super::super::Registry>,
+    pub(crate) requests: Arc<Mutex<Vec<ContentMsg>>>,
+}
+impl RegistryLink {
+    pub(crate) fn new(registry: Arc<super::super::Registry>) -> Self {
+        Self {
+            registry,
+            requests: Default::default(),
+        }
+    }
+}
 struct Pipe {
     send: Option<tokio::sync::mpsc::Sender<ContentMsg>>,
     receive: tokio::sync::mpsc::Receiver<ContentMsg>,
@@ -629,9 +689,11 @@ impl BulkLink for RegistryLink {
                 send: Some(a),
                 receive: br,
             };
-            let registry = self.0.clone();
+            let registry = self.registry.clone();
+            let requests = self.requests.clone();
             tokio::spawn(async move {
                 if let Ok(Some(request)) = server.recv().await {
+                    requests.lock().unwrap().push(request.clone());
                     let _ = registry.serve(DeviceId([2; 32]), request, &mut server).await;
                     server.finish();
                     let _ = server.recv().await;
@@ -643,6 +705,48 @@ impl BulkLink for RegistryLink {
             }) as Box<dyn BulkChannel>)
         })
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_selection_still_rejects_a_changed_source_before_any_bytes() {
+    use super::super::{Registry, grants::SourceGrants, namespace::Local};
+    let data = tempfile::tempdir().unwrap();
+    let source = data.path().join("source");
+    std::fs::write(&source, b"old").unwrap();
+    let grants = SourceGrants::load(&data.path().join("links"), [(DeviceId([2; 32]), [8; 32])]).unwrap();
+    let registry = Arc::new(Registry::with_source_grants(grants));
+    let provider = super::super::with_files(
+        Arc::new(super::super::tests::fixture()),
+        Local::new(vec![(NodeId(1), source.clone())]).unwrap(),
+    );
+    let offer = provider.inventory().id;
+    let _lease = registry.register(provider).unwrap();
+    let link = Arc::new(RegistryLink::new(registry));
+    let files = Linked::acquire(offer, vec![NodeId(1)], Demand::Clipboard, link.clone())
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        let selected = files.select(NodeId(1)).unwrap();
+        std::fs::write(source, b"changed").unwrap();
+        let mut bytes = Vec::new();
+        let error = files
+            .open_selected(&selected)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap_err();
+        assert_eq!(reason(&error), Unavailable::Superseded);
+        assert!(bytes.is_empty());
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        link.requests.lock().unwrap().as_slice(),
+        [
+            ContentMsg::CloudLinkRequest { .. },
+            ContentMsg::CloudLinkSelect { .. },
+            ContentMsg::CloudLinkRead { .. }
+        ]
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -714,7 +818,7 @@ async fn acquired_files_survive_offer_loss_source_rename_and_both_namespace_rest
         offer,
         vec![NodeId(1)],
         Demand::Clipboard,
-        Arc::new(RegistryLink(registry.clone())),
+        Arc::new(RegistryLink::new(registry.clone())),
     )
     .await
     .unwrap();
@@ -728,7 +832,7 @@ async fn acquired_files_survive_offer_loss_source_rename_and_both_namespace_rest
     let registry = Arc::new(Registry::with_source_grants(grants.clone()));
     let files = Linked::restore(
         serde_json::from_slice(&saved).unwrap(),
-        Arc::new(RegistryLink(registry)),
+        Arc::new(RegistryLink::new(registry)),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
@@ -767,7 +871,7 @@ async fn hover_acquires_only_metadata_and_drop_reuses_and_activates_the_same_tok
     let offer = provider.inventory().id;
     let lease = registry.register(provider).unwrap();
     let holder = oink_foundation::content::Holder { device: peer, epoch: 1 };
-    let link: Arc<dyn BulkLink> = Arc::new(RegistryLink(registry));
+    let link: Arc<dyn BulkLink> = Arc::new(RegistryLink::new(registry));
     let files = Linked::acquire(offer, vec![NodeId(1)], Demand::Hover(holder), link.clone())
         .await
         .unwrap();
@@ -819,7 +923,7 @@ async fn production_remote_publishes_persistent_credentials_and_never_creates_fi
         crate::store::BatchId([200; 16]),
         inventory,
         oink_foundation::clipboard::ClipPlatform::Mac,
-        Arc::new(RegistryLink(registry)),
+        Arc::new(RegistryLink::new(registry)),
         Demand::Clipboard,
     )
     .unwrap();
@@ -880,10 +984,99 @@ impl crate::content::namespace::NativeFiles for NativeCatalog {
     }
     fn download(
         &self,
-        _: &crate::content::ReaderGuard,
+        check: &crate::content::ReaderGuard,
         _: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> io::Result<Vec<crate::content::namespace::StoredFile>> {
-        Err(io::ErrorKind::Unsupported.into())
+        check()?;
+        Ok(vec![crate::content::namespace::StoredFile {
+            node: NodeId(1),
+            version: 1,
+            size: 11,
+        }])
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn linked_files_report_success_and_failure_only_for_drop() {
+    use crate::content::{Remote, TransferPhase, namespace::NativeFiles};
+    use crate::model::{Holder, Inventory};
+    use oink_foundation::clipboard::ClipPlatform;
+
+    let receiver = DeviceId([2; 32]);
+    let holder = Holder {
+        device: receiver,
+        epoch: 7,
+    };
+    for demand in [Demand::Clipboard, Demand::Drop(holder)] {
+        for success in [true, false] {
+            let d = descriptor(11);
+            let reply = if success {
+                ContentMsg::CloudLinkOffer {
+                    offer: d.offer,
+                    token: d.token,
+                    roots: d.roots.clone(),
+                    fulfilled: vec![],
+                    native: Default::default(),
+                }
+            } else {
+                ContentMsg::CloudLinkUnavailable {
+                    offer: d.offer,
+                    reason: Unavailable::Permission,
+                }
+            };
+            // Refuse any receipt. With paused time a retrying task can run to
+            // completion without making this test wait five real minutes.
+            let link = link(vec![vec![reply], vec![]]);
+            let directory = tempfile::tempdir().unwrap();
+            let remote = Remote::new(
+                directory.path(),
+                crate::store::BatchId([201; 16]),
+                Inventory {
+                    id: d.offer,
+                    platform: ClipPlatform::Mac,
+                    items: vec![],
+                    roots: d.roots,
+                },
+                ClipPlatform::Mac,
+                link.clone(),
+                demand,
+            )
+            .unwrap();
+            remote.set_receiver(receiver);
+            let owner: Arc<dyn NativeFiles> = Arc::new(NativeCatalog {
+                path: directory.path().join("catalog.json"),
+                fail: AtomicBool::new(false),
+            });
+            remote.bind_native(Arc::downgrade(&owner)).unwrap();
+            let mut progress = remote.progress();
+            assert!(remote.start_delivery());
+            drop(remote);
+            // Wait for the task to release its last reference, not just Stored.
+            while progress.changed().await.is_ok() {}
+            assert_eq!(
+                progress.borrow().phase,
+                if success {
+                    TransferPhase::Stored
+                } else {
+                    TransferPhase::Failed
+                }
+            );
+            let requests = link.requests.lock().unwrap();
+            assert!(matches!(requests[0], ContentMsg::CloudLinkRequest { demand: sent, .. } if sent == demand));
+            if demand == Demand::Clipboard {
+                assert_eq!(link.opened.load(Ordering::Acquire), 1, "{requests:?}");
+            } else if success {
+                assert!(matches!(requests[1], ContentMsg::TargetStored { .. }));
+            } else {
+                assert!(matches!(
+                    requests[1],
+                    ContentMsg::Failed {
+                        reason: Unavailable::Permission,
+                        ..
+                    }
+                ));
+            }
+        }
     }
 }
 

@@ -64,18 +64,24 @@ pub enum UiLanguage {
     Auto,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "zh-Hant")]
+    TraditionalChinese,
     #[serde(rename = "en")]
     English,
     #[serde(rename = "ja")]
     Japanese,
     #[serde(rename = "ko")]
     Korean,
+    #[serde(rename = "pt-BR")]
+    BrazilianPortuguese,
 }
 impl UiLanguage {
     /// Map `Auto` and the system's first preferred language to a UI language:
-    /// any Japanese or Korean tag selects that language, zh/zh-Hans/zh-CN/zh-SG
-    /// select Simplified Chinese, and everything else (Traditional Chinese
-    /// included) is English. The web UI applies the same rule.
+    /// any Japanese or Korean tag selects that language and any Portuguese tag
+    /// Brazilian Portuguese; zh-Hant (any region), zh-TW, zh-HK and zh-MO select Traditional Chinese; bare zh, zh-Hans (any
+    /// region), zh-CN and zh-SG select Simplified Chinese; everything else,
+    /// including an unrecognised Chinese tag, is English. The web UI applies
+    /// the same rule.
     pub fn resolve(self, system_language: &str) -> Self {
         match self {
             Self::Auto => {
@@ -87,13 +93,18 @@ impl UiLanguage {
                 if base.eq_ignore_ascii_case("ko") {
                     return Self::Korean;
                 }
-                let simplified = parts.next().is_none_or(|v| {
-                    ["Hans", "CN", "SG"]
-                        .iter()
-                        .any(|allowed| v.eq_ignore_ascii_case(allowed))
-                });
-                if base.eq_ignore_ascii_case("zh") && simplified {
+                if base.eq_ignore_ascii_case("pt") {
+                    return Self::BrazilianPortuguese;
+                }
+                if !base.eq_ignore_ascii_case("zh") {
+                    return Self::English;
+                }
+                let qualifier = parts.next();
+                let any = |tags: &[&str]| qualifier.is_some_and(|v| tags.iter().any(|tag| v.eq_ignore_ascii_case(tag)));
+                if qualifier.is_none() || any(&["Hans", "CN", "SG"]) {
                     Self::SimplifiedChinese
+                } else if any(&["Hant", "TW", "HK", "MO"]) {
+                    Self::TraditionalChinese
                 } else {
                     Self::English
                 }
@@ -195,7 +206,7 @@ mod tests {
         assert_eq!(LogMaxMb::default().bytes(), 1_024_000_000);
         assert!(serde_json::from_str::<LogMaxMb>("0").is_err());
         assert_eq!(LogMaxMb::try_from(u32::MAX).unwrap().bytes(), 4_294_967_295_000_000);
-        assert_eq!(UiLanguage::Auto.resolve("zh-TW"), UiLanguage::English);
+        assert_eq!(UiLanguage::Auto.resolve("zh-TW"), UiLanguage::TraditionalChinese);
         assert_eq!(UiLanguage::Auto.resolve("fr"), UiLanguage::English);
         assert_eq!(EmergencyHoldMs::default().get(), 5000);
         assert!(EmergencyHoldMs::try_from(1000).is_err());
@@ -228,6 +239,30 @@ mod tests {
     }
 
     #[test]
+    fn automatic_language_selects_brazilian_portuguese() {
+        for locale in ["pt", "pt-BR", "PT_br", "pt-PT", "pt-Latn-BR", "pt-AO"] {
+            assert_eq!(
+                UiLanguage::Auto.resolve(locale),
+                UiLanguage::BrazilianPortuguese,
+                "{locale}"
+            );
+        }
+        assert_eq!(UiLanguage::Auto.resolve("ptx"), UiLanguage::English);
+        assert_eq!(
+            UiLanguage::BrazilianPortuguese.resolve("en-US"),
+            UiLanguage::BrazilianPortuguese
+        );
+        assert_eq!(
+            serde_json::to_string(&UiLanguage::BrazilianPortuguese).unwrap(),
+            "\"pt-BR\""
+        );
+        assert_eq!(
+            serde_json::from_str::<UiLanguage>("\"pt-BR\"").unwrap(),
+            UiLanguage::BrazilianPortuguese
+        );
+    }
+
+    #[test]
     fn automatic_language_distinguishes_chinese_scripts_and_explicit_choices() {
         for locale in ["zh", "zh-Hans", "zh-Hans-CN", "zh-CN", "zh-SG", "ZH_cn"] {
             assert_eq!(
@@ -239,18 +274,36 @@ mod tests {
         for locale in [
             "zh-Hant",
             "zh-Hant-CN",
+            "zh-Hant-TW",
             "zh-TW",
             "zh-HK",
             "zh-MO",
             "zh-Hant-HK",
-            "en-US",
-            "fr",
-            "",
-            "zhx",
-            "zh-XX",
+            "ZH_tw",
+            "zh_HANT_mo",
         ] {
+            assert_eq!(
+                UiLanguage::Auto.resolve(locale),
+                UiLanguage::TraditionalChinese,
+                "{locale}"
+            );
+        }
+        for locale in ["en-US", "fr", "", "zhx", "zh-XX", "zh-", "yue-Hant-HK"] {
             assert_eq!(UiLanguage::Auto.resolve(locale), UiLanguage::English, "{locale}");
         }
+        assert_eq!(UiLanguage::Auto.resolve("zh-Hans-TW"), UiLanguage::SimplifiedChinese);
+        assert_eq!(
+            UiLanguage::TraditionalChinese.resolve("zh-CN"),
+            UiLanguage::TraditionalChinese
+        );
+        assert_eq!(
+            serde_json::to_string(&UiLanguage::TraditionalChinese).unwrap(),
+            "\"zh-Hant\""
+        );
+        assert_eq!(
+            serde_json::from_str::<UiLanguage>("\"zh-Hant\"").unwrap(),
+            UiLanguage::TraditionalChinese
+        );
         assert_eq!(UiLanguage::English.resolve("zh-CN"), UiLanguage::English);
         assert_eq!(
             UiLanguage::SimplifiedChinese.resolve("en-US"),

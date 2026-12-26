@@ -10,6 +10,8 @@ pub mod local_mac;
 mod online;
 pub mod presentation;
 use oink_foundation::maintenance;
+#[cfg(not(windows))]
+use oink_update::catalog::Check;
 pub use oink_update::policy::Phase;
 use oink_update::{Error, barrier::Blocker, policy::*};
 use std::{
@@ -107,27 +109,26 @@ impl Controller {
             online: online::Online::default(),
         }
     }
-    /// Starts a check unless one is running or a download owns the candidate;
-    /// returns the generation the result must still match.
+    /// Only a manual request may replace a running automatic check. The old
+    /// generation cannot publish its result or advance the watermark.
     #[cfg(not(windows))]
-    fn begin_check(&mut self) -> Result<Option<u64>, Error> {
+    fn begin_check(&mut self, check: Check) -> Result<Option<u64>, Error> {
         if self.status.error == Some(Error::NotConfigured) {
             return Err(Error::NotConfigured);
         }
+        let replacing_automatic = check == Check::Manual && self.online.automatic_check;
         if self.local_mode
+            || (check == Check::Automatic && self.holds_manual_offer())
+            || (self.status.phase == Phase::Checking && !replacing_automatic)
             || matches!(
                 self.status.phase,
-                Phase::Checking
-                    | Phase::Downloading
-                    | Phase::Verifying
-                    | Phase::Ready
-                    | Phase::Quiescing
-                    | Phase::Installing
+                Phase::Downloading | Phase::Verifying | Phase::Ready | Phase::Quiescing | Phase::Installing
             )
         {
             return Ok(None);
         }
         self.online.generation += 1;
+        self.online.automatic_check = check == Check::Automatic;
         self.status.phase = Phase::Checking;
         self.status.error = None;
         Ok(Some(self.online.generation))
@@ -233,8 +234,8 @@ impl Node {
             match command {
                 Command::OpenLocal { .. } => unreachable!("handled before platform dispatch"),
                 Command::Check => {
-                    if let Some(generation) = state.begin_check().map_err(api_error)? {
-                        online::spawn_check(self, generation, oink_update::catalog::Check::Manual);
+                    if let Some(generation) = state.begin_check(Check::Manual).map_err(api_error)? {
+                        online::spawn_check(self, generation, Check::Manual);
                     }
                 }
                 Command::Download => {
@@ -265,8 +266,8 @@ impl Node {
                     // only offers builds above the installed one, never a downgrade.
                     if previous.preferences.channel() != preferences.channel() {
                         state.supersede();
-                        if let Ok(Some(generation)) = state.begin_check() {
-                            online::spawn_check(self, generation, oink_update::catalog::Check::Automatic);
+                        if let Ok(Some(generation)) = state.begin_check(Check::Automatic) {
+                            online::spawn_check(self, generation, Check::Automatic);
                         }
                     } else if preferences.checks_enabled && !previous.preferences.checks_enabled {
                         state.schedule_now();
@@ -492,32 +493,41 @@ pub(crate) fn request_quit() {
     }
     std::thread::spawn(|| {
         if let Ok(node) = crate::backend::node() {
-            match node.prepare_for_update() {
-                Ok(token) => {
-                    #[cfg(windows)]
-                    let saved = windows::user_quit();
-                    #[cfg(not(windows))]
-                    let saved = {
-                        let mut state = lock(&node.inner.update);
-                        state.policy.next_quit = false;
-                        state.save(node.data_dir()).is_ok()
-                    };
-                    if saved {
-                        let _ = token.shutdown_with_ui(true);
-                    }
-                }
-                Err(blockers) => {
-                    let mut state = lock(&node.inner.update);
-                    state.status.blockers = blockers;
-                    let status = state.status.clone();
-                    drop(state);
-                    node.emit(ApiEvent::UpdateStatusChanged(status));
-                }
-            }
+            finish_quit(&node, node.prepare_for_update());
         }
         QUITTING.store(false, Ordering::Release);
     });
 }
+
+fn finish_quit(node: &Node, prepared: Result<Prepared, Vec<Blocker>>) {
+    match prepared {
+        Ok(token) => {
+            #[cfg(windows)]
+            if !windows::user_quit() {
+                return;
+            }
+            // A normal Mac quit has no install-on-quit action. Once prepared,
+            // it must not depend on rewriting updates.json.
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let mut state = lock(&node.inner.update);
+                state.policy.next_quit = false;
+                if state.save(node.data_dir()).is_err() {
+                    return;
+                }
+            }
+            let _ = token.shutdown_with_ui(true);
+        }
+        Err(blockers) => {
+            let mut state = lock(&node.inner.update);
+            state.status.blockers = blockers;
+            let status = state.status.clone();
+            drop(state);
+            node.emit(ApiEvent::UpdateStatusChanged(status));
+        }
+    }
+}
+
 #[cfg(not(windows))]
 pub(crate) fn prepare_reopen(node: &Node) -> ApiResult<Prepared> {
     node.prepare_for_update().map_err(|_| api_error(Error::Busy))
@@ -647,23 +657,27 @@ mod tests {
         let mut controller = Controller::load(dir.path());
         controller.status.phase = Phase::Failed;
         controller.status.error = Some(Error::Signature);
-        let first = controller.begin_check().unwrap().unwrap();
+        let first = controller.begin_check(Check::Manual).unwrap().unwrap();
         assert_eq!(controller.status.phase, Phase::Checking);
         assert_eq!(controller.status.error, None);
-        assert_eq!(controller.begin_check(), Ok(None));
+        assert_eq!(controller.begin_check(Check::Manual), Ok(None));
         for phase in [Phase::Downloading, Phase::Verifying, Phase::Ready] {
             controller.status.phase = phase;
-            assert_eq!(controller.begin_check(), Ok(None));
+            assert_eq!(controller.begin_check(Check::Manual), Ok(None));
             assert_eq!(controller.status.phase, phase);
         }
         // An offered candidate is refreshed: a newer build may have appeared.
         for phase in [Phase::Idle, Phase::Available] {
             controller.status.phase = phase;
-            assert!(controller.begin_check().unwrap().unwrap() > first);
+            assert!(controller.begin_check(Check::Manual).unwrap().unwrap() > first);
         }
         controller.status.phase = Phase::Failed;
         controller.local_mode = true;
-        assert_eq!(controller.begin_check(), Ok(None), "a dropped package owns the dialog");
+        assert_eq!(
+            controller.begin_check(Check::Manual),
+            Ok(None),
+            "a dropped package owns the dialog"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -751,6 +765,47 @@ mod tests {
         drop(result);
         drop(token);
         runtime.block_on(node.shutdown());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn ordinary_quit_respects_blockers_but_does_not_require_writable_update_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::prepare(crate::node::NodeOptions {
+            net: oink_test_support::network_config(dir.path().into(), "quit", 0),
+            input: std::sync::Arc::new(oink_test_support::input::FakeInput::new()),
+            displays: vec![],
+            display_backend: None,
+            clipboard: None,
+            mode_switch_in_callback: true,
+            capture_reports_key_repeat: false,
+            cursor_trail: false,
+        })
+        .unwrap();
+        // A directory at the final file path rejects atomic replacement even
+        // for privileged test runners. The rest of the data directory is usable.
+        std::fs::create_dir(dir.path().join("updates.json")).unwrap();
+        assert_eq!(lock(&node.inner.update).save(dir.path()), Err(Error::Storage));
+
+        finish_quit(&node, Err(vec![Blocker::HeldInput]));
+        assert!(!*node.stop_receiver().borrow());
+        assert_eq!(node.query_update_status().blockers, [Blocker::HeldInput]);
+
+        // Use a private gate so a successful quit cannot close admission for
+        // unrelated tests in this process.
+        let gate = maintenance::Gate::default();
+        gate.close_for_update(0).unwrap();
+        let token = Prepared {
+            node: node.clone(),
+            gate,
+            generation: 0,
+            expires: Instant::now() + PREPARATION_BUDGET,
+            consumed: false,
+            provider: None,
+        };
+        finish_quit(&node, Ok(token));
+        assert!(*node.stop_receiver().borrow());
+        node.shutdown().await;
     }
 
     #[test]

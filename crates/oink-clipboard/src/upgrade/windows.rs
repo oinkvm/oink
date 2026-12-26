@@ -46,24 +46,39 @@ pub(super) fn pin_directory(path: &Path) -> io::Result<File> {
 }
 pub(super) fn clear_directory(path: &Path) -> io::Result<()> {
     let _guard = pin_directory(path)?;
-    children(path)
-}
-fn children(path: &Path) -> io::Result<()> {
     for entry in fs::read_dir(path)? {
         remove(&entry?.path())?;
     }
     Ok(())
 }
 pub(super) fn remove(path: &Path) -> io::Result<()> {
-    let file = match open(path, true) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let metadata = info(&file)?;
-    if traversable(&metadata) {
-        children(path)?;
+    // Received folders decide the depth. Each open directory waits on the heap
+    // with its pin and unvisited children; recursion used 2 KiB of stack per level.
+    let mut directories: Vec<(File, fs::ReadDir)> = Vec::new();
+    let mut next = Some(path.to_owned());
+    loop {
+        if let Some(path) = next.take() {
+            match open(&path, true) {
+                Ok(file) if traversable(&info(&file)?) => directories.push((file, fs::read_dir(&path)?)),
+                Ok(file) => delete(file)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let Some((_, children)) = directories.last_mut() else {
+            return Ok(());
+        };
+        if let Some(entry) = children.next() {
+            next = Some(entry?.path());
+        } else if let Some((directory, children)) = directories.pop() {
+            // The enumeration handle would keep the emptied directory alive.
+            drop(children);
+            delete(directory)?;
+        }
     }
+}
+/// Deletion takes effect when this handle closes, before the parent is deleted.
+fn delete(file: File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     };
@@ -137,6 +152,27 @@ mod tests {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    #[test]
+    fn deep_trees_are_removed_on_a_small_stack() {
+        let owned = tempfile::tempdir().unwrap();
+        let mut leaf = owned.path().to_owned();
+        for _ in 0..1100 {
+            leaf.push("d");
+            fs::create_dir(&leaf).unwrap();
+        }
+        fs::write(leaf.join("file"), b"received").unwrap();
+        fs::write(owned.path().join("sibling"), b"received").unwrap();
+        let root = owned.path().to_owned();
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || clear_directory(&root))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_dir(owned.path()).unwrap().count(), 0);
     }
 
     #[test]

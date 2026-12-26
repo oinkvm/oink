@@ -102,6 +102,9 @@ impl Namespace for Remote {
     fn open(&self, node: NodeId, version: u64, offset: u64) -> io::Result<FileReader> {
         self.active_files()?.open(node, version, offset)
     }
+    fn open_selected(&self, entry: &FileNode) -> io::Result<FileReader> {
+        self.active_files()?.open_selected(entry)
+    }
     fn cancel(&self) {
         Remote::cancel(self);
     }

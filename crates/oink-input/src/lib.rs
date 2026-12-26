@@ -35,6 +35,7 @@ pub mod diagnostics;
 pub mod display_power;
 pub mod gesture_trace;
 pub mod jitter;
+pub mod lock_activity;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod native_lifecycle;
@@ -96,6 +97,8 @@ pub fn supported_key_codes(os: &str) -> Vec<KeyCode> {
 /// macOS 的 Caps Lock 状态与输入法（诊断、实机测试程序使用）。
 #[cfg(target_os = "macos")]
 pub use macos::capslock::diag as mac_caps;
+#[cfg(target_os = "macos")]
+pub use macos::mac_natural_scroll;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {
@@ -233,6 +236,10 @@ pub trait InputBackend: Send + Sync {
     }
     /// Cursor visibility/coupling only; it need not follow group focus.
     fn set_mode(&self, mode: CaptureMode) -> Result<(), InputError>;
+    /// A direct pointer switch can leave from any pixel, without an edge-crossing MOVE.
+    fn park_for_pointer_shortcut(&self, park: Point) -> Result<(), InputError> {
+        self.set_mode(CaptureMode::Remote { park })
+    }
     /// Native keyboard side effects follow the keyboard source route independently
     /// of the mouse cursor mode (notably macOS Caps Lock and input-source guarding).
     fn set_keyboard_remote(&self, _remote: bool) -> Result<(), InputError> {
@@ -312,8 +319,8 @@ pub trait InputBackend: Send + Sync {
     /// Injected events wake displays and reset idle time. Windows SendInput already
     /// counts as activity; macOS separately declares activity, at most once per second.
     fn inject(&self, event: &InjectEvent) -> Result<(), InputError>;
-    /// Explicit Windows session lock, called on the ordered injection worker.
-    /// Other platforms refuse; this must never fall back to synthetic keys.
+    /// Explicit session lock on the interactive user backend.
+    /// Unsupported platforms refuse; this must never fall back to synthetic keys.
     fn lock_workstation(&self) -> Result<(), InputError> {
         Err(InputError::Unsupported)
     }

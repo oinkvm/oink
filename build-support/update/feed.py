@@ -20,6 +20,7 @@ import unicodedata
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+MANUAL_CHECK_FILE = ROOT / 'packaging/manual-check-builds.json'
 BASE = 'https://updates.oink.hachiwii.com/'
 MAX_FEED = 1024 * 1024
 MAX_PACKAGE = 512 * 1024 * 1024
@@ -243,6 +244,18 @@ def registry(folder):
     return obj
 
 
+def manual_check_builds():
+    """Trusted publication policy, separate from immutable package records."""
+    builds = read(MANUAL_CHECK_FILE)
+    require(type(builds) is list and all(type(b) is int and 309001 <= b < 2**31 and b % 1000 != 0 for b in builds)
+            and len(set(builds)) == len(builds), 'manual_check_builds')
+    return set(builds)
+
+
+def v1_releases(releases, hidden):
+    return [r for r in releases if r['build'] not in hidden]
+
+
 def catalog(state, slot, config, epoch, channel):
     releases = []
     for record_hash in slot['records']:
@@ -257,6 +270,8 @@ def catalog(state, slot, config, epoch, channel):
                 record['signing_policy'] in ('manifest-ed25519', 'authenticode-and-manifest'), 'unapproved_record')
         release = record['release']
         validate_notes(release['notes'])
+        require(type(release['minimumUpdaterSchema']) is int and 1 <= release['minimumUpdaterSchema'] <= 3,
+                'release_metadata')
         require(channel == 'beta' or release.get('channel', 'stable') == 'stable', 'release_channel')
         package = release['package']
         require(re.fullmatch('[A-Za-z0-9_.-]+', release['tag']) and release['tag'] not in ('.', '..'), 'tag')
@@ -276,11 +291,14 @@ def allocate(state, config, now, allow_catalog_change=False):
     reg = registry(state)
     require(config["windows"], "platform_disabled")
     plans = []
+    hidden = manual_check_builds()
+    previous = reg.get('platforms', {}).get('windows', {}).get('manual_checks', [])
     for epoch in config['windows']:
         for channel in epoch['channels']:
             slot = reg['feeds'][epoch['epoch']][channel]
             path = relative(epoch['epoch'], channel)
-            releases = catalog(state, slot, config, epoch, channel)
+            records = catalog(state, slot, config, epoch, channel)
+            releases = v1_releases(records, hidden)
             current = state / 'site' / path
             if current.exists():
                 raw = current.read_bytes()
@@ -288,7 +306,8 @@ def allocate(state, config, now, allow_catalog_change=False):
                 old = manifest(raw, epoch, channel, True, now)
                 require(old['sequence'] <= slot['last_allocated'], 'allocation_watermark')
                 changed = old['releases'] != releases
-                require(not changed or allow_catalog_change, 'renewal_catalog_changed')
+                require(allow_catalog_change or old['releases'] == v1_releases(records, previous),
+                        'renewal_catalog_changed')
                 if not changed and timestamp(old['expiresAt']) - now > 21 * 86400:
                     continue
             else:
@@ -337,6 +356,8 @@ def verify_site(state, config, public=False):
             require(digest(raw) == slot['manifest_sha256'], 'deployment_digest')
             obj = manifest(raw, epoch, channel)
             require(obj['sequence'] <= slot['last_allocated'], 'deployment_sequence')
+            hidden = reg.get('platforms', {}).get('windows', {}).get('manual_checks', [])
+            require(obj['releases'] == v1_releases(obj['releases'], hidden), 'v1_visibility')
             if public:
                 slot['verified_at'] = iso(int(dt.datetime.now(dt.timezone.utc).timestamp()))
     if public:
@@ -349,7 +370,8 @@ def verify_packages(state, config):
         for channel in epoch['channels']:
             obj = manifest((state / 'site' / relative(epoch['epoch'], channel)).read_bytes(), epoch, channel)
             releases = catalog(state, reg['feeds'][epoch['epoch']][channel], config, epoch, channel)
-            require(obj['releases'] == releases, 'signed_catalog_changed')
+            hidden = reg['platforms']['windows'].get('manual_checks', [])
+            require(obj['releases'] == v1_releases(releases, hidden), 'signed_catalog_changed')
 
 
 def monitor(config, seen_path, mac_config=None, now=None):

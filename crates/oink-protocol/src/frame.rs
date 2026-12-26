@@ -149,6 +149,10 @@ impl StreamHeader {
         let Some((header, size)) = crate::v1::frame::StreamHeader::parse(bytes).map_err(|_| FrameError::Header)? else {
             return Ok(None);
         };
+        Ok(Some((Self::from_wire(&header)?, size)))
+    }
+    /// Map a stream header already validated by the v1 parser to a local stream.
+    pub fn from_wire(header: &crate::v1::frame::StreamHeader) -> Result<Self, FrameError> {
         let kind = u8::try_from(header.kind)
             .ok()
             .and_then(StreamKind::from_wire)
@@ -158,18 +162,15 @@ impl StreamHeader {
             1 => Priority::Normal,
             _ => return Err(FrameError::Header),
         };
-        Ok(Some((
-            Self {
-                route_tag: header.route_tag,
-                priority,
-                tag: StreamTag {
-                    kind,
-                    ordinal: header.ordinal,
-                },
-                datagram_flow: header.datagram_flow,
+        Ok(Self {
+            route_tag: header.route_tag,
+            priority,
+            tag: StreamTag {
+                kind,
+                ordinal: header.ordinal,
             },
-            size,
-        )))
+            datagram_flow: header.datagram_flow,
+        })
     }
 }
 

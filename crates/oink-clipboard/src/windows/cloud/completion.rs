@@ -98,25 +98,29 @@ impl Delivery {
         let Some(descriptor) = previous.descriptor.as_ref().filter(|source| !source.provisional) else {
             return Ok(());
         };
+        if descriptor.fulfilled.is_empty() {
+            return Ok(());
+        }
         let mut next = previous.clone();
+        let manifest = completed::Manifest::new(&next.nodes);
         let mut count = 0;
         for root in &descriptor.fulfilled {
             if next.failed.contains(&root.node) {
                 continue;
             }
-            let entries = completed::subtree(root.node, &next.nodes)?;
+            let entries = manifest.subtree(root.node)?;
             let arrived = entries.iter().all(|entry| {
                 if entry.kind == NodeKind::Directory {
                     return !next.pending.contains(&entry.id);
                 }
-                next.nodes
-                    .iter()
-                    .position(|node| node.id == entry.id)
+                manifest
+                    .position(entry.id)
                     .and_then(|index| journal.deliveries.get(&self.id)?.get(index))
                     .is_some_and(|item| item.handed_off && !item.deleted && !item.withdrawn)
             });
             if arrived {
-                next.settlement.commit(&mut next.descriptor, root, &next.nodes)?;
+                next.settlement
+                    .commit_with(&mut next.descriptor, root, || Ok(entries))?;
                 count += 1;
             }
         }

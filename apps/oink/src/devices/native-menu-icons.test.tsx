@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { OinkProvider } from 'oink-ui';
+import { Icon, OinkProvider } from 'oink-ui';
 import { SideContextMenu } from './DeviceMenu';
 import { Glyph } from './icons';
 import { setLanguage } from '../i18n';
@@ -58,9 +58,9 @@ async function open(device: Device) {
   setLanguage('en');
   render(<OinkProvider defaultMotion="reduced"><SideContextMenu devices={[device]} requests={[]} nearby={[]}
     onShare={noop} onGameMode={noop} onPause={noop} onLeave={noop} onEditAddress={noop}
-    onShowWindow={noop} onAbout={noop} onQuit={noop} onSpeaker={noop} onHideScreen={noop} onScreensHidden={noop}
+    onSpeaker={noop} onHideScreen={noop} onScreensHidden={noop}
     onAccept={noop} onReject={noop} onPair={noop} onBlock={noop}>
-    <button data-ctx="tray:self">Target</button>
+    <button data-ctx="device:self">Target</button>
   </SideContextMenu></OinkProvider>);
   fireEvent.contextMenu(screen.getByRole('button', { name: 'Target' }));
   await screen.findByRole('menu');
@@ -70,7 +70,6 @@ it('keeps native menu SVGs identical to the current in-app menu, including state
   for (const [name, label] of [
     ['lock', 'Lock pointer'], ['hide-screens', 'Hide all screens'], ['keyboard', 'Input devices'],
     ['game', 'Game mode'], ['audio', 'Set as audio output'], ['pause', 'Pause sharing'],
-    ['show', 'Show window'], ['quit', 'Quit Oink'],
   ]) snapshot(name, screen.getByRole('menuitem', { name: label }).querySelector('svg')!);
   cleanup();
   await open({ ...deviceFixture, cursor: 'locked', paused: true, screenSharing: false });
@@ -80,4 +79,11 @@ it('keeps native menu SVGs identical to the current in-app menu, including state
   cleanup();
   const { container } = render(<Glyph name="mouse"/>);
   snapshot('mouse', container.querySelector('svg')!);
+});
+
+it('keeps the two native-only actions in sync with their SVGs', () => {
+  const { container } = render(<><Icon name="external"/><Icon><path d="M10 3.2v6.3M6.1 5.6a6.2 6.2 0 1 0 7.8 0"/></Icon></>);
+  const [show, quit] = container.querySelectorAll('svg');
+  snapshot('show', show);
+  snapshot('quit', quit);
 });

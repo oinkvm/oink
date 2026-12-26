@@ -48,26 +48,42 @@ export function problemText(code: string): string {
   return tr(PROBLEMS[code] ?? '不可用');
 }
 
+/** The title and description of each start-up diagnosis, as catalogue keys. */
 export const startupMessages = {
-  waiting: ['正在等待 Oink 服务启动…', 'Waiting for the Oink service to start…', '电脑刚开机或刚装好 Oink 时，服务需要一点时间准备。准备好后会自动连接，不用做任何操作', "Right after startup or installation, the service needs a moment to get ready. Oink connects automatically when it’s ready"],
-  missing: ['Oink 服务没有安装', "The Oink service isn't installed", 'Oink 需要的系统服务不在这台电脑上，可能是安装没有完成。请下载最新安装包，重新安装 Oink', "A system service Oink needs isn't on this PC. Download the latest installer and reinstall Oink"],
-  stopped: ['Oink 服务已停止', 'The Oink service is stopped', '请打开「服务」，找到 OinkInput 并启动它。服务就绪后，Oink 会自动连接。如果还是不行，请重新安装 Oink', 'Open Services, find OinkInput and start it. Oink will connect automatically when the service is ready. If that doesn’t help, reinstall Oink'],
-  disabled: ['Oink 服务已被禁用', 'The Oink service is disabled', '请打开「服务」，把 OinkInput 的启动类型改为「自动」并启动它。服务就绪后，Oink 会自动连接', 'In Services, set OinkInput to Automatic and start it. Oink will connect automatically when the service is ready'],
-  session: ['请在这台电脑前登录后使用', 'Sign in at this PC to use Oink', '这个登录会话已断开，或电脑已切换到其他用户，Oink 暂时不能在这里运行。回到这台电脑前登录后会自动重试', 'This session is disconnected or another user is active. Oink retries when this account is active again'],
-  update: ['上次更新没有完成', "The last update didn't finish", '运行最新安装包可以修复这个问题；如果仍然失败，请复制诊断信息发给我们', 'Run the latest installer to repair the installation. If it still fails, copy the diagnostic info and send it to us'],
-  rdp: ['远程桌面期间共享已暂停', 'Sharing is paused during Remote Desktop', '回到本机登录后自动恢复', 'It resumes automatically when you sign in at this PC again'],
-  exited: ['Oink 后台启动后意外退出', "Oink's background process quit unexpectedly", '这通常是偶发问题，请点「重试」。如果反复出现，请复制诊断信息发给我们', 'Click Retry. If this keeps happening, copy the diagnostic info and send it to us'],
-  identity: ['Oink 服务身份验证失败', 'Oink service identity verification failed', '请复制诊断信息发给我们', 'Copy the diagnostic info and send it to us'],
-  unknown: ['无法连接 Oink 后台', 'Unable to connect to the Oink background process', '请复制诊断信息发给我们', 'Copy the diagnostic info and send it to us'],
-} as const;
+  identity_file: ['无法读取或保存本机身份', '请检查磁盘空间和文件访问权限，然后重新打开 Oink'],
+  ipc: ['Oink 后台无法响应', '请先重启 Windows。若问题仍在，请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  pipe: ['Oink 服务无法建立连接', '请先重启 Windows。若问题仍在，请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  storage: ['无法读取 Oink 更新记录', '请先重启 Windows。若问题仍在，请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  unavailable: ['无法检查 Oink 服务', '请先重启 Windows。若问题仍在，请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  damaged: ['Oink 服务登记已损坏', 'Windows 无法读取 Oink 服务的配置。请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  waiting: ['正在等待 Oink 服务启动…', '电脑刚开机或刚装好 Oink 时，服务需要一点时间准备。准备好后会自动连接，不用做任何操作'],
+  missing: ['Oink 服务没有安装', '请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  stopped: ['Oink 服务已停止', '请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  disabled: ['Oink 服务已被禁用', '请打开「服务」，把 OinkInput 的启动类型改为「自动」并启动它。服务就绪后，Oink 会自动连接'],
+  session: ['请在这台电脑前登录后使用', '这个登录会话已断开，或电脑已切换到其他用户，Oink 暂时不能在这里运行。回到这台电脑前登录后会自动重试'],
+  update: ['上次更新没有完成', '请先重启 Windows。若问题仍在，请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  registration: ['Windows 安装登记不完整', '请下载并运行新版安装包。如果 Windows 继续卸载，请等它完成后再运行一次安装包'],
+  recovery: ['正在完成上次的安装或卸载…', '请稍候，完成后此窗口会自动更新'],
+  removed: ['Oink 已卸载', 'Windows 已完成上次的卸载，可以关闭此窗口'],
+  uninstall: ['上次卸载没有完成', '请下载并运行新版安装包。如果 Windows 继续卸载，请等它完成后再运行一次安装包'],
+  rdp: ['远程桌面期间共享已暂停', '回到本机登录后自动恢复'],
+  exited: ['Oink 后台启动后意外退出', '请先重启 Windows。若问题仍在，请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  identity: ['Oink 服务身份验证失败', '请先重启 Windows。若问题仍在，请下载并运行新版安装包尝试修复，配对和设置会保留'],
+  unknown: ['无法连接 Oink 后台', '请先重启 Windows。若问题仍在，请下载并运行新版安装包尝试修复，配对和设置会保留'],
+} as const satisfies Record<string, readonly [MessageKey, MessageKey]>;
 export function startupKind(raw: string): keyof typeof startupMessages {
   if (raw.startsWith('waiting:')) return 'waiting';
   if (raw === 'rdp') return raw;
-  for (const code of ['missing', 'disabled', 'stopped', 'session'] as const) {
+  for (const code of ['missing', 'disabled', 'stopped', 'session', 'damaged', 'unavailable', 'pipe', 'ipc', 'identity_file'] as const) {
     if (raw.startsWith('startup_' + code + ':')) return code;
   }
+  if (raw === 'oink_update_storage_unsafe') return 'storage';
   if (raw === 'oink_update_in_progress') return 'update';
+  if (raw === 'oink_installation_registration') return 'registration';
+  if (raw === 'oink_msi_recovery_running') return 'recovery';
+  if (raw === 'oink_msi_recovery_removed') return 'removed';
+  if (raw === 'oink_uninstall_interrupted') return 'uninstall';
   if (raw.startsWith('backend_exited:')) return 'exited';
-  if (raw.includes('identity verification failed')) return 'identity';
+  if (raw.startsWith('startup_identity:') || raw === 'input service identity verification failed') return 'identity';
   return 'unknown';
 }

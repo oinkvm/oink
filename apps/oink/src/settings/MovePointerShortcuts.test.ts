@@ -23,7 +23,15 @@ describe('per-device shortcut listing',()=>{
     expect(sectionsFor('mac',rows).find(s=>s.id==='shortcuts')?.items.map(i=>i.label)).toContain('Move pointer to Test computer');
     expect(searchSections('mac','Test computer',rows).get('shortcuts')).toEqual(new Set(['sc-move:self']));
   });
-  it.each([['zh-Hans','将指针移动到 Test'],['ja','ポインタを Test に移動'],['ko','Test(으)로 포인터 이동']])('localizes %s', (lang, label)=>{
+  it('finds accented labels typed without accents',()=>{
+    setLanguage('pt-BR');
+    for(const query of ['area de transferencia','Área de Transferência'])expect(searchSections('mac',query).get('clipboard')).toBe('all');
+    expect(searchSections('mac','codigo aberto').size).toBe(1);
+    setLanguage('ko');
+    expect(searchSections('mac','언어').size).toBeGreaterThan(0);
+    expect(searchSections('mac','없는설정').size).toBe(0);
+  });
+  it.each([['zh-Hans','将指针移动到 Test'],['ja','ポインタを Test に移動'],['ko','Test(으)로 포인터 이동'],['pt-BR','Mover o ponteiro para Test']])('localizes %s', (lang, label)=>{
     setLanguage(lang);
     expect(deviceShortcuts([h('self')],[{device:'self',name:'Test'}])[0].label).toBe(label);
   });

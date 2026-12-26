@@ -16,6 +16,7 @@ static OSStatus fake_remove(AudioObjectID,const AudioObjectPropertyAddress *,dis
 static AudioDeviceID mapped=100, default_device=100;
 static float level=0.375f;
 static bool is_muted;
+static OSStatus default_status, lookup_status;
 static unsigned writes,subscriptions,fail_subscription;
 static AudioObjectPropertyListenerBlock blocks[3];
 static dispatch_queue_t queues[3];
@@ -28,8 +29,8 @@ static void flush(void *raw){OinkMuteObserver *o=(__bridge OinkMuteObserver *)ra
 static OSStatus fake_get(AudioObjectID object,const AudioObjectPropertyAddress *a,UInt32 qs,const void *q,UInt32 *n,void *v){
     (void)qs;(void)q;(void)n;
     switch(a->mSelector){
-        case kAudioHardwarePropertyTranslateUIDToDevice:*(AudioDeviceID *)v=mapped;return noErr;
-        case kAudioHardwarePropertyDefaultOutputDevice:*(AudioDeviceID *)v=default_device;return noErr;
+        case kAudioHardwarePropertyTranslateUIDToDevice:*(AudioDeviceID *)v=mapped;return lookup_status;
+        case kAudioHardwarePropertyDefaultOutputDevice:*(AudioDeviceID *)v=default_device;return default_status;
         case kAudioDevicePropertyVolumeScalar:assert(object==100);*(float *)v=level;return noErr;
         case kAudioDevicePropertyMute:assert(object==100);*(UInt32 *)v=is_muted;return noErr;
         default:return kAudioHardwareUnknownPropertyError;
@@ -81,12 +82,19 @@ int main(void){@autoreleasepool{
     assert(oink_audio_endpoint_set_mute(o,false,true,error,sizeof(error))&&is_muted&&writes==1);
     close_observer(o);
     o=observer();notify(1,kAudioHardwarePropertyDefaultOutputDevice);flush(o);assert(!oink_audio_endpoint_flags(o));
+    default_status=kAudioHardwareBadDeviceError;
+    notify(1,kAudioHardwarePropertyDefaultOutputDevice);flush(o);assert(!oink_audio_endpoint_flags(o));
+    default_status=noErr;
+    lookup_status=kAudioHardwareBadDeviceError;mapped=0;
+    assert(oink_audio_endpoint_read(o,&volume,&muted,error,sizeof(error))==-1);
+    lookup_status=noErr;mapped=100;
     default_device=200;notify(1,kAudioHardwarePropertyDefaultOutputDevice);flush(o);
     default_device=100;notify(1,kAudioHardwarePropertyDefaultOutputDevice);flush(o);
     assert(oink_audio_endpoint_flags(o)==4&&writes==0); // A -> B -> A stays retired.
     mapped=200;assert(oink_audio_endpoint_read(o,&volume,&muted,error,sizeof(error))==0);
     assert(oink_audio_endpoint_set_mute(o,true,false,error,sizeof(error))&&writes==0);close_observer(o);
     o=observer();notify(2,kAudioHardwarePropertyServiceRestarted);flush(o);
+    assert(oink_audio_endpoint_flags(o)==8);
     assert(oink_audio_endpoint_read(o,&volume,&muted,error,sizeof(error))==0);
     assert(oink_audio_endpoint_set_mute(o,true,false,error,sizeof(error))&&writes==0);close_observer(o);
     // Failed listener setup tears down only registered listeners, before any write.

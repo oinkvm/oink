@@ -25,15 +25,21 @@ pub(super) struct PrivateStation {
 }
 impl PrivateStation {
     pub(super) fn new() -> Self {
+        Self::open(std::process::id())
+    }
+    fn open(owner: u32) -> Self {
         // SAFETY: this is the only test in a fresh child. No windows/hooks/clipboard
         // APIs run before switching to an owned station; no desktop is activated.
         unsafe {
             let previous = GetProcessWindowStation().unwrap();
             let previous_desktop = GetThreadDesktop(GetCurrentThreadId()).unwrap();
-            let name: Vec<u16> = format!("oink-clipboard-settle-{}\0", std::process::id())
-                .encode_utf16()
-                .collect();
-            let station = CreateWindowStationW(PCWSTR(name.as_ptr()), 0, GENERIC_ALL.0, None).unwrap();
+            let name: Vec<u16> = format!("oink-clipboard-settle-{owner}\0").encode_utf16().collect();
+            let station = if owner == std::process::id() {
+                CreateWindowStationW(PCWSTR(name.as_ptr()), 0, GENERIC_ALL.0, None)
+            } else {
+                OpenWindowStationW(PCWSTR(name.as_ptr()), false, GENERIC_ALL.0)
+            }
+            .unwrap();
             assert_ne!(station, previous);
             let mut flags = USEROBJECTFLAGS::default();
             GetUserObjectInformationW(
@@ -50,14 +56,18 @@ impl PrivateStation {
                 "test station must not be interactive"
             );
             SetProcessWindowStation(station).unwrap();
-            let desktop = CreateDesktopW(
-                w!("default"),
-                PCWSTR::null(),
-                None,
-                DESKTOP_CONTROL_FLAGS(0),
-                GENERIC_ALL.0,
-                None,
-            )
+            let desktop = if owner == std::process::id() {
+                CreateDesktopW(
+                    w!("default"),
+                    PCWSTR::null(),
+                    None,
+                    DESKTOP_CONTROL_FLAGS(0),
+                    GENERIC_ALL.0,
+                    None,
+                )
+            } else {
+                OpenDesktopW(w!("default"), DESKTOP_CONTROL_FLAGS(0), false, GENERIC_ALL.0)
+            }
             .unwrap();
             SetThreadDesktop(desktop).unwrap();
             Self {
@@ -136,34 +146,37 @@ unsafe extern "system" fn render_html(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
+fn run_child(test: &str, role: &str, value: &str) {
+    // Station association is per-process; isolate it from parallel unit tests.
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(role, value)
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(180);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("native clipboard fixture timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn multi_step_writer_settles_on_private_window_station() {
     const CHILD: &str = "OINK_CLIPBOARD_SETTLE_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        // Station association is per-process; isolate it from parallel unit tests.
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "windows::settle_tests::multi_step_writer_settles_on_private_window_station",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .spawn()
-            .unwrap();
-        let until = Instant::now() + Duration::from_secs(180);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success());
-                return;
-            }
-            if Instant::now() >= until {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("native clipboard fixture timed out");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        return run_child(
+            "windows::settle_tests::multi_step_writer_settles_on_private_window_station",
+            CHILD,
+            "1",
+        );
     }
     let _station = PrivateStation::new();
     let writer = Arc::new(worker::Worker::spawn().unwrap());
@@ -834,4 +847,137 @@ fn native_provider_bumps_and_failures(reader: &WinClipboard, writer: &worker::Wo
 fn native_sequence() -> u64 {
     // SAFETY: parameter-free query of this test's private window station.
     u64::from(unsafe { GetClipboardSequenceNumber() })
+}
+
+#[test]
+fn screenshot_paste_across_processes() {
+    const TEST: &str = "windows::settle_tests::screenshot_paste_across_processes";
+    const ROLE: &str = "OINK_CLIPBOARD_SCREENSHOT_CHILD";
+    let Ok(role) = std::env::var(ROLE) else {
+        return run_child(TEST, ROLE, "writer");
+    };
+    if role == "writer" {
+        let _station = PrivateStation::new();
+        let writer = worker::Worker::spawn().unwrap();
+        // Start with a cold object each time. Reading the synthesized DIB
+        // inside the owner first would hide a non-transferable GDI bitmap.
+        for first in ["png", "dib", "v5", "bitmap", "flush"] {
+            writer
+                .run(move |_| {
+                    let spec = content::target::tests::screenshot_spec();
+                    content::target::set_clipboard_guarded(spec, Arc::new(|| Ok(()))).unwrap();
+                    if first == "flush" {
+                        // SAFETY: the publishing STA owns this private clipboard.
+                        unsafe { windows::Win32::System::Ole::OleFlushClipboard().unwrap() };
+                    }
+                })
+                .unwrap();
+            run_child(TEST, ROLE, &format!("{}:{first}", std::process::id()));
+        }
+        return;
+    }
+    let (owner, first) = role.split_once(':').unwrap();
+    let _station = PrivateStation::open(owner.parse().unwrap());
+    let png = formats().png;
+    let mut order = [png, 8, 17, 2];
+    order.rotate_left(match first {
+        "png" | "flush" => 0,
+        "dib" => 1,
+        "v5" => 2,
+        "bitmap" => 3,
+        _ => unreachable!(),
+    });
+    for pass in 1..=2 {
+        // SAFETY: read only, on the writer's verified noninteractive station.
+        unsafe { OpenClipboard(None).unwrap() };
+        let _guard = OpenGuard;
+        for cf in order {
+            let name = match cf {
+                2 => "CF_BITMAP",
+                8 => "CF_DIB",
+                17 => "CF_DIBV5",
+                _ => "PNG",
+            };
+            let context = format!("{name} (first={first}, pass={pass})");
+            let rgba = if cf == 2 {
+                screenshot_bitmap_pixels()
+            } else {
+                let bytes = get_bytes(cf).unwrap_or_else(|| panic!("{context}: unavailable"));
+                let decoded = if cf == png {
+                    assert!(
+                        bytes.starts_with(&crate::dnd::preview::asymmetric_png()),
+                        "{context}: unexpected stream bytes"
+                    );
+                    image::decode_png(&bytes).unwrap_or_else(|e| panic!("{context}: {e}"))
+                } else {
+                    let image::Decoded::Pixels(pixels) =
+                        image::decode_dib(&bytes).unwrap_or_else(|e| panic!("{context}: {e}"))
+                    else {
+                        panic!("{context}: expected uncompressed pixels");
+                    };
+                    pixels
+                };
+                assert_eq!((decoded.width, decoded.height), (3, 2), "{context}");
+                decoded.data
+            };
+            for (corner, pixel, rgb, alpha) in [
+                ("top left", 0usize, [255u8, 0, 0], 128u8),
+                ("top right", 2, [255, 255, 255], 255),
+                ("bottom left", 3, [0, 0, 255], 255),
+                ("bottom right", 5, [0, 0, 0], 0),
+            ] {
+                let [r, g, b] = rgb;
+                let expected = [r, g, b, if cf == png { alpha } else { 255 }];
+                assert_eq!(&rgba[pixel * 4..pixel * 4 + 4], &expected, "{context}: {corner} RGBA");
+            }
+        }
+    }
+}
+
+fn screenshot_bitmap_pixels() -> Vec<u8> {
+    use windows::Win32::Graphics::Gdi::*;
+    let mut bitmap = BITMAP::default();
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 3,
+            biHeight: -2, // read in display order independently of the wire serializer
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bytes = vec![0u8; 3 * 2 * 4];
+    // SAFETY: the private clipboard remains open and owns the bitmap. Check
+    // dimensions before requesting two 12-byte scanlines in our own buffer.
+    unsafe {
+        let handle = GetClipboardData(2).expect("CF_BITMAP: unavailable");
+        let size = size_of::<BITMAP>() as i32;
+        assert_eq!(
+            GetObjectW(HGDIOBJ(handle.0), size, Some((&mut bitmap as *mut BITMAP).cast())),
+            size,
+            "CF_BITMAP: GetObjectW"
+        );
+        assert_eq!((bitmap.bmWidth, bitmap.bmHeight), (3, 2), "CF_BITMAP");
+        let dc = CreateCompatibleDC(None);
+        assert!(!dc.is_invalid(), "CF_BITMAP: CreateCompatibleDC");
+        let rows = GetDIBits(
+            dc,
+            HBITMAP(handle.0),
+            0,
+            2,
+            Some(bytes.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(dc);
+        assert_eq!(rows, 2, "CF_BITMAP: GetDIBits");
+    }
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    bytes
 }

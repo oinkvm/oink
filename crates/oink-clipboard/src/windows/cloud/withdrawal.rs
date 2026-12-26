@@ -24,18 +24,18 @@ impl Delivery {
             return;
         }
         for (index, file) in self.files().iter().enumerate() {
-            if service
-                .received
-                .lock()
-                .unwrap()
-                .cleanup_complete
-                .contains(&(self.id, index))
-            {
-                continue;
-            }
             let withdrawn = file.withdrawn.load(Ordering::Acquire);
             if !withdrawn && !file.deleted.load(Ordering::Acquire) {
                 continue;
+            }
+            {
+                let journal = service.received.lock().unwrap();
+                if !journal.deliveries.contains_key(&self.id) {
+                    return;
+                }
+                if journal.cleanup_complete.contains(&(self.id, index)) {
+                    continue;
+                }
             }
             let path = self.file_path(index);
             let mut reserved = false;
@@ -138,6 +138,10 @@ impl Delivery {
             if received::cleanup_finished(&result) {
                 file.deleted.store(true, Ordering::Release);
                 service.cleanup_done(self.id, index, &path);
+            } else if result.is_err_and(|error| error.kind() != io::ErrorKind::WouldBlock) {
+                service.queue.retry(|work| {
+                    work.batches.insert(self.id);
+                });
             }
         }
     }

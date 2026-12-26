@@ -5,13 +5,14 @@ use super::*;
 use crate::v1::RawMap;
 use crate::v1::schema::{defaulted, no_validation, open_enum, required, wire_map};
 wire_map!(ScreenId,no_validation,{1=>device:DeviceId=required;2=>display:Text<512>=required;});
-// Keys 5 and 11 are only local projections. Wire layouts must move them to
-// Register.layout_visibility via v1::layout::edit_register; public v1
+// Device keys 5 and 6 and screen key 11 are only local projections. Wire
+// layouts must move them to Register.layout_visibility via
+// v1::layout::edit_register; public v1
 // executors reject unknown geometry keys, even when false.
 wire_map!(DevicePlacement,no_validation,{
     1=>device:DeviceId=required;2=>origin:Point=required;3=>scale:f64=required;
     4=>screens:List<ScreenPlacement,256>=required;
-    5=>hidden:bool=false;
+    5=>hidden:bool=false;6=>corner_block:u32=0;
 });
 wire_map!(ScreenPlacement,no_validation,{
     1=>id:ScreenId=required;2=>name:Text<256>=required;3=>local:Rect=required;

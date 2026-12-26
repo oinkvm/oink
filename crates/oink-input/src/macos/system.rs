@@ -206,14 +206,19 @@ pub(crate) fn edge_settings() -> EdgeSettings {
     EdgeSettings { dock, tile_pt, corners }
 }
 
-pub(crate) fn feel_profile() -> FeelProfile {
-    // SAFETY: 读取 CoreFoundation 导出的常量。
+/// Read once at the start of a remote pan, independently of the profile broadcast.
+pub fn mac_natural_scroll() -> bool {
+    // SAFETY: Global preference domain exported by CoreFoundation.
     CFPreferencesAppSynchronize(unsafe { kCFPreferencesAnyApplication });
+    pref_bool("com.apple.swipescrolldirection").unwrap_or(true)
+}
+
+pub(crate) fn feel_profile() -> FeelProfile {
     // NSEvent 的类属性反映当前生效的设置（包括用户从未修改过时的系统默认值）。
     let delay = NSEvent::keyRepeatDelay();
     let interval = NSEvent::keyRepeatInterval();
     // macOS 的「自然滚动」是全局设置，鼠标与触摸板共用；未设置时默认开启。
-    let natural = pref_bool("com.apple.swipescrolldirection").unwrap_or(true);
+    let natural = mac_natural_scroll();
     FeelProfile {
         key_repeat_delay_ms: secs_to_ms(delay, 500),
         key_repeat_interval_ms: secs_to_ms(interval, 33),

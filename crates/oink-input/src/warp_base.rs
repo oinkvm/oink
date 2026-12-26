@@ -12,6 +12,9 @@ pub struct WarpBase {
     displaced: Vec<Point>,
     // Shape-refresh coordinates are not lasting origins of physical motion.
     motion_origins: Vec<Point>,
+    // Some only after a shortcut park has committed. In that state an old
+    // motion origin must also be present in this callback's native readback.
+    shortcut_readback: Option<Point>,
 }
 
 #[derive(Debug)]
@@ -20,6 +23,7 @@ pub struct Registration {
     target: Option<Point>,
     displaced: Vec<Point>,
     motion_origins: Vec<Point>,
+    shortcut_readback: Option<Point>,
 }
 
 impl WarpBase {
@@ -27,15 +31,17 @@ impl WarpBase {
     /// even after callbacks based on the accepted target have arrived. Resolve
     /// it against the registered positions, not the age of the placement. A real
     /// passed movement or a readback outside this chain retires those positions.
+    /// A confirmed shortcut additionally gates them on a readback reversal.
     #[cfg(any(windows, all(test, debug_assertions)))]
     pub(crate) fn displaced_base_for(&self, destination: Point, current: Point) -> Option<Point> {
-        if self.target != Some(current) {
+        if self.target != Some(current) || self.shortcut_readback == Some(current) {
             return None;
         }
         let distance = |p: Point| (destination.x - p.x).powi(2) + (destination.y - p.y).powi(2);
         self.motion_origins
             .iter()
             .copied()
+            .filter(|p| self.shortcut_readback.is_none_or(|observed| observed == *p))
             .fold((None, distance(current)), |best, p| {
                 let d = distance(p);
                 if d < best.1 { (Some(p), d) } else { best }
@@ -61,7 +67,11 @@ impl WarpBase {
             target: self.target,
             displaced: self.displaced.clone(),
             motion_origins: self.motion_origins.clone(),
+            shortcut_readback: self.shortcut_readback,
         };
+        if !refresh {
+            self.shortcut_readback = None;
+        }
         // A subsequent placement starts from this observed native position.
         // Keep the existing chain only when that placement itself sees an older
         // base. Ordinary readback during a held cursor must not do this: Windows
@@ -99,7 +109,9 @@ impl WarpBase {
             target: self.target,
             displaced: self.displaced.clone(),
             motion_origins: self.motion_origins.clone(),
+            shortcut_readback: self.shortcut_readback,
         };
+        self.shortcut_readback = None;
         // No readback confirmed that earlier aliases retired. In particular,
         // do not call register(previous_target, target): that would falsely
         // treat the previous commit as a freshly observed native position.
@@ -126,6 +138,7 @@ impl WarpBase {
             self.target = registration.target;
             self.displaced = registration.displaced;
             self.motion_origins = registration.motion_origins;
+            self.shortcut_readback = registration.shortcut_readback;
             return true;
         }
         false
@@ -136,8 +149,12 @@ impl WarpBase {
     pub fn sample(&mut self, observed: Point) -> Point {
         let Some(target) = self.target else { return observed };
         if observed == target || self.displaced.contains(&observed) {
+            if self.shortcut_readback.is_some() {
+                self.shortcut_readback = Some(observed);
+            }
             return target;
         }
+        self.shortcut_readback = None;
         self.target = None;
         self.displaced.clear();
         self.motion_origins.clear();
@@ -166,6 +183,22 @@ pub(crate) struct Accounting {
 
 #[cfg(any(windows, all(test, debug_assertions)))]
 impl Accounting {
+    /// Direct pointer commands can leave one pixel from park without a
+    /// crossing MOVE. Once the tagged park has completed and read back, a
+    /// destination near that old pixel is no evidence of an in-flight step
+    /// (#191). Keep aliases for Windows 11 readback reversals and leave edge
+    /// handoffs and Local restores eligible for delayed old-coordinate hooks.
+    pub(crate) fn confirmed_shortcut_park(&mut self, park: Point) {
+        if self.base.target == Some(park) {
+            self.base.shortcut_readback = Some(park);
+        }
+        // Even a same-pixel park can follow a rapid restore with an armed
+        // flight classifier. It must not reselect a retired origin.
+        if self.base.target.is_none_or(|target| target == park) {
+            self.stale.clear();
+        }
+    }
+
     pub(crate) fn stale_base_for(&mut self, pt: Point, current: Point, now_us: u64) -> Option<Point> {
         // Windows can resume old-coordinate targets even after fresh park-based
         // hooks and an idle interval. Keep those origins beyond StaleSteps' flight
@@ -193,6 +226,23 @@ impl Accounting {
         (registration, previous)
     }
 
+    /// Native touch is an ordinary cursor movement, not a mode-switch warp.
+    /// Retain aliases for lagging readback, but a mouse is free to move straight
+    /// back to the previous pixel. Rollback restores both classifiers.
+    pub(crate) fn register_touch(
+        &mut self,
+        before: Option<Point>,
+        target: Point,
+    ) -> (Registration, crate::stale_step::StaleSteps) {
+        let registration = match before {
+            Some(at) => self.base.register(at, target),
+            None => self.base.register_unobserved(target),
+        };
+        self.base.motion_origins.clear();
+        self.base.shortcut_readback = None;
+        (registration, std::mem::take(&mut self.stale))
+    }
+
     pub(crate) fn register_refresh(
         &mut self,
         before: Point,
@@ -215,6 +265,100 @@ impl Accounting {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_accepts_a_mouse_returning_to_the_old_pixel_even_immediately() {
+        let old = Point::new(238., 246.);
+        let touch = Point::new(143., 176.);
+        for readback in [Some(old), None] {
+            let mut a = Accounting::default();
+            a.register(Point::new(512., 384.), old, 1);
+            let receipt = a.register_touch(readback, touch);
+            assert_eq!(a.base.sample(old), touch);
+            assert_eq!(a.base.sample(touch), touch);
+            assert_eq!(a.stale_base_for(old, touch, 2), None);
+            assert!(a.cancel(receipt));
+            assert_eq!(a.base.sample(old), old);
+            assert_eq!(
+                a.stale_base_for(Point::new(512., 384.), old, 3),
+                Some(Point::new(512., 384.))
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_park_retires_only_unconfirmed_motion_origins() {
+        let park = Point::new(1280., 720.);
+        let from = Point::new(1674., 528.);
+        let sweep = Point::new(1524., 716.);
+        let old = Point::new(1673., 530.);
+        let mut a = Accounting::default();
+        a.register(from, park, 1);
+        // The marker callback alone cannot prove native completion.
+        assert_eq!(a.base.sample(park), park);
+        assert_eq!(a.stale_base_for(old, park, 2), Some(from));
+        a.confirmed_shortcut_park(park);
+        for (readback, pt, expected) in [
+            (park, sweep, None),
+            (from, old, Some(from)),
+            (from, Point::new(1282., 721.), None),
+            (park, sweep, None),
+        ] {
+            let current = a.base.sample(readback);
+            assert_eq!(current, park);
+            assert_eq!(a.stale_base_for(pt, current, 3), expected);
+        }
+
+        let rejected = a.register(park, old, 4);
+        assert!(a.cancel(rejected));
+        let nudge = Point::new(1281., 720.);
+        a.register_refresh(park, nudge);
+        a.register_refresh(nudge, park);
+        for observed in [nudge, park] {
+            let current = a.base.sample(observed);
+            assert_eq!(current, park);
+            assert_eq!(a.stale_base_for(sweep, current, 5), None);
+        }
+    }
+
+    #[test]
+    fn rapid_shortcut_returns_do_not_change_edge_or_local_delayed_steps() {
+        let park = Point::new(1280., 720.);
+        let mut a = Accounting::default();
+        for from in [
+            park,
+            Point::new(1281., 720.),
+            Point::new(1290., 710.),
+            Point::new(0., 0.),
+            Point::new(-1800., -600.),
+        ] {
+            a.register(park, from, 1);
+            a.register(from, park, 2);
+            a.confirmed_shortcut_park(park);
+            for now in [3, 17_526_000] {
+                for target in [from, Point::new(1540., 720.), Point::new(1021., 720.)] {
+                    let current = a.base.sample(park);
+                    assert_eq!(a.stale_base_for(target, current, now), None);
+                }
+            }
+            a.register(park, from, 17_526_001);
+            let current = a.base.sample(from);
+            assert_eq!(
+                a.stale_base_for(park, current, 30_000_000),
+                (from != park).then_some(park)
+            );
+        }
+        // An edge handoff must still correct a late old target, even with
+        // matching park readback and after a fresh swallowed movement.
+        let edge = Point::new(2559., 700.);
+        a.register(edge, park, 31_000_000);
+        assert_eq!(a.stale_base_for(Point::new(1281., 720.), park, 31_000_001), None);
+        let current = a.base.sample(park);
+        assert_eq!(
+            a.stale_base_for(Point::new(2558., 702.), current, 50_000_000),
+            Some(edge)
+        );
+    }
 
     /// The native shape refresh moves one pixel right and back. Local motion
     /// must advance from the returned position instead of repeatedly matching

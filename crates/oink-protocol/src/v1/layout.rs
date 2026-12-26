@@ -1,6 +1,9 @@
 //! Execution boundary for native screen geometry and rigid computer placement.
-use super::{ErrorCode, RawMap, Result, dto, schema::WireDto};
-use std::collections::BTreeSet;
+use super::{
+    ErrorCode, RawMap, Result, dto,
+    schema::{WireDto, WireValue},
+};
+use std::collections::{BTreeMap, BTreeSet};
 fn known_fields(raw: &RawMap, fields: &[u32]) -> Result<()> {
     if raw.keys().any(|key| !fields.contains(key)) {
         return Err(ErrorCode::UnsupportedValue.into());
@@ -16,8 +19,9 @@ pub fn require_supported_geometry(layout: &dto::LayoutValue) -> Result<()> {
     let mut devices = BTreeSet::new();
     let mut total = 0;
     for group in layout.devices()?.0 {
-        // Visibility is retained in register envelope key 7. DevicePlacement
-        // key 5 is an in-process projection and must never cross this frozen
+        // Visibility, corner blocks and crossing resistance are retained in
+        // register envelope key 7. LayoutValue key 5 and DevicePlacement keys 5
+        // and 6 are in-process projections and must never cross this frozen
         // geometry boundary.
         known_fields(group.raw(), &[1, 2, 3, 4])?;
         group.device()?.require_supported()?;
@@ -80,6 +84,29 @@ pub fn require_supported_geometry(layout: &dto::LayoutValue) -> Result<()> {
 /// geometry register's LWW version/digest; old v1 editors retain the envelope.
 /// Never put new fields into executable geometry: 0.3.3/101 reject those fields.
 pub const VISIBILITY_KEY: u32 = 7;
+/// Corner blocks inside that metadata map: `[{1: device, 2: percent}]`, only
+/// devices with a nonzero value. Releases that know keys 1–4 keep this key when
+/// they edit the layout, so it survives a mixed-version group.
+pub const CORNER_BLOCK_KEY: u32 = 5;
+/// The group's crossing resistance inside that metadata map: 1 medium, 2 high.
+/// Off is not written. Retained by released editors like the corner blocks.
+pub const CROSSING_RESISTANCE_KEY: u32 = 6;
+
+type DeviceOrder = (String, Vec<u8>);
+
+fn metadata_corner_blocks(metadata: &RawMap) -> Result<BTreeMap<DeviceOrder, u32>> {
+    let Some(value) = metadata.get(&CORNER_BLOCK_KEY) else {
+        return Ok(BTreeMap::new());
+    };
+    super::schema::List::<RawMap, 256>::read(value)?
+        .0
+        .iter()
+        .map(|entry| {
+            let device = super::schema::required::<dto::DeviceId>(entry, 1)?;
+            Ok((device.ordering_key()?, super::schema::required::<u32>(entry, 2)?))
+        })
+        .collect()
+}
 
 fn metadata_devices(metadata: &RawMap, key: u32) -> Result<BTreeSet<(String, Vec<u8>)>> {
     Ok(metadata
@@ -114,7 +141,6 @@ fn metadata_screens(metadata: &RawMap, key: u32) -> Result<BTreeSet<ScreenKey>> 
 
 /// Expand register metadata only for the new runtime's local layout projection.
 pub fn register_value(register: &dto::Register) -> Result<dto::LayoutValue> {
-    use super::schema::WireValue;
     let mut raw = register.value()?;
     let metadata = register.layout_visibility()?.unwrap_or_default();
     // Key 1 is the original 102 envelope shape. Keys 3 and 4 make explicit
@@ -132,10 +158,14 @@ pub fn register_value(register: &dto::Register) -> Result<dto::LayoutValue> {
     } else {
         hidden_screens.clone()
     };
+    let corner_blocks = metadata_corner_blocks(&metadata)?;
     let mut groups = dto::LayoutValue::from_raw(raw.clone())?.devices()?.0;
     for group in &mut groups {
         let mut fields = group.raw().clone();
         let device = group.device()?.ordering_key()?;
+        if let Some(percent) = corner_blocks.get(&device) {
+            fields.insert(6, percent.write());
+        }
         let device_known = known_devices.contains(&device) || fields.contains_key(&5);
         if device_known {
             fields.insert(5, hidden_devices.contains(&device).write());
@@ -161,11 +191,18 @@ pub fn register_value(register: &dto::Register) -> Result<dto::LayoutValue> {
         *group = dto::DevicePlacement::from_raw(fields)?;
     }
     raw.insert(1, super::RawValue::Array(groups.iter().map(WireValue::write).collect()));
+    // Anything but a number is off; it must not cost the rest of the layout.
+    if let Some(level) = metadata
+        .get(&CROSSING_RESISTANCE_KEY)
+        .and_then(|value| u32::read(value).ok())
+    {
+        raw.insert(5, level.write());
+    }
     dto::LayoutValue::from_raw(raw)
 }
 
 /// Edit the projected layout, then store baseline executable geometry and its
-/// visibility metadata atomically in one retaining register. Unknown envelope,
+/// key-7 metadata atomically in one retaining register. Unknown envelope,
 /// metadata, identity and geometry fields survive. The original digest is always
 /// verified before editing; normalization advances the version like any edit.
 pub fn edit_register(
@@ -174,7 +211,6 @@ pub fn edit_register(
     writer: dto::DeviceId,
     patch: impl FnOnce(&mut RawMap) -> Result<()>,
 ) -> Result<dto::Register> {
-    use super::schema::WireValue;
     super::retained::verify_register(current)?;
     if &current.version()? != expected {
         return Err(ErrorCode::StateConflict.into());
@@ -183,12 +219,19 @@ pub fn edit_register(
     let mut projected = register_value(current)?.into_raw();
     patch(&mut projected)?;
     let layout = dto::LayoutValue::from_raw(projected.clone())?;
+    let crossing_resistance = layout.crossing_resistance()?;
+    projected.remove(&5);
     let mut hidden_devices = Vec::new();
     let mut known_devices = Vec::new();
     let mut hidden_screens = Vec::new();
     let mut known_screens = Vec::new();
+    let mut corner_blocks = Vec::new();
     let mut groups = Vec::new();
     for group in layout.devices()?.0 {
+        let percent = group.corner_block()?;
+        if percent > 0 {
+            corner_blocks.push((group.device()?, percent));
+        }
         if group.raw().contains_key(&5) {
             let device = group.device()?;
             known_devices.push(device.clone());
@@ -198,6 +241,7 @@ pub fn edit_register(
         }
         let mut fields = group.into_raw();
         fields.remove(&5);
+        fields.remove(&6);
         let screens = dto::DevicePlacement::from_raw(fields.clone())?.screens()?.0;
         let mut clean_screens = Vec::new();
         for screen in screens {
@@ -221,7 +265,13 @@ pub fn edit_register(
         Ok(())
     })?;
     let mut raw = edited.into_raw();
-    if !known_devices.is_empty() || !known_screens.is_empty() || current.layout_visibility()?.is_some() {
+    if !known_devices.is_empty()
+        || !known_screens.is_empty()
+        || !corner_blocks.is_empty()
+        || crossing_resistance > 0
+        || current.layout_visibility()?.is_some()
+    {
+        corner_blocks.sort_by_key(|(id, _)| id.ordering_key().expect("validated device identity"));
         hidden_devices.sort_by_key(|id| id.ordering_key().expect("validated device identity"));
         known_devices.sort_by_key(|id| id.ordering_key().expect("validated device identity"));
         hidden_screens.sort_by_key(|id| {
@@ -257,6 +307,24 @@ pub fn edit_register(
             4,
             super::RawValue::Array(known_screens.iter().map(WireValue::write).collect()),
         );
+        if corner_blocks.is_empty() {
+            metadata.remove(&CORNER_BLOCK_KEY);
+        } else {
+            metadata.insert(
+                CORNER_BLOCK_KEY,
+                super::RawValue::Array(
+                    corner_blocks
+                        .iter()
+                        .map(|(id, percent)| super::RawValue::Map([(1, id.write()), (2, percent.write())].into()))
+                        .collect(),
+                ),
+            );
+        }
+        if crossing_resistance == 0 {
+            metadata.remove(&CROSSING_RESISTANCE_KEY);
+        } else {
+            metadata.insert(CROSSING_RESISTANCE_KEY, crossing_resistance.write());
+        }
         raw.insert(VISIBILITY_KEY, super::RawValue::Map(metadata));
     }
     raw.insert(6, super::retained::register_digest(&raw)?.write());

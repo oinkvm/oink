@@ -265,6 +265,22 @@ static DWORD verifyPassword(const Config &c, const wchar_t *password) {
   }
   return GetLastError();
 }
+// The client treats a zero reply as a completed save. Only verification
+// errors can mean a bad password; the persistence helpers return booleans
+// and do not preserve GetLastError across cleanup.
+template <typename Persist>
+static constexpr DWORD storeAfterVerification(DWORD verification,
+                                               Persist persist) {
+  if (verification != ERROR_SUCCESS)
+    return verification;
+  return persist() ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
+}
+static_assert(storeAfterVerification(ERROR_LOGON_FAILURE, [] { return true; }) ==
+              ERROR_LOGON_FAILURE);
+static_assert(storeAfterVerification(ERROR_SUCCESS, [] { return false; }) ==
+              ERROR_WRITE_FAULT);
+static_assert(storeAfterVerification(ERROR_SUCCESS, [] { return true; }) ==
+              ERROR_SUCCESS);
 static bool acquire(const Config &c, Reply &reply) {
   Handle h(CreateFileW(file(c, L".dpapi").c_str(), GENERIC_READ | READ_CONTROL,
                        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -388,16 +404,17 @@ static void handle(Request &q, Reply &r, HANDLE pipe, DWORD id) {
     // LOGON32_LOGON_NETWORK validates the existing local account without
     // creating an interactive session. Do this before revoking or writing the
     // existing vault so a rejected replacement leaves it untouched.
-    r.error = verifyPassword(c, q.password);
-    if (r.error == ERROR_SUCCESS) {
+    const DWORD verification = verifyPassword(c, q.password);
+    r.error = storeAfterVerification(verification, [&] {
       // Revoke before the first write, including partial/failed saves: an old
       // provider must never acquire the replacement password under its old op.
       operation.reset();
-      if (save(c, q.password) && persistResult(c, UnlockOperation::Idle) &&
-          remove(file(c, L".blocked")) && persistFailure(c, FailureNone)) {
-        r.error = 0;
-      }
-    }
+      // Publish Idle last: a later status query also clears the agent's
+      // local failure notice when it observes Idle.
+      return save(c, q.password) && remove(file(c, L".blocked")) &&
+             persistFailure(c, FailureNone) &&
+             persistResult(c, UnlockOperation::Idle);
+    });
   } else if (q.op == Disable && backend) {
     operation.reset();
     if (eraseAccount(c))

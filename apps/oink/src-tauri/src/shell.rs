@@ -1,25 +1,34 @@
 //! One UI event loop owns every product WebView and its activation policy.
 use std::sync::Mutex;
 
-use oink_agent::backend::PanelAnchor;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
-use crate::shell_policy::{Activation, OpenTrigger, PANEL_HEIGHT, PANEL_WIDTH, View, panel_bounds};
+use crate::shell_policy::{Activation, OpenTrigger, View};
 
 #[derive(Default)]
 pub struct Shell {
-    anchor: Mutex<Option<PanelAnchor>>,
     #[cfg(target_os = "macos")]
     pub(crate) paint: Mutex<crate::window_paint::PaintGate>,
     creation: crate::creation_queue::CreationQueue<WindowRequest>,
     window_ready: Mutex<crate::shell_policy::WindowReadyGate>,
-    activation: Mutex<std::collections::HashMap<String, Activation>>,
     #[cfg(target_os = "macos")]
     idle_exit: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
+#[derive(serde::Deserialize)]
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) struct TitleTouchLayout {
+    pub width: f64,
+    pub top: f64,
+    pub bottom: f64,
+    pub blocked: Vec<[f64; 2]>,
+}
+
 #[tauri::command]
-pub async fn shell_titlebar_center(window: tauri::WebviewWindow) -> Result<Option<f64>, String> {
+pub async fn shell_titlebar_center(
+    window: tauri::WebviewWindow,
+    touch: Option<TitleTouchLayout>,
+) -> Result<Option<f64>, String> {
     #[cfg(target_os = "macos")]
     {
         if window.label() != "main" {
@@ -31,9 +40,10 @@ pub async fn shell_titlebar_center(window: tauri::WebviewWindow) -> Result<Optio
                 // SAFETY: with_webview runs on AppKit's main thread and lends the
                 // live WKWebView, which inherits NSView, for this callback only.
                 let view = unsafe { &*webview.inner().cast::<objc2_app_kit::NSView>() };
-                let center = view
-                    .window()
-                    .and_then(|native| crate::main_window_macos::traffic_light_center(&native, view));
+                let center = view.window().and_then(|native| {
+                    crate::main_window_macos::touch::layout(&native, touch);
+                    crate::main_window_macos::traffic_light_center(&native, view)
+                });
                 let _ = send.send(center);
             })
             .map_err(|error| error.to_string())?;
@@ -41,19 +51,16 @@ pub async fn shell_titlebar_center(window: tauri::WebviewWindow) -> Result<Optio
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = window;
+        let _ = (window, touch);
         Ok(None)
     }
 }
 
-enum WindowRequest {
-    Normal(
-        View,
-        Activation,
-        Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
-    ),
-    Panel(PanelAnchor),
-}
+struct WindowRequest(
+    View,
+    Activation,
+    Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+);
 
 fn enqueue(app: &AppHandle, request: WindowRequest) {
     if !app.state::<Shell>().creation.submit(request) {
@@ -62,10 +69,8 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         handle.state::<Shell>().creation.drain(|mut request| {
-            let (view, reply) = match &mut request {
-                WindowRequest::Normal(view, _, reply) => (*view, reply.take()),
-                WindowRequest::Panel(_) => (View::Panel, None),
-            };
+            let view = request.0;
+            let reply = request.2.take();
             #[cfg(windows)]
             let result = execute_request(&handle, request);
             #[cfg(target_os = "macos")]
@@ -85,60 +90,62 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
 }
 
 fn execute_request(app: &AppHandle, request: WindowRequest) -> tauri::Result<()> {
-    match request {
-        WindowRequest::Normal(view, activation, _) => {
-            app.state::<Shell>()
-                .activation
-                .lock()
-                .unwrap()
-                .insert(view.label().into(), activation);
-            on_ui(app, {
-                let app = app.clone();
-                move || {
-                    if activation == Activation::User {
-                        close_panel_on_main(&app);
-                    }
-                    Ok(())
-                }
-            })?;
-            let result = create_normal(app, view);
-            if result.is_err() {
-                let app = app.clone();
-                let _ = on_ui(&app.clone(), move || {
-                    sync_activation(&app);
-                    Ok(())
-                });
-            }
-            result
+    let WindowRequest(view, activation, _) = request;
+    #[cfg(windows)]
+    {
+        // Do not construct a new main window while quitting or handing it
+        // to the installer. Recheck on the UI thread at reveal time too.
+        if view == View::Main
+            && let Some(backend) = app.try_state::<crate::app::Backend>()
+            && !backend.allows_main(false)
+            && app.get_webview_window(view.label()).is_none()
+        {
+            return Ok(());
         }
-        WindowRequest::Panel(anchor) => create_or_close_panel(app, anchor),
+        app.state::<Shell>()
+            .window_ready
+            .lock()
+            .unwrap()
+            .request_activation(view, activation);
     }
+    #[cfg(not(windows))]
+    let _ = activation;
+    let result = create_normal(app, view);
+    if result.is_err() {
+        #[cfg(windows)]
+        app.state::<Shell>()
+            .window_ready
+            .lock()
+            .unwrap()
+            .take_activation(view.label());
+        let app = app.clone();
+        let _ = on_ui(&app.clone(), move || {
+            sync_activation(&app);
+            Ok(())
+        });
+    }
+    result
 }
 
 /// UI callbacks must only enqueue. WebView2's native creation pump can reenter
 /// IPC/tray/window callbacks while Wry owns its WebContext mutex. One worker
-/// drains all normal and panel requests, with no gate held across construction.
+/// drains all window requests, with no gate held across construction.
 /// AppKit constructors are dispatched to its main thread by that worker; the
 /// reentrant UI thread never waits for the worker or starts another constructor.
 pub fn open_normal(app: &AppHandle, view: View) {
-    debug_assert!(view.normal());
     open_with_activation(app, view, OpenTrigger::Launch.activation());
 }
 
 pub fn open_with_activation(app: &AppHandle, view: View, activation: Activation) {
-    enqueue(app, WindowRequest::Normal(view, activation, None));
+    enqueue(app, WindowRequest(view, activation, None));
 }
 
 #[tauri::command]
 pub async fn shell_open(app: AppHandle, view: View) -> Result<(), String> {
-    if !view.normal() {
-        // Only a status-item/tray click supplies a trustworthy monitor anchor.
-        return Ok(());
-    }
     let (send, receive) = tokio::sync::oneshot::channel();
     enqueue(
         &app,
-        WindowRequest::Normal(view, OpenTrigger::WindowAction.activation(), Some(send)),
+        WindowRequest(view, OpenTrigger::WindowAction.activation(), Some(send)),
     );
     receive.await.map_err(|error| {
         tracing::error!(view = view.label(), %error, "window creation worker ended without a result");
@@ -150,122 +157,10 @@ pub async fn shell_open(app: AppHandle, view: View) -> Result<(), String> {
 pub fn shell_close(app: AppHandle, window: tauri::WebviewWindow) {
     let label = window.label().to_owned();
     crate::app::on_main(&app, move |app| {
-        if label == "panel" {
-            close_panel_on_main(app);
-        } else if let Some(window) = app.get_webview_window(&label) {
+        if let Some(window) = app.get_webview_window(&label) {
             let _ = window.destroy();
         }
     });
-}
-
-#[tauri::command]
-pub fn shell_resize_panel(app: AppHandle, window: tauri::WebviewWindow, width: f64, height: f64) {
-    if window.label() != "panel" || !(240.0..=800.0).contains(&width) || !(100.0..=1000.0).contains(&height) {
-        return;
-    }
-    crate::app::on_main(&app, move |app| {
-        let Some(anchor) = *app.state::<Shell>().anchor.lock().unwrap() else {
-            return;
-        };
-        let Some(rect) = panel_bounds(anchor, width, height) else {
-            return;
-        };
-        #[cfg(target_os = "macos")]
-        crate::panel_macos::resize(&window, rect);
-        #[cfg(windows)]
-        if let Some(panel) = app.get_webview_window("panel") {
-            let _ = panel.set_size(tauri::PhysicalSize::new(rect.width, rect.height));
-            let _ = panel.set_position(tauri::PhysicalPosition::new(rect.x, rect.y));
-        }
-    });
-}
-
-#[tauri::command]
-pub fn shell_show_panel(app: AppHandle, window: tauri::WebviewWindow) {
-    if window.label() != "panel" {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    crate::app::on_main(&app, move |_| crate::panel_macos::show(&window));
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
-}
-
-pub fn toggle_panel(app: &AppHandle, anchor: PanelAnchor) {
-    enqueue(app, WindowRequest::Panel(anchor));
-}
-
-fn create_or_close_panel(app: &AppHandle, anchor: PanelAnchor) -> tauri::Result<()> {
-    if app.get_webview_window("panel").is_some() {
-        return on_ui(app, {
-            let app = app.clone();
-            move || {
-                close_panel_on_main(&app);
-                Ok(())
-            }
-        });
-    }
-    let Some(rect) = panel_bounds(anchor, PANEL_WIDTH, PANEL_HEIGHT) else {
-        return Ok(());
-    };
-    *app.state::<Shell>().anchor.lock().unwrap() = Some(anchor);
-    let builder = builder(app, View::Panel)
-        .inner_size(PANEL_WIDTH, PANEL_HEIGHT)
-        .decorations(false)
-        .resizable(false)
-        .skip_taskbar(true)
-        .visible(false)
-        .focused(false);
-    #[cfg(windows)]
-    let builder = builder.always_on_top(true);
-    // Tauri/Wry clears both native and WebView backings. The macOS panel paints
-    // while invisible and is destroyed on close, so no hidden view keeps running.
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .transparent(true)
-        .background_color(tauri::window::Color(0, 0, 0, 0))
-        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
-        .shadow(false);
-    let result = builder.build().and_then(|window| {
-        let handle = app.clone();
-        on_ui(app, move || {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = window;
-                crate::panel_macos::prepare(&handle, rect, anchor)
-            }
-            #[cfg(windows)]
-            {
-                let _ = handle;
-                crate::cursor_dispatch_windows::prepare(&window)?;
-                window.set_position(tauri::PhysicalPosition::new(rect.x, rect.y))?;
-                window.set_size(tauri::PhysicalSize::new(rect.width, rect.height))?;
-                show_windows(&window, OpenTrigger::Tray.activation())
-            }
-        })
-    });
-    if result.is_err() {
-        let handle = app.clone();
-        let _ = on_ui(app, move || {
-            close_panel_on_main(&handle);
-            Ok(())
-        });
-    }
-    result
-}
-
-pub fn close_panel(app: &AppHandle) {
-    crate::app::on_main(app, close_panel_on_main);
-}
-
-fn close_panel_on_main(app: &AppHandle) {
-    #[cfg(target_os = "macos")]
-    crate::panel_macos::close();
-    if let Some(panel) = app.get_webview_window("panel") {
-        let _ = panel.destroy();
-    }
-    *app.state::<Shell>().anchor.lock().unwrap() = None;
-    crate::live_views::closed(app, "panel");
 }
 
 fn builder(app: &AppHandle, view: View) -> WebviewWindowBuilder<'_, tauri::Wry, AppHandle> {
@@ -275,14 +170,27 @@ fn builder(app: &AppHandle, view: View) -> WebviewWindowBuilder<'_, tauri::Wry, 
         .title("Oink")
         .initialization_script(crate::app::ERROR_REPORTER)
         .initialization_script(crate::system_locale::initialization_script());
+    #[cfg(target_os = "macos")]
+    let builder = if view == View::Main && objc2::available!(macos = 27.0) {
+        builder.initialization_script("window.__OINK_TITLE_TOUCH__ = true;")
+    } else {
+        builder
+    };
     #[cfg(windows)]
-    let builder = builder.data_directory(oink_foundation::paths::data_dir().join("WebView2"));
+    let builder = {
+        let builder = builder.data_directory(oink_foundation::paths::data_dir().join("WebView2"));
+        if view == View::Main && !app.state::<crate::app::Backend>().startup.ready() {
+            builder.initialization_script(crate::system_locale::startup_language_script())
+        } else {
+            builder
+        }
+    };
     builder
 }
 
 #[tauri::command]
 pub fn shell_ready(app: AppHandle, window: tauri::WebviewWindow, generation: u32) {
-    if !View::from_label(window.label()).is_some_and(View::normal) {
+    if View::from_label(window.label()).is_none() {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -312,7 +220,6 @@ pub fn shell_start_title_drag(window: tauri::WebviewWindow) -> Result<(), String
 }
 
 fn create_normal(app: &AppHandle, view: View) -> tauri::Result<()> {
-    debug_assert!(view.normal());
     #[cfg(target_os = "macos")]
     {
         crate::app_icon::dock(app, true);
@@ -327,7 +234,6 @@ fn create_normal(app: &AppHandle, view: View) -> tauri::Result<()> {
             View::Main => (1040.0, 680.0),
             View::About => (360.0, 500.0),
             View::Quit => (480.0, 320.0),
-            View::Panel => unreachable!(),
         };
         // The transparent gutter contains only the web silhouette's shadow.
         // Keep the actual product content at its original size/minimum.
@@ -477,89 +383,52 @@ fn show_normal(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<
     crate::window_paint_macos::show(app, window)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn show_normal(_app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    // Startup, retained ShowWindow and LaunchServices Reopen can request the
-    // same view. Restore only when needed; an already focused window needs no
-    // further activation (and no second initial reveal).
-    if window.is_visible()? && window.is_focused()? {
+#[cfg(windows)]
+fn show_normal(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let activation = app
+        .state::<Shell>()
+        .window_ready
+        .lock()
+        .unwrap()
+        .take_activation(window.label());
+    let visible = window.is_visible()?;
+    if window.label() == View::Main.label()
+        && let Some(backend) = app.try_state::<crate::app::Backend>()
+        && !backend.allows_main(visible)
+    {
         return Ok(());
     }
-    #[cfg(windows)]
-    crate::app_icon::prepare_window(_app, window);
-    #[cfg(not(windows))]
-    window.unminimize()?;
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: the requesting NSWindow is live on AppKit's main thread.
-        let native = unsafe { &*window.ns_window()?.cast::<objc2_app_kit::NSWindow>() };
-        native.setIgnoresMouseEvents(false);
-        native.setAlphaValue(1.0);
-    }
-    #[cfg(windows)]
-    {
-        let activation = _app
-            .state::<Shell>()
-            .activation
-            .lock()
-            .unwrap()
-            .get(window.label())
-            .copied()
-            .unwrap_or(Activation::Background);
-        show_windows(window, activation)?;
-    }
-    #[cfg(not(windows))]
-    window.show()?;
-    #[cfg(target_os = "macos")]
-    {
-        // AppKit activation and all native preparation stay on its main thread.
-        let mtm = objc2::MainThreadMarker::new().expect("normal window on main thread");
-        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
-    }
-    #[cfg(not(windows))]
-    focus_window(window)?;
-    tracing::info!(view = window.label(), "ready product window shown");
-    crate::live_views::refresh(_app);
-    Ok(())
-}
-
-#[cfg(windows)]
-fn show_windows(window: &tauri::WebviewWindow, activation: Activation) -> tauri::Result<()> {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow,
+    };
+    let minimized = window.is_minimized()?;
     let hwnd = windows::Win32::Foundation::HWND(window.hwnd()?.0);
-    // Tao show/unminimize may activate before our policy runs. Reveal/restore
-    // without activation first, then use only SetForegroundWindow for explicit
-    // user actions. Never use Tao's Alt-injection fallback or AttachThreadInput.
-    // Windows 10/11 documented API; interactive verification is still pending.
+    // SAFETY: compare the current foreground handle without dereferencing it.
+    if visible && !minimized && unsafe { GetForegroundWindow() } == hwnd {
+        return Ok(());
+    }
+    crate::app_icon::prepare_window(app, window);
+    // A covered window needs only activation. Showing it again could reset
+    // its maximized placement. Restore an iconic window on explicit opens.
     // SAFETY: the live product HWND belongs to this UI thread.
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
-    if activation == Activation::User {
-        focus_window(window)?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    #[cfg(windows)]
-    {
-        // Tao's set_focus falls back to injecting Alt down/up when Windows
-        // refuses foreground activation. Input sharing can forward those keys
-        // to another device. Respect the foreground policy without synthesizing
-        // input; a visible window remains available from the taskbar if denied.
-        let hwnd = windows::Win32::Foundation::HWND(window.hwnd()?.0);
-        // SAFETY: this is the live product HWND on its owning UI thread.
-        unsafe {
-            if !windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd).as_bool() {
-                tracing::warn!(view = window.label(), "Windows declined foreground activation");
-            }
+        if !visible || minimized {
+            let command = if minimized && activation == Activation::User {
+                SW_RESTORE
+            } else {
+                SW_SHOWNOACTIVATE
+            };
+            let _ = ShowWindow(hwnd, command);
         }
-        Ok(())
+        // Tao's set_focus falls back to injecting Alt when Windows refuses
+        // activation. Never synthesize input or bypass foreground policy.
+        if activation == Activation::User && !SetForegroundWindow(hwnd).as_bool() {
+            tracing::warn!(view = window.label(), "Windows declined foreground activation");
+        }
     }
-    #[cfg(not(windows))]
-    window.set_focus()
+    tracing::info!(view = window.label(), "ready product window shown");
+    crate::live_views::refresh(app);
+    Ok(())
 }
 
 pub fn sync_activation(app: &AppHandle) {
@@ -568,7 +437,7 @@ pub fn sync_activation(app: &AppHandle) {
         let normal = app
             .webview_windows()
             .keys()
-            .any(|label| View::from_label(label).is_some_and(View::normal));
+            .any(|label| View::from_label(label).is_some());
         let policy = if normal {
             tauri::ActivationPolicy::Regular
         } else {
@@ -603,32 +472,10 @@ pub fn sync_activation(app: &AppHandle) {
 
 pub fn shutdown(app: &AppHandle) {
     app.state::<crate::app::Backend>().control.lock().unwrap().take();
-    close_panel_on_main(app);
     if let Some(remote) = &app.state::<crate::app::Backend>().remote {
         remote.stop_following();
     }
     crate::app::shutdown_capture(app);
-}
-
-#[cfg(windows)]
-pub fn panel_lost_focus(app: &AppHandle) {
-    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-    let mut point = POINT::default();
-    // SAFETY: GetCursorPos writes one POINT and never changes pointer position.
-    let at_status = unsafe { GetCursorPos(&mut point) }.is_ok()
-        && app.state::<Shell>().anchor.lock().unwrap().is_some_and(|a| {
-            point.x as f64 >= a.rect.x
-                && (point.x as f64) < a.rect.x + a.rect.width
-                && point.y as f64 >= a.rect.y
-                && (point.y as f64) < a.rect.y + a.rect.height
-        });
-    if !at_status {
-        close_panel(app);
-    }
-}
-
-pub fn panel_visible(app: &AppHandle) -> bool {
-    app.state::<Shell>().anchor.lock().unwrap().is_some() && app.get_webview_window("panel").is_some()
 }
 
 pub fn window_destroyed(app: &AppHandle, label: &str) {
@@ -638,11 +485,6 @@ pub fn window_destroyed(app: &AppHandle, label: &str) {
     #[cfg(target_os = "macos")]
     if label == "main" {
         crate::main_window_macos::closed();
-    }
-    if label == "panel" {
-        #[cfg(target_os = "macos")]
-        crate::panel_macos::close();
-        *app.state::<Shell>().anchor.lock().unwrap() = None;
     }
     sync_activation(app);
 }

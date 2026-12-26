@@ -2,7 +2,7 @@
 use super::{model::*, types::*};
 use crate::api::DeviceKey;
 use oink_foundation::{Point, Rect};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
 pub(super) struct MergeContext<'a> {
@@ -10,6 +10,7 @@ pub(super) struct MergeContext<'a> {
     pub target_members: &'a BTreeSet<DeviceKey>,
     pub current_members: &'a BTreeSet<DeviceKey>,
     pub live: &'a ArrangementSnapshot,
+    pub projected_origins: &'a BTreeMap<DeviceKey, Point>,
 }
 fn scoped(p: &Profile, members: &BTreeSet<DeviceKey>) -> Profile {
     let mut p = p.clone();
@@ -17,6 +18,7 @@ fn scoped(p: &Profile, members: &BTreeSet<DeviceKey>) -> Profile {
     p.content.native.retain(|v| members.contains(&v.device));
     p.content.disabled.retain(|v| members.contains(&v.screen.device));
     p.content.screen_shared.retain(|v| members.contains(&v.device));
+    p.content.corner_blocks.retain(|v| members.contains(&v.device));
     p.match_state.online_devices.clear();
     p.match_state.connected_screens.retain(|d, _| members.contains(d));
     if let Some(t) = &mut p.saved_topology {
@@ -35,6 +37,7 @@ fn supplement(p: &mut Profile, fallback: &ArrangementSnapshot, members: &BTreeSe
                 device: incoming.device,
                 shared: screen_shared(fallback, incoming.device),
             });
+            set_corner_block(&mut p.content, incoming.device, corner_block(fallback, incoming.device));
         } else if let (Some(n), Some(other)) = (
             p.content.native.iter_mut().find(|n| n.device == incoming.device),
             fallback.native.iter().find(|n| n.device == incoming.device),
@@ -136,6 +139,7 @@ fn append(p: &mut Profile, template: &Profile) -> Result<bool> {
     p.content.native.extend(incoming.content.native);
     p.content.disabled.extend(incoming.content.disabled);
     p.content.screen_shared.extend(incoming.content.screen_shared);
+    p.content.corner_blocks.extend(incoming.content.corner_blocks);
     p.match_state
         .connected_screens
         .extend(incoming.match_state.connected_screens);
@@ -151,6 +155,43 @@ fn append(p: &mut Profile, template: &Profile) -> Result<bool> {
     validate_snapshot(&p.content)?;
     Ok(true)
 }
+// Use the original saved offsets, before append's independent rightward
+// translation. A placement supplemented from live facts is already in the
+// merged frame and must not receive that translation a second time.
+fn align_cluster(
+    selected: &mut Profile,
+    catalog: &Catalog,
+    members: &BTreeSet<DeviceKey>,
+    origins: &BTreeMap<DeviceKey, Point>,
+) {
+    let original = catalog
+        .profiles
+        .iter()
+        .find(|p| p.id == selected.id)
+        .unwrap_or_else(|| catalog.active());
+    let saved = &original.content.placements;
+    // The first common device in canonical order anchors the whole cluster.
+    let shift = saved.iter().filter(|p| members.contains(&p.device)).find_map(|p| {
+        origins
+            .get(&p.device)
+            .map(|v| Point::new(v.x - p.origin.x, v.y - p.origin.y))
+    });
+    for p in selected
+        .content
+        .placements
+        .iter_mut()
+        .filter(|p| members.contains(&p.device))
+    {
+        if let Some(delta) = shift
+            && let Some(old) = saved.iter().find(|v| v.device == p.device)
+        {
+            p.origin = Point::new(old.origin.x + delta.x, old.origin.y + delta.y);
+        } else if let Some(origin) = origins.get(&p.device) {
+            p.origin = *origin;
+        }
+    }
+}
+
 impl Catalog {
     pub(super) fn merge_group_with_context(
         &self,
@@ -246,6 +287,21 @@ impl Catalog {
             appends.push(target_active);
         }
         next.finish_union(survivor.as_deref(), &dropped, &source.active_profile_id);
+        // Only the selected desk receives subsequent manual deltas in the
+        // merged coordinate system. Leave other desks in their own frames.
+        if !ctx.projected_origins.is_empty() {
+            let active = next
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == next.active_profile_id)
+                .expect("selection resolved by finish_union");
+            let before = active.content.placements.clone();
+            align_cluster(active, source, ctx.source_members, ctx.projected_origins);
+            align_cluster(active, self, ctx.target_members, ctx.projected_origins);
+            if active.content.placements != before {
+                active.content_revision = next.version.clone();
+            }
+        }
         next.completed_joins.insert(
             id.into(),
             CompletedJoin {

@@ -368,6 +368,63 @@ pub(super) struct Reader {
     body: Vec<u8>,
     length: Option<usize>,
 }
+#[derive(Debug, PartialEq, Eq)]
+enum PrefixRead {
+    Complete,
+    Pending,
+    Eof,
+}
+
+// Read no more than this header. In particular, a coalesced payload must
+// remain in Quinn until the receiver has admitted the frame.
+fn read_prefix(
+    prefix: &mut Vec<u8>,
+    end: usize,
+    mut read: impl FnMut(&mut [u8]) -> Poll<Result<usize, quinn::ReadError>>,
+) -> Result<PrefixRead, StreamClosed> {
+    while prefix.len() < end {
+        let offset = prefix.len();
+        prefix.resize(end, 0);
+        match read(&mut prefix[offset..]) {
+            Poll::Ready(Ok(0)) if offset == 0 => {
+                prefix.clear();
+                return Ok(PrefixRead::Eof);
+            }
+            Poll::Ready(Ok(0)) => return Err(StreamClosed::Peer(StreamCode::Invalid)),
+            Poll::Ready(Ok(n)) => prefix.truncate(offset + n),
+            Poll::Ready(Err(e)) => return Err(read_error(e)),
+            Poll::Pending => {
+                prefix.truncate(offset);
+                return Ok(PrefixRead::Pending);
+            }
+        }
+    }
+    Ok(PrefixRead::Complete)
+}
+
+fn read_stream_header(
+    prefix: &mut Vec<u8>,
+    mut read: impl FnMut(&mut [u8]) -> Poll<Result<usize, quinn::ReadError>>,
+) -> Result<Option<frame::StreamHeader>, StreamClosed> {
+    let invalid = StreamClosed::Peer(StreamCode::Invalid);
+    match read_prefix(prefix, frame::STREAM_PREFIX, &mut read)? {
+        PrefixRead::Pending => return Ok(None),
+        PrefixRead::Eof => return Err(invalid),
+        PrefixRead::Complete => {}
+    }
+    let len = frame::StreamHeader::declared_len(prefix)
+        .map_err(|_| invalid)?
+        .ok_or(invalid)?;
+    if read_prefix(prefix, len, read)? == PrefixRead::Pending {
+        return Ok(None);
+    }
+    let (header, _) = frame::StreamHeader::parse(prefix)
+        .map_err(|_| invalid)?
+        .ok_or(invalid)?;
+    prefix.clear();
+    Ok(Some(header))
+}
+
 impl Reader {
     pub fn new(uid: usize, stream: quinn::RecvStream) -> Self {
         Self {
@@ -423,48 +480,36 @@ impl Reader {
             return Ok(Delivery::Pending);
         }
         // Finish the bounded header before reading any payload.
-        while self.header.is_none() {
-            let mut byte = [0];
-            match self.stream.poll_read(cx, &mut byte) {
-                Poll::Ready(Ok(0)) => return Err(StreamClosed::Peer(StreamCode::Invalid)),
-                Poll::Ready(Ok(_)) => self.prefix.push(byte[0]),
-                Poll::Ready(Err(e)) => return Err(read_error(e)),
-                Poll::Pending => return Ok(Delivery::Pending),
-            }
-            if let Some((header, _)) =
-                frame::StreamHeader::parse(&self.prefix).map_err(|_| StreamClosed::Peer(StreamCode::Invalid))?
-            {
-                self.prefix.clear();
-                return Ok(Delivery::Header(header));
-            }
-        }
-        let header = self.header.expect("header");
+        let Some(header) = self.header else {
+            return Ok(
+                match read_stream_header(&mut self.prefix, |buf| self.stream.poll_read(cx, buf))? {
+                    Some(header) => Delivery::Header(header),
+                    None => Delivery::Pending,
+                },
+            );
+        };
         if header.tag.kind.is_business() && self.queue.is_none() {
             self.check_reset(cx)?;
             return Ok(Delivery::Pending);
         }
-        while self.length.is_none() {
-            let mut byte = [0];
-            match self.stream.poll_read(cx, &mut byte) {
-                Poll::Ready(Ok(0)) => {
-                    if !self.prefix.is_empty() {
-                        return Err(StreamClosed::Peer(StreamCode::Invalid));
-                    }
+        if self.length.is_none() {
+            match read_prefix(&mut self.prefix, frame::FRAME_HEADER, |buf| {
+                self.stream.poll_read(cx, buf)
+            })? {
+                PrefixRead::Pending => return Ok(Delivery::Pending),
+                PrefixRead::Eof => {
                     self.finished = true;
                     return Ok(Delivery::Finished);
                 }
-                Poll::Ready(Ok(_)) => self.prefix.push(byte[0]),
-                Poll::Ready(Err(e)) => return Err(read_error(e)),
-                Poll::Pending => return Ok(Delivery::Pending),
+                PrefixRead::Complete => {}
             }
-            if let Some(frame) = frame::FrameHeader::parse(&self.prefix, header.tag.kind.max_message())
+            let frame = frame::FrameHeader::parse(&self.prefix, header.tag.kind.max_message())
                 .map_err(|_| StreamClosed::Peer(StreamCode::Invalid))?
-            {
-                admit(header, frame)?;
-                self.length = Some(frame.total_length());
-                self.body.extend_from_slice(&self.prefix);
-                self.prefix.clear();
-            }
+                .ok_or(StreamClosed::Peer(StreamCode::Invalid))?;
+            admit(header, frame)?;
+            self.length = Some(frame.total_length());
+            self.body.extend_from_slice(&self.prefix);
+            self.prefix.clear();
         }
         let length = self.length.expect("length");
         if let Some(q) = &self.queue
@@ -497,6 +542,107 @@ impl Reader {
             Ok(Delivery::Progress)
         } else {
             Ok(Delivery::Message(bytes))
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    fn fixture(text: &str) -> Vec<u8> {
+        let text = text.trim();
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn chunk(input: &mut &[u8], buf: &mut [u8]) -> Poll<Result<usize, quinn::ReadError>> {
+        if input.is_empty() {
+            return Poll::Pending;
+        }
+        let n = input.len().min(buf.len());
+        buf[..n].copy_from_slice(&input[..n]);
+        *input = &input[n..];
+        Poll::Ready(Ok(n))
+    }
+
+    #[test]
+    fn stream_snapshot_stops_before_the_first_frame_at_every_split() {
+        let bytes = fixture(include_str!("../../../oink-protocol/tests/fixtures/v1/stream.hex"));
+        let mut joined = bytes.clone();
+        joined.extend(fixture(include_str!(
+            "../../../oink-protocol/tests/fixtures/v1/0101.hex"
+        )));
+        for split in 0..=bytes.len() {
+            let mut prefix = Vec::new();
+            let mut first = &joined[..split];
+            let mut second = &joined[split..];
+            let mut reads = 0;
+            let header = read_stream_header(&mut prefix, |buf| {
+                reads += 1;
+                chunk(&mut first, buf)
+            })
+            .unwrap();
+            assert!(first.is_empty());
+            let header = if split == bytes.len() {
+                assert_eq!(reads, 2);
+                header.unwrap()
+            } else {
+                assert!(header.is_none());
+                let mut truncated = prefix.clone();
+                assert_eq!(
+                    read_stream_header(&mut truncated, |_| Poll::Ready(Ok(0))),
+                    Err(StreamClosed::Peer(StreamCode::Invalid))
+                );
+                read_stream_header(&mut prefix, |buf| chunk(&mut second, buf))
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(second, &joined[bytes.len()..]);
+            assert!(prefix.is_empty());
+            let local = StreamHeader::from_wire(&header).unwrap();
+            let mut encoded = Vec::new();
+            local.encode(&mut encoded);
+            assert_eq!(encoded, bytes);
+        }
+    }
+
+    #[test]
+    fn frame_snapshot_preserves_payload_and_unknown_fields_at_every_header_split() {
+        let bytes = fixture(include_str!("../../../oink-protocol/tests/fixtures/v1/0101-future.hex"));
+        for split in 0..=frame::FRAME_HEADER {
+            let mut prefix = Vec::new();
+            let mut first = &bytes[..split];
+            let mut rest = &bytes[split..];
+            let mut reads = 0;
+            let result = read_prefix(&mut prefix, frame::FRAME_HEADER, |buf| {
+                reads += 1;
+                chunk(&mut first, buf)
+            })
+            .unwrap();
+            if split == frame::FRAME_HEADER {
+                assert_eq!(reads, 1);
+                assert_eq!(result, PrefixRead::Complete);
+            } else {
+                assert_eq!(result, PrefixRead::Pending);
+                let eof = read_prefix(&mut prefix.clone(), frame::FRAME_HEADER, |_| Poll::Ready(Ok(0)));
+                if split == 0 {
+                    assert_eq!(eof, Ok(PrefixRead::Eof));
+                } else {
+                    assert_eq!(eof, Err(StreamClosed::Peer(StreamCode::Invalid)));
+                }
+                assert_eq!(
+                    read_prefix(&mut prefix, frame::FRAME_HEADER, |buf| chunk(&mut rest, buf)).unwrap(),
+                    PrefixRead::Complete
+                );
+            }
+            let header = frame::FrameHeader::parse(&prefix, bytes.len()).unwrap().unwrap();
+            assert_eq!(header.total_length(), bytes.len());
+            assert_eq!(rest, &bytes[frame::FRAME_HEADER..]);
+            prefix.extend_from_slice(rest);
+            assert_eq!(prefix, bytes);
         }
     }
 }

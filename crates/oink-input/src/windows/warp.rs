@@ -51,6 +51,10 @@ pub(super) fn accepted_refresh(before: POINT, target: POINT) -> Acceptance {
     Acceptance(BASE.with_borrow_mut(|base| base.register_refresh(point(before), point(target))))
 }
 
+pub(super) fn accepted_touch(before: Option<POINT>, target: POINT) -> Acceptance {
+    Acceptance(BASE.with_borrow_mut(|base| base.register_touch(before.map(point), point(target))))
+}
+
 pub(super) fn accepted_external(before: Option<POINT>, target: POINT) -> Acceptance {
     if let Some(before) = before {
         return accepted(before, target);
@@ -72,6 +76,10 @@ pub(super) fn accepted_external(before: Option<POINT>, target: POINT) -> Accepta
 
 pub(super) fn rejected(acceptance: Acceptance) -> bool {
     BASE.with_borrow_mut(|base| base.cancel(acceptance.0))
+}
+
+pub(super) fn confirmed_shortcut_park(park: POINT) {
+    BASE.with_borrow_mut(|base| base.confirmed_shortcut_park(point(park)));
 }
 
 pub(super) fn sample(observed: POINT) -> POINT {

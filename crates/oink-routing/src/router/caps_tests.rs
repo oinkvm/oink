@@ -26,23 +26,21 @@ fn pair() -> (Router, Router) {
         ),
         Arc::new(crate::SimpleLayout::new()),
     );
-    source.test_connect(PC, 0);
-    target.test_connect(ME, 0);
+    // Use the actual sessions advertised in heartbeat_messages. A mismatched
+    // session is a real input-owner replacement and must release held keys.
+    assert!(source.attach_input(target.cfg.boot, target.session, true, true, FeelProfile::default(), 0));
+    assert!(target.attach_input(source.cfg.boot, source.session, true, true, FeelProfile::default(), 0));
     source.peers.get_mut(&PC).unwrap().os = Os::Windows;
     target.peers.get_mut(&ME).unwrap().os = Os::MacOS;
-    source.focus_joined = true;
-    target.focus_joined = true;
-    source.fresh_join = false;
-    target.fresh_join = false;
-    source.peers.get_mut(&PC).unwrap().focus_ready = true;
-    target.peers.get_mut(&ME).unwrap().focus_ready = true;
-    source.focus_scope = Some(source.new_focus_scope());
-    target.focus_scope = Some(target.new_focus_scope());
-    source.epoch = 1;
-    source.holder = PC;
-    source.claim = PC;
-    target.epoch = 1;
-    target.claim = PC;
+    for msg in source.input_opening(true) {
+        assert!(target.input_message(ME, msg, 0));
+    }
+    target.return_pointer_home();
+    for msg in target.input_opening(true) {
+        assert!(source.input_message(PC, msg, 0));
+    }
+    assert!(source.fresh_join_pending());
+    assert_eq!(source.focus().holder, PC);
     let config: InputTransform = serde_json::from_value(serde_json::json!({
         "windows": {"keyboard": {"preset": "custom", "table": [],
             "caps_tap_hold": {"tap": KeyCode::LEFT_SHIFT, "hold": KeyCode::CAPS_LOCK}}}

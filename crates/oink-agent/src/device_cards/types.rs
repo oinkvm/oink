@@ -447,6 +447,7 @@ pub struct GameActions {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameCard {
+    /// Checked menu selection, including the owner's current shortcut override.
     pub preference: Option<GamePreference>,
     pub active: Option<bool>,
     pub detected: Option<bool>,

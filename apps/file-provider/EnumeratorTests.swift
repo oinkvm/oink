@@ -230,8 +230,15 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
 
         // A native directory callback returns before network completion. Causal
         // gates prove that the pending view was not reported as an empty folder.
-        let directory = Record(id: "batch-7", parent: NSFileProviderItemIdentifier.rootContainer.rawValue, name: "folder", directory: true, size: nil, modified: nil, node: 7)
-        try JSONEncoder().encode(Catalog(token: "secret", port: 1, records: [directory])).write(to: catalog)
+        let parent = Record(id: "batch-1", parent: NSFileProviderItemIdentifier.rootContainer.rawValue,
+                            name: "parent", directory: true, size: nil, modified: nil, node: 1)
+        let destination = Record(id: "batch-2", parent: parent.id, name: "destination",
+                                 directory: true, size: nil, modified: nil, node: 2)
+        let directory = Record(id: "batch-7", parent: parent.id, name: "folder", directory: true, size: nil, modified: nil, node: 7)
+        try JSONEncoder().encode(Catalog(token: "secret", port: 1, records: [parent, destination, directory])).write(to: catalog)
+        let renamed = Record(id: directory.id, parent: directory.parent, name: "renamed", directory: true,
+                             size: nil, modified: nil, node: directory.node)
+        _ = try receivedModify(Item(renamed), fields: [.filename], contents: nil, in: root)
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let firstChild = Record(id: "batch-8", parent: "batch-7", name: "first", directory: false, size: 2, modified: nil, node: 8)
@@ -243,6 +250,14 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
                 return DirectoryListing(records: [firstChild], next: DirectoryCursor(version: 42, offset: 1), version: 42)
             }
             precondition(cursor == DirectoryCursor(version: 42, offset: 1))
+            // A move during the last page races a fresh source view under the original path.
+            let moved = Record(id: directory.id, parent: destination.id, name: renamed.name, directory: true,
+                               size: nil, modified: nil, node: directory.node)
+            _ = try receivedModify(Item(moved), fields: [.parentItemIdentifier], contents: nil, in: root)
+            let refreshed = Record(id: directory.id, parent: directory.parent, name: directory.name, directory: true,
+                                   size: nil, modified: nil, node: directory.node, version: 42, children: 2)
+            try JSONEncoder().encode(Catalog(token: "secret", port: 1, records: [parent, destination, refreshed, firstChild, secondChild]))
+                .write(to: catalog, options: .atomic)
             return DirectoryListing(records: [secondChild], next: nil, version: 42)
         })
         let firstPage = Observer()
@@ -266,6 +281,13 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
         // the real callbacks without registering a system domain or touching a desktop.
         let provider = OinkFileProvider(domain: NSFileProviderDomain(identifier: .init("unit-test"), displayName: "Unit Test"),root:root)
         let request = NSFileProviderRequest()
+        var queried: Record?
+        _ = provider.item(for: .init(directory.id), request: request) { item, error in
+            precondition(error == nil)
+            queried = (item as? Item)?.record
+        }
+        precondition(queried?.name == renamed.name && queried?.parent == destination.id)
+        precondition(queried?.version == 42 && queried?.children == 2)
         let missing = NSFileProviderItemIdentifier("missing-item")
         _ = provider.item(for: missing, request: request) { item, error in
             precondition(item == nil)
@@ -311,8 +333,12 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
         try FileManager.default.createDirectory(at: fetchRoot, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         let fetched = Record(id: "fetch-file", parent: "fetch-root", name: "file.bin", directory: false,
-                             size: 7, modified: nil, node: 1)
-        try JSONEncoder().encode(Catalog(token: "unit-test", port: UInt16(bigEndian: address.sin_port), records: [fetched]))
+                             size: 5, modified: nil, node: 1)
+        let target = Record(id: "fetch-2", parent: fetched.parent, name: "target", directory: true,
+                            size: nil, modified: nil, node: 2)
+        let relocated = Record(id: fetched.id, parent: target.id, name: "local.bin", directory: false,
+                               size: fetched.size, modified: nil, node: fetched.node)
+        try JSONEncoder().encode(Catalog(token: "unit-test", port: UInt16(bigEndian: address.sin_port), records: [fetched, target]))
             .write(to: fetchRoot.appendingPathComponent("catalog.json"))
         DispatchQueue.global().async {
             let client = accept(listener, nil, nil)
@@ -320,6 +346,7 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
             defer { close(client) }
             var request = [UInt8](repeating: 0, count: 4096)
             precondition(Darwin.read(client, &request, request.count) > 0)
+            _ = try! receivedModify(Item(relocated), fields: [.filename, .parentItemIdentifier], contents: nil, in: fetchRoot)
             let metadata = Data(#"{"schema":1,"size":7,"version":2,"exec_bits":73}"#.utf8)
             var response = Data()
             for bytes in [Data([255, 255, 255, 254]), withUnsafeBytes(of: UInt32(metadata.count).bigEndian, { Data($0) }),
@@ -345,6 +372,7 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
             fetchError = error
             guard let url, let item else { return }
             precondition(url.lastPathComponent.hasPrefix("handoff-" + fetched.id + "-"))
+            precondition(item.filename == relocated.name && item.parentItemIdentifier.rawValue == target.id)
             precondition(item.documentSize == 7)
             precondition(item.itemVersion?.contentVersion == Data("2-7-unknown-exec:73".utf8))
             var mode = stat(); precondition(lstat(url.path, &mode) == 0)
@@ -366,6 +394,9 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
         precondition(completed.wait(timeout: .now() + 15) == .success)
         precondition(fetchError == nil)
         precondition(handoffUnlocked, "fetchContents published a handoff still locked by its writer")
+        let reloaded = try catalogs(in: fetchRoot).flatMap { $0.records }.first { $0.id == fetched.id }!
+        precondition(reloaded.name == relocated.name && reloaded.parent == target.id)
+        precondition(reloaded.version == 2 && reloaded.size == 7 && reloaded.exec_bits == 73)
         for gone in [false, true] {
             try editDuringFetch(provider, listener: listener, port: UInt16(bigEndian: address.sin_port),
                                 root: root.appendingPathComponent(gone ? "gone-race" : "handoff-race"), gone: gone)
@@ -374,6 +405,8 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
             try requestedFetchVersion(provider, listener: listener, port: UInt16(bigEndian: address.sin_port),
                                       root: root.appendingPathComponent(matches ? "matching-version" : "old-version"), matches: matches)
         }
+        try cancelOneShotReader(provider, listener: listener, port: UInt16(bigEndian: address.sin_port),
+                                root: root.appendingPathComponent("cancel-reader"))
         for scenario in ["recover", "exhausted", "explicit", "edited", "cancelled", "gone", "denied"] {
             try supersededFetch(provider, listener: listener, port: UInt16(bigEndian: address.sin_port),
                                 root: root.appendingPathComponent("superseded-" + scenario), scenario: scenario)
@@ -474,6 +507,124 @@ private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFil
         try saved.write(to: journal)
         let retainedBytes = try Data(contentsOf: bytes)
         precondition(retainedBytes == Data("local edit".utf8), "provider changed system-owned import contents")
+    }
+
+    static func cancelOneShotReader(_ provider: OinkFileProvider, listener: Int32, port: UInt16, root: URL) throws {
+        let staging = root.appendingPathComponent("staging")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let folder = Record(id: "once-1", parent: NSFileProviderItemIdentifier.rootContainer.rawValue,
+                            name: "folder", directory: true, size: nil, modified: nil, node: 1, version: 1)
+        let files = (2...4).map { n in
+            Record(id: "once-\(n)", parent: folder.id, name: "file-\(n)", directory: false,
+                   size: 4, modified: nil, node: UInt64(n), version: 1)
+        }
+        let catalog = Catalog(token: "test", port: port, records: [folder] + files, received_at: 1)
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(catalog)) as! [String: Any]
+        json["source"] = ["fulfilled": [["node": 1]]]
+        try JSONSerialization.data(withJSONObject: json).write(to: root.appendingPathComponent("once.json"))
+
+        func pending(_ milliseconds: Int32) -> Bool {
+            var descriptor = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+            return poll(&descriptor, 1, milliseconds) == 1
+        }
+        func request(_ operation: String, _ node: UInt64) -> FileHandle {
+            precondition(pending(15000), "missing bridge request")
+            let fd = accept(listener, nil, nil)
+            precondition(fd >= 0)
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            // The extension sends one newline-terminated request and waits
+            // for our reply on this socket. FileHandle.read(upToCount:) can
+            // wait for the full buffer or EOF even after the newline arrives.
+            var bytes = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while bytes.last != 10 {
+                let count = Darwin.read(fd, &buffer, buffer.count)
+                precondition(count > 0, "incomplete bridge request")
+                bytes.append(contentsOf: buffer.prefix(count))
+            }
+            let message = try! JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+            precondition(message["operation"] as? String == operation && message["node"] as? UInt64 == node)
+            return handle
+        }
+        let metadata = Data(#"{"schema":1,"size":4,"version":1}"#.utf8)
+        var prefix = Data([255,255,255,254,0,0,0,UInt8(metadata.count)])
+        prefix.append(metadata)
+        prefix.append(Data([0,0,0,2,97,98]))
+        let done = DispatchSemaphore(value: 0)
+        _ = provider.fetchContents(for: .init(files[0].id), progress: downloadProgress(),
+                                   catalogRoot: { root }, temporaryRoot: { staging }) { url, item, error in
+            precondition(error == nil && item?.itemIdentifier.rawValue == files[0].id)
+            precondition((try? Data(contentsOf: url!)) == Data("abcd".utf8))
+            done.signal()
+        }
+        func stagedFiles() throws -> Set<String> {
+            let names = try FileManager.default.contentsOfDirectory(atPath: staging.path)
+            return Set(names.filter { !$0.hasPrefix(".") })
+        }
+        let active = request("read", 2)
+        let activeFiles = try stagedFiles()
+        precondition(activeFiles.count == 1, "missing active temporary file")
+        try active.write(contentsOf: prefix)
+        for beforeStart in [true, false] {
+            let cancelled = DispatchSemaphore(value: 0)
+            let progress = downloadProgress()
+            if beforeStart { progress.cancel() }
+            let observation = progress.observe(\.completedUnitCount) { value, _ in
+                if value.completedUnitCount == 2 { value.cancel() }
+            }
+            _ = provider.fetchContents(for: .init(files[1].id), progress: progress,
+                                       catalogRoot: { root }, temporaryRoot: { staging }) { url, item, error in
+                precondition(url == nil && item == nil && (error as? CocoaError)?.code == .userCancelled)
+                cancelled.signal()
+            }
+            let other = beforeStart ? nil : request("read", 3)
+            if let other {
+                let both = try stagedFiles()
+                precondition(both.count == 2 && both.isSuperset(of: activeFiles))
+                try other.write(contentsOf: prefix)
+            }
+            precondition(cancelled.wait(timeout: .now() + 15) == .success)
+            observation.invalidate()
+            try other?.close()
+            // notifyReceived waits for an acknowledgement before completion. Even
+            // an unacknowledged failure would now be queued on the listener.
+            precondition(!pending(0), "one cancelled reader withdrew the entire unfinished root")
+            let entries = try readReceived("once", in: root)
+            precondition(entries[files[0].id]?.fetching == 1 && (entries[files[1].id]?.fetching ?? 0) == 0)
+            let remaining = try stagedFiles()
+            precondition(remaining == activeFiles, "cancellation must remove only its own temporary file")
+        }
+        let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        let enumerator = Enumerator(.init(folder.id), rootURL: { root }, directory: { _, _, _ in
+            started.signal()
+            resume.wait()
+            return DirectoryListing(records: files, next: nil, version: 1)
+        })
+        let observer = Observer()
+        enumerator.enumerateItems(for: observer, startingAt: NSFileProviderPage(NSFileProviderPage.initialPageSortedByName as Data))
+        precondition(started.wait(timeout: .now() + 15) == .success)
+        enumerator.invalidate()
+        resume.signal()
+        precondition(observer.completion.wait(timeout: .now() + 15) == .success)
+        precondition((observer.error as? CocoaError)?.code == .userCancelled && !pending(0))
+        try active.write(contentsOf: Data([0,0,0,2,99,100,0,0,0,0]))
+        try request("received-complete", 2).write(contentsOf: Data([0]))
+        precondition(done.wait(timeout: .now() + 15) == .success)
+        let remaining = try catalogs(in: root).flatMap { $0.records }.filter { $0.parent == folder.id }
+        precondition(Set(remaining.map(\.id)) == Set(files.map(\.id)))
+        let finished = try readReceived("once", in: root)[files[0].id]
+        precondition(finished?.handed_off == true && finished?.fetching == 0)
+
+        // A genuine missing source must still report failure for the unfinished root.
+        let failed = DispatchSemaphore(value: 0)
+        _ = provider.fetchContents(for: .init(files[2].id), progress: downloadProgress(),
+                                   catalogRoot: { root }, temporaryRoot: { staging }) { _, _, error in
+            precondition((error as NSError?)?.code == NSFileProviderError.noSuchItem.rawValue)
+            failed.signal()
+        }
+        try request("read", 4).write(contentsOf: Data([255,255,255,255,2]))
+        try request("received-failed", 4).write(contentsOf: Data([0]))
+        precondition(failed.wait(timeout: .now() + 15) == .success)
     }
 
     static func requestedFetchVersion(_ provider: OinkFileProvider, listener: Int32, port: UInt16,

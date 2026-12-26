@@ -75,6 +75,10 @@ impl Layout {
     /// Preserve its native geometry/scale and every other computer. Native
     /// changes never restore lost contact: a gap is not a collision.
     pub fn repair_native_change(&mut self, device: DeviceId) {
+        self.repair_native_translation(device);
+    }
+
+    pub(super) fn repair_native_translation(&mut self, device: DeviceId) -> Point {
         let group = self
             .screens
             .iter()
@@ -82,7 +86,7 @@ impl Layout {
             .map(|s| s.rect)
             .collect::<Vec<_>>();
         if group.is_empty() {
-            return;
+            return Point::default();
         }
         let obstacles = self
             .screens
@@ -100,7 +104,7 @@ impl Layout {
             })
         };
         if fits(0.0, 0.0) {
-            return;
+            return Point::default();
         }
         // The feasible translation region is bounded by actual screen edges.
         // Include both axes' edge differences: a nearest free position may be
@@ -127,11 +131,13 @@ impl Layout {
                 best = Some((cost, x, y));
             }
         }
-        if let Some((_, dx, dy)) = best {
-            for s in self.screens.iter_mut().filter(|s| s.id.device == device) {
-                s.translate(dx, dy);
-            }
+        let Some((_, dx, dy)) = best else {
+            return Point::default();
+        };
+        for s in self.screens.iter_mut().filter(|s| s.id.device == device) {
+            s.translate(dx, dy);
         }
+        Point::new(dx, dy)
     }
 
     /// Separate actual inter-computer collisions without closing intentional gaps.
@@ -213,7 +219,14 @@ impl Layout {
     /// Native desktop origin and canvas units per native unit. Screen rectangles
     /// are an expanded runtime view; the shared register stores this transform once.
     pub fn device_transform(&self, device: DeviceId) -> Option<(Point, f64)> {
-        let s = self.screens.iter().find(|s| s.id.device == device)?;
+        // A returning primary can be appended after a negative-offset
+        // sibling. Prefer native (0,0) to avoid losing low bits when
+        // reconstructing the anchor for a profile or a subsequent edit.
+        let s = self
+            .screens
+            .iter()
+            .filter(|s| s.id.device == device)
+            .min_by_key(|s| s.local.x != 0.0 || s.local.y != 0.0)?;
         let k = s.rect.w / s.local.w;
         Some((Point::new(s.rect.x - s.local.x * k, s.rect.y - s.local.y * k), k))
     }

@@ -1530,21 +1530,33 @@ impl AdaptiveJitter {
         {
             self.arrivals.pop_front();
         }
-        let mut values = [0.0_f64; MAX_ARRIVALS];
+        let mut transit_min = f64::INFINITY;
+        let mut transit_max = f64::NEG_INFINITY;
+        let mut second_max = f64::NEG_INFINITY;
         let mut source_min = f64::INFINITY;
         let mut source_max = f64::NEG_INFINITY;
-        for (value, arrival) in values.iter_mut().zip(&self.arrivals) {
-            *value = arrival.transit_ms;
+        for arrival in &self.arrivals {
+            let transit = arrival.transit_ms;
+            transit_min = transit_min.min(transit);
+            // Equal peaks occupy both top positions, just as in a sorted window.
+            if transit >= transit_max {
+                second_max = transit_max;
+                transit_max = transit;
+            } else if transit > second_max {
+                second_max = transit;
+            }
             source_min = source_min.min(arrival.source_phase_ms);
             source_max = source_max.max(arrival.source_phase_ms);
         }
-        let values = &mut values[..self.arrivals.len()];
-        values.sort_unstable_by(f64::total_cmp);
         // Retain the upper envelope of a burst, while ignoring one isolated
         // late/corrupt timestamp. A 99th percentile in a 400-packet window
         // discards 10 ms of a 200 ms batch and under-protects its next arrival.
-        let upper = values.len().saturating_sub(2);
-        self.spread_ms = (values[upper] - values[0]).max(0.0);
+        let upper = if self.arrivals.len() == 1 {
+            transit_max
+        } else {
+            second_max
+        };
+        self.spread_ms = (upper - transit_min).max(0.0);
         // This is source availability, separate from transport variation. With
         // no sender timestamp source_elapsed already follows media time, making
         // this zero; arrival-based jitter then accounts for the batch itself.
@@ -2887,6 +2899,43 @@ mod tests {
         assert!(!receiver.push_at(u64::MAX, payload.clone(), origin + Duration::from_millis(1)));
         assert_eq!(receiver.stats().current_target_ms, 5.0);
         assert!(receiver.push_at(1, payload, origin + Duration::from_micros(2500)));
+    }
+
+    #[test]
+    fn jitter_spread_matches_sorted_windows() {
+        fn check(jitter: &AdaptiveJitter) {
+            let mut values: Vec<_> = jitter.arrivals.iter().map(|arrival| arrival.transit_ms).collect();
+            values.sort_unstable_by(f64::total_cmp);
+            let upper = values.len().saturating_sub(2);
+            let expected = (values[upper] - values[0]).max(0.0);
+            assert_eq!(jitter.spread_ms.to_bits(), expected.to_bits());
+        }
+
+        let mut jitter = AdaptiveJitter::new(Config::low_latency_pcm());
+        let mut at = Instant::now();
+        // Transit times 0, 1, 1 ms: discard only one of the two equal peaks.
+        for (seq, emitted) in [(0, 0), (1, 0), (2, 1_000_000)] {
+            jitter.observe(seq, at, Some(emitted));
+            check(&jitter);
+            at += Duration::from_millis(1);
+        }
+        assert_eq!(jitter.spread_ms, 1.0);
+
+        // Seeded jitter, reordered timestamps and gaps exercise both the
+        // rolling capacity limit and a fresh one-packet window after expiry.
+        let mut seed = 0x125b_0115_u32;
+        for seq in 3_u64..2048 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if seq.is_multiple_of(700) {
+                at += ARRIVAL_WINDOW;
+            }
+            let emitted = seq * 1_000_000 + u64::from(seed % 50_000_000);
+            jitter.observe(seq, at, Some(emitted));
+            check(&jitter);
+            at += Duration::from_millis(1);
+        }
     }
 
     #[test]

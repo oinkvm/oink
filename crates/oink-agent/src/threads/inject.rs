@@ -12,8 +12,8 @@ use oink_foundation::{
     input::{CaptureMode, InjectEvent},
 };
 
-/// Input thread → injection thread. Events keep queue order; an older queued mode
-/// is skipped if a newer mode was already applied inside a capture callback.
+/// Input thread → injection thread. Events keep queue order; native mode calls
+/// follow decision order even when a callback overtakes the queue.
 #[derive(Clone, Debug)]
 pub enum InjectItem {
     /// Local password work holds the existing FIFO, including every remote key pair.
@@ -187,9 +187,18 @@ struct Queued {
     item: InjectItem,
     at: std::time::Instant,
     mode_sequence: u64,
+    // Travel with the sequenced mode so a skipped command cannot mark a later edge handoff.
+    pointer_shortcut: bool,
     _pending: oink_input::timing::Pending,
     source_time: Option<oink_input::source_time::CaptureTime>,
     report: Option<crate::telemetry::Stamp>,
+}
+/// The input owner numbers all mode decisions in one pass before dispatching
+/// any sends. They are contiguous, so no per-output allocation is needed.
+#[derive(Default)]
+pub(crate) struct QueuedModes {
+    next: u64,
+    last: u64,
 }
 struct Posting<'a>(&'a std::sync::atomic::AtomicUsize);
 impl Drop for Posting<'_> {
@@ -419,15 +428,15 @@ impl InjectHandle {
             trace.dnd_command(command, "CommandQueued", None, None);
         }
         let sequence = if matches!(item, InjectItem::SetMode(_) | InjectItem::RestoreLocal { .. }) {
-            self.next_mode.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+            self.request_mode(&item)
         } else {
             0
         };
-        self.record_mode_request(&item, sequence);
         trace_mode_route(&item, sequence, 2, None);
-        self.enqueue_reported(safety, item, sequence, source_time, report);
+        self.enqueue_reported(safety, item, sequence, source_time, report, false);
     }
-    fn record_mode_request(&self, item: &InjectItem, sequence: u64) {
+    fn request_mode(&self, item: &InjectItem) -> u64 {
+        let sequence = self.next_mode.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if let Some(trace) = &self.trace {
             match item {
                 InjectItem::SetMode(mode) => trace.mode_requested(Some(*mode), None, sequence),
@@ -435,6 +444,35 @@ impl InjectHandle {
                 _ => {}
             }
         }
+        sequence
+    }
+    pub(crate) fn reserve_mode(&self, modes: &mut QueuedModes, item: &InjectItem) {
+        let sequence = self.request_mode(item);
+        if modes.next == 0 {
+            modes.next = sequence;
+        } else {
+            debug_assert_eq!(sequence, modes.last + 1);
+        }
+        modes.last = sequence;
+    }
+    pub(crate) fn push_reserved_mode(
+        &self,
+        safety: oink_input::session_gate::InputSafety,
+        modes: &mut QueuedModes,
+        item: InjectItem,
+        pointer_shortcut: bool,
+    ) {
+        let sequence = modes.next;
+        debug_assert!(sequence != 0 && sequence <= modes.last);
+        modes.next += 1;
+        // A failed Send can recursively detach a peer and dispatch a newer
+        // batch. Retire the old tail even if the newer native call fails.
+        if self.next_mode.load(std::sync::atomic::Ordering::Relaxed) != modes.last {
+            trace_mode_route(&item, sequence, 4, Some(true));
+            return;
+        }
+        trace_mode_route(&item, sequence, 2, None);
+        self.enqueue_reported(safety, item, sequence, None, None, pointer_shortcut);
     }
 
     pub(crate) fn discard_source_motion(&self) -> bool {
@@ -458,12 +496,18 @@ impl InjectHandle {
         mode_sequence: u64,
         source_time: Option<oink_input::source_time::CaptureTime>,
         report: Option<crate::telemetry::Stamp>,
+        pointer_shortcut: bool,
     ) {
         self.posting.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _posting = Posting(&self.posting);
         if self.suspended.load(std::sync::atomic::Ordering::Acquire) && self.stopped() {
             self.complete_dormant(item);
             return;
+        }
+        #[cfg(all(test, debug_assertions))]
+        if let Some(gate) = tests::ADMITTED_GATE.take() {
+            gate.wait();
+            gate.wait();
         }
 
         let queued_at = std::time::Instant::now();
@@ -520,6 +564,7 @@ impl InjectHandle {
                     at: queued_at,
                     _pending: self.timing.pending(queued_at),
                     mode_sequence,
+                    pointer_shortcut,
                     source_time,
                     report,
                 })
@@ -540,14 +585,14 @@ impl InjectHandle {
         let epoch = self.handoff_epoch.load(std::sync::atomic::Ordering::Relaxed);
         let _scope = handoff_timing::enter_scope((epoch != 0).then_some(Token { epoch, sequence: 0 }));
         assert!(matches!(item, InjectItem::SetMode(_) | InjectItem::RestoreLocal { .. }));
-        let sequence = self.next_mode.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        self.record_mode_request(&item, sequence);
+        let sequence = self.request_mode(&item);
         match self.mode_applied.try_lock() {
             Ok(mut applied) => {
                 if apply_mode(
                     self.backend.as_ref(),
                     &item,
                     sequence,
+                    false,
                     &mut applied,
                     self.trace.as_ref(),
                     &self.faults,
@@ -559,7 +604,7 @@ impl InjectHandle {
             }
             Err(_) => trace_mode_route(&item, sequence, 1, Some(false)),
         }
-        self.enqueue_reported(safety, item, sequence, None, None);
+        self.enqueue_reported(safety, item, sequence, None, None, false);
     }
     pub(crate) fn timing(&self) -> std::sync::Arc<oink_input::timing::InjectionTiming> {
         self.timing.clone()
@@ -624,6 +669,7 @@ fn apply_mode(
     native: &dyn oink_input::InputBackend,
     item: &InjectItem,
     sequence: u64,
+    pointer_shortcut: bool,
     applied: &mut u64,
     trace: Option<&std::sync::Arc<crate::diagnostics::input_trace::InputTrace>>,
     faults: &super::input::faults::NativeFaults,
@@ -641,6 +687,7 @@ fn apply_mode(
         trace.mode(mode, restore, sequence, true, None);
     }
     let result = match *item {
+        InjectItem::SetMode(CaptureMode::Remote { park }) if pointer_shortcut => native.park_for_pointer_shortcut(park),
         InjectItem::SetMode(mode) => native.set_mode(mode),
         InjectItem::RestoreLocal { at } => {
             let trace = trace.cloned();
@@ -900,9 +947,26 @@ pub(crate) fn start_with_trace(
                     dnd_pending = None;
                 }
                 let Some(queued) = deferred.take().or_else(|| input.pop()) else {
+                    #[cfg(all(test, debug_assertions))]
+                    if let Some(gate) = tests::EMPTY_QUEUE_GATE.take() {
+                        gate.wait();
+                        gate.wait();
+                    }
                     if suspend_request.load(std::sync::atomic::Ordering::Acquire) {
-                        if producers.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                        // Suspension may have arrived after this turn's cleanup
+                        // check, before the owner queued any release barriers.
+                        if !pause_cleaned {
+                            continue;
+                        }
+                        // This read-modify-write publishes stopped_flag to producers
+                        // that increment the count next. Earlier producers can finish
+                        // between our empty pop and this check, so inspect both queues
+                        // after acquiring their final decrement.
+                        if producers.fetch_add(0, std::sync::atomic::Ordering::AcqRel) != 0 {
                             std::thread::yield_now();
+                            continue;
+                        }
+                        if !input.is_empty() || !start_requests.is_empty() {
                             continue;
                         }
                         break;
@@ -1081,6 +1145,7 @@ pub(crate) fn start_with_trace(
                             native.as_ref(),
                             &item,
                             queued.mode_sequence,
+                            queued.pointer_shortcut,
                             &mut applied,
                             input_trace.as_ref(),
                             &native_faults,
@@ -1284,6 +1349,7 @@ impl Held {
         };
         let held = self.0.entry(owner).or_default();
         if down {
+            oink_input::lock_activity::injected_down();
             if !held.contains(&release) {
                 held.push(release);
             }
@@ -1309,6 +1375,25 @@ impl Held {
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    #[test]
+    fn remote_modifier_cleanup_keeps_only_an_up_until_submission_succeeds() {
+        use super::*;
+        use oink_input::KeyCode;
+        for code in [KeyCode::LEFT_GUI, KeyCode::LEFT_CTRL, KeyCode::RIGHT_ALT] {
+            let source = Some(DeviceId([1; 32]));
+            let mut held = Held::default();
+            let down = InjectEvent::Key { code, pressed: true };
+            let up = InjectEvent::Key { code, pressed: false };
+            held.record(source, &down);
+            held.record(source, &down);
+            // An IME's local UP never passes through the injection worker.
+            // Only a successful Oink submission retires this cleanup record.
+            assert_eq!(held.0[&source].as_slice(), std::slice::from_ref(&up));
+            held.record(source, &up);
+            assert!(held.0.is_empty());
+        }
+    }
+
     #[test]
     fn local_unlock_pause_discards_buffered_keys_cleans_held_and_stops_local_typing() {
         use super::*;
@@ -1735,6 +1820,100 @@ mod tests {
             assert_eq!(backend.mode(), Some(CaptureMode::Local));
             drop(handle);
         }
+    }
+
+    thread_local! {
+        pub(super) static EMPTY_QUEUE_GATE: std::cell::Cell<Option<std::sync::Arc<std::sync::Barrier>>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static ADMITTED_GATE: std::cell::Cell<Option<std::sync::Arc<std::sync::Barrier>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn suspend_drains_a_pause_fence_published_after_the_last_empty_pop() {
+        use super::*;
+        use oink_input::InputBackend;
+        use std::sync::{
+            Arc, Barrier, Once,
+            atomic::{AtomicU8, AtomicU64, Ordering},
+        };
+
+        let backend = Arc::new(oink_test_support::input::FakeInput::new());
+        backend.start(Arc::new(|_| oink_input::Disposition::Pass)).unwrap();
+        let mut handle = start_with_backend(backend, Box::new(|_| {})).unwrap();
+        let gate = Arc::new(Barrier::new(2));
+        let worker_gate = gate.clone();
+        let first = Once::new();
+        handle.set_wake(Arc::new(move || {
+            // The cleanup wake precedes the transition to dormant posting.
+            first.call_once(|| {
+                EMPTY_QUEUE_GATE.set(Some(worker_gate.clone()));
+                worker_gate.wait();
+            });
+        }));
+        handle.suspend();
+        // Admit the fence before that transition but finish posting it
+        // between the worker's empty pop and its producer-count check.
+        ADMITTED_GATE.set(Some(gate.clone()));
+        let state = Arc::new(AtomicU8::new(0));
+        handle.push(InjectItem::OwnerFence {
+            state: state.clone(),
+            failures: Arc::new(AtomicU64::new(0)),
+            expect_released: true,
+        });
+        gate.wait();
+        handle.join.take().unwrap().join().unwrap();
+        assert_eq!(state.load(Ordering::Acquire), 1, "pause owner lost its reply");
+        assert!(handle.queue.is_empty());
+    }
+
+    #[test]
+    fn suspend_after_empty_pop_releases_held_button_before_dormant_ack() {
+        use super::*;
+        use oink_foundation::input::MouseButton;
+        use oink_input::InputBackend;
+        use std::sync::{Arc, Barrier};
+
+        let backend = Arc::new(oink_test_support::input::FakeInput::new());
+        let peer = DeviceId([7; 32]);
+        let other = DeviceId([8; 32]);
+        let gate = Arc::new(Barrier::new(2));
+        let worker_gate = gate.clone();
+        // An unrelated peer's FIFO completion arms only this worker, after
+        // the button is recorded and before its next empty pop.
+        let mut handle = start_with_backend(
+            backend.clone(),
+            Box::new(move |released| {
+                if released == other {
+                    EMPTY_QUEUE_GATE.set(Some(worker_gate.clone()));
+                }
+            }),
+        )
+        .unwrap();
+        let button = |pressed| InjectEvent::Button {
+            button: MouseButton::Left,
+            pressed,
+        };
+        let safety = backend.input_safety();
+        handle.push(InjectItem::Inject {
+            from: Some(peer),
+            event: button(true),
+        });
+        handle.push(InjectItem::ReleaseAll { peer: other });
+        gate.wait();
+        backend.set_input_paused(true);
+        handle.suspend();
+        gate.wait();
+
+        // The emergency owner can still be assembling the release batch
+        // when the empty worker exits. Its eventual ack must follow native Up.
+        handle.join.take().unwrap().join().unwrap();
+        assert!(handle.detached());
+        assert!(!backend.injection_active());
+        assert_eq!(handle.take_released(), Some(other));
+        handle.push_in_epoch(safety, InjectItem::ReleaseAll { peer });
+        assert_eq!(handle.take_released(), Some(peer));
+        assert_eq!(backend.take_injected(), vec![button(true), button(false)]);
     }
 
     #[test]

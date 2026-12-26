@@ -91,6 +91,7 @@ mod tests {
                 phase,
                 progress,
                 velocity: 2.75,
+                inverted: None,
             };
             // Capture queued stamp survives an arbitrarily later ordinary drain.
             let stamp = clock::Stamp {
@@ -179,6 +180,7 @@ mod tests {
                         phase: GesturePhase::Ended,
                         progress: 0.1,
                         velocity: 0.,
+                        inverted: None,
                     },
                     10,
                     1,

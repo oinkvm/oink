@@ -66,7 +66,7 @@ jobs:
           ref: update-feed-state
           path: feed-state
           token: ${{ secrets.UPDATE_FEED_WRITER_TOKEN }}
-      - name: Validate unchanged Windows catalog and durably reserve v1 and v2 sequences
+      - name: Apply visibility to verified Windows records and reserve v1 and v2 sequences
         run: |
           python3 build-support/update/feed.py allocate
           python3 build-support/update/feed_v2.py allocate --platform windows
@@ -122,11 +122,11 @@ jobs:
         run: |
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           "$(brew --prefix openssl@3)/bin/openssl" version | grep '^OpenSSL 3\.'
-      - name: Validate unchanged Mac v2 catalogs and durably reserve sequences
+      - name: Apply visibility to verified Mac records and reserve v2 sequences
         run: |
           python build-support/update/feed_v2.py allocate --platform mac
           python build-support/update/reserve.py
-      - name: Sign exact reserved bytes
+      - name: Sign reserved Mac manifests and filter legacy appcasts
         env:
           SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
         run: python build-support/update/feed_v2.py sign --platform mac --tool-cache "$RUNNER_TEMP/sparkle"

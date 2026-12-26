@@ -163,11 +163,15 @@ impl SystemText {
 
 impl TextRaster for SystemText {
     fn line(&self, text: &str, cap: f64, bold: bool) -> Mask {
-        render(text, cap, bold, self.medium).unwrap_or_default()
+        render(text, cap, bold, self.medium, false).unwrap_or_default()
+    }
+
+    fn measure(&self, text: &str, cap: f64, bold: bool) -> f64 {
+        render(text, cap, bold, self.medium, true).unwrap_or_default().advance
     }
 }
 
-fn render(text: &str, cap: f64, bold: bool, medium: u8) -> Option<Mask> {
+fn render(text: &str, cap: f64, bold: bool, medium: u8, measure_only: bool) -> Option<Mask> {
     let font = font(bold, cap.max(1.0) / cap_ratio(bold, medium)?, medium)?;
     let string = cf_string(text)?;
     // SAFETY: 两个系统定义的属性键；值分别是有效的 CTFont 与 kCFBooleanTrue。字典按 CF 类型的回调持有它们。
@@ -190,6 +194,12 @@ fn render(text: &str, cap: f64, bold: bool, medium: u8) -> Option<Mask> {
     let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
     // SAFETY: 输出参数是本地变量。
     let width = unsafe { CTLineGetTypographicBounds(line.0, &mut ascent, &mut descent, &mut leading) };
+    if measure_only {
+        return Some(Mask {
+            advance: width,
+            ..Mask::default()
+        });
+    }
     // 左右各留一点：斜体、粗体的墨迹可能略超出排版宽度。
     let pad = (cap * 0.08).ceil().max(1.0);
     let w = (width + pad * 2.0).ceil().max(1.0) as usize;

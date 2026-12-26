@@ -134,6 +134,11 @@ impl oink_input::capture_loop::CaptureLoop for GatedLoop {
     }
 }
 
+thread_local! {
+    // Count synchronous overview reads separately from the node's background observers.
+    static PERMISSION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl InputBackend for GatedInput {
     fn set_input_paused(&self, paused: bool) {
         self.fake.set_input_paused(paused);
@@ -204,6 +209,7 @@ impl InputBackend for GatedInput {
     }
 
     fn permissions(&self) -> InputPermissions {
+        PERMISSION_READS.set(PERMISSION_READS.get() + 1);
         self.get()
     }
 }
@@ -431,7 +437,9 @@ async fn missing_permissions_block_then_recover_without_restart_scenario() {
 
     // ---- 缺两项权限：截获没启动，提醒写明本机无法共享键鼠；B 把本机当作不可达。
     assert!(an.capture_active() != Some(true));
+    PERMISSION_READS.set(0);
     let o = an.overview().unwrap();
+    assert_eq!(PERMISSION_READS.get(), 1);
     assert_eq!(o.service, ServiceState::Degraded);
     let ax = permission_alert(&an, PermissionKind::Accessibility).unwrap();
     assert_eq!(
@@ -586,7 +594,9 @@ async fn missing_permissions_block_then_recover_without_restart_scenario() {
     changes
         .wait_for("all alerts cleared", || a2.overview().unwrap().alerts.is_empty())
         .await;
+    PERMISSION_READS.set(0);
     assert_eq!(an.overview().unwrap().service, ServiceState::Running);
+    assert_eq!(PERMISSION_READS.get(), 1);
     assert_ne!(
         an.input_status().unwrap().resource_faults.keyboard,
         Some(oink_protocol::v1::dto::ResourceFaultCode::CaptureUnavailable)

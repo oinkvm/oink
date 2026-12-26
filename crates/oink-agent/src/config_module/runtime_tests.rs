@@ -321,6 +321,9 @@ async fn start_with_bind(
 }
 async fn restart(node: &mut Running) {
     node.group.stop().await;
+    start_existing(node).await.unwrap();
+}
+async fn start_existing(node: &mut Running) -> Result<(), StartError> {
     node.links.stop().await;
     let network = oink_test_support::network_config(node.directory.path().into(), "synthetic", 0);
     let (links, port) = LinkLayer::start(LinkConfig {
@@ -346,11 +349,35 @@ async fn restart(node: &mut Running) {
             owner_gate: node.gate.clone(),
         },
         network,
-    )
-    .unwrap();
+    );
     node.links = links;
-    node.group = group;
+    node.group = group?;
+    Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_rejects_damaged_roster_before_applying_stored_layout() {
+    let mut nodes = start(fresh(1)).await;
+    let node = &mut nodes[0];
+    node.group.stop().await;
+    *node.application.state.lock().unwrap() = None;
+    let path = node.directory.path().join(group_store::STATE_FILE);
+    let mut stored = group_store::load(&path, node.identity.id()).unwrap().unwrap();
+    // The envelope and layout are valid, but the root no longer matches its record.
+    let mut raw = stored.to_wire().into_raw();
+    let mut roster = stored.state.roster().unwrap().into_raw();
+    let RawValue::Bytes(root) = roster.get_mut(&2).unwrap() else {
+        unreachable!()
+    };
+    root[0] ^= 1;
+    raw.insert(3, RawValue::Map(roster));
+    stored.state = dto::GroupState::from_raw(raw).unwrap();
+    group_store::save(&path, &stored).unwrap();
+    assert!(matches!(start_existing(node).await, Err(StartError::Unreadable(_))));
+    assert!(node.application.state.lock().unwrap().is_none());
+    node.links.stop().await;
+}
+
 pub(crate) async fn stop(nodes: &[Running]) {
     for node in nodes {
         node.group.stop().await;
@@ -633,6 +660,40 @@ async fn real_pairing_is_explicit_directional_and_undo_removes_only_the_peer() {
     stop(&nodes).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cancel_after_accept_does_not_mask_a_current_or_repeated_cancel() {
+    let nodes = start(fresh(2)).await;
+    let (source, target) = (&nodes[0], &nodes[1]);
+    let id = request(source, target, [1; 16]).await;
+    assert!(until(|| target.group.pairings().requests.iter().any(|r| r.id == id)).await);
+    // Accept changes the receiver's view from a request to code entry. This
+    // gives us two real revisions without racing delivery on the initiator.
+    let pending = target.group.pairings().requests[0].revision.0;
+    accept(source, target, &id).await;
+    let current = target.group.pairings().sessions[0].revision.0;
+    assert_ne!(pending, current);
+    let cancel = |revision| target.group.cancel_pairing(id.clone(), revision).unwrap();
+    assert!(matches!(
+        cancel(pending),
+        api::PairReply::Problem(api::PairRejection::Problem { problem })
+            if problem.code == dto::PairCode::StaleRevision.number()
+    ));
+    assert!(target.group.pairings().sessions[0].terminal.is_none());
+    let decision = cancel(current);
+    assert_eq!(decision, api::PairReply::Value(api::CancelResult::Cancelled));
+    assert_eq!(cancel(current), decision);
+    assert!(
+        until(|| source.group.pairings().sessions.iter().any(|s| {
+            s.id == id
+                && s.terminal
+                    .as_ref()
+                    .is_some_and(|p| p.code == dto::PairCode::CancelledByPeer.number())
+        }))
+        .await
+    );
+    stop(&nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_capacity_wrong_code_and_cancel_are_independent_on_one_c0() {
     let nodes = start(fresh(2)).await;
     let mut ids = Vec::new();
@@ -786,6 +847,77 @@ async fn durable_projection_waits_for_owner_gate_and_native_application_before_p
         stop(&nodes).await;
     }
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joining_group_keeps_both_groups_hidden_screens_through_a_remote_edit() {
+    // The secondary display belongs to a member following its group's
+    // initiator, not just to the machine that initiated the pairing.
+    let mut states = same_group(2);
+    states.push(fresh(3).pop().unwrap());
+    let nodes = start(states).await;
+    assert!(until(|| ready(&nodes[..2])).await);
+    for node in &nodes[1..] {
+        let mut extra = display("second");
+        extra.bounds.x = 800.0;
+        extra.is_primary = false;
+        node.group.initialize_displays(vec![display("main"), extra]).unwrap();
+        node.group
+            .edit_layout(
+                Box::new(|layout| {
+                    for s in &mut layout.screens {
+                        s.screen_hidden = s.id.display == "second";
+                        s.screen_visibility_known = true;
+                    }
+                }),
+                dto::LayoutSource::Manual,
+            )
+            .unwrap();
+    }
+    assert!(
+        until(|| nodes[0]
+            .group
+            .applied()
+            .layout
+            .screens
+            .iter()
+            .any(|s| s.id.device == nodes[1].identity.id() && s.screen_hidden))
+        .await
+    );
+    let id = request(&nodes[0], &nodes[2], [1; 16]).await;
+    let code = accept(&nodes[0], &nodes[2], &id).await;
+    submit(&nodes[2], &id, 1, code);
+    complete(&nodes[0], &nodes[2], &id).await;
+    let intact = || {
+        nodes.iter().all(|n| {
+            let applied = n.group.applied();
+            applied.layout.screens.len() == 4
+                && applied
+                    .layout
+                    .screens
+                    .iter()
+                    .all(|s| s.screen_visibility_known && s.screen_hidden == (s.id.display == "second"))
+        })
+    };
+    assert!(until(intact).await);
+    nodes[2]
+        .group
+        .edit_layout(
+            Box::new(|layout| layout.settings.walls = !layout.settings.walls),
+            dto::LayoutSource::Manual,
+        )
+        .unwrap();
+    assert!(until(|| nodes[2].group.applied().version == nodes[1].group.applied().version).await);
+    assert!(intact());
+    nodes[1].group.leave_group().unwrap();
+    let own = nodes[1].group.applied();
+    assert!(
+        own.layout
+            .screens
+            .iter()
+            .any(|s| s.id.display == "second" && s.screen_hidden)
+    );
+    stop(&nodes).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn display_geometry_and_owner_facts_converge_without_replicating_pause() {
     let nodes = start(same_group(2)).await;
@@ -2726,3 +2858,6 @@ fn only_timed_retries_after_a_failure_are_background_dials() {
     dial.lost(LinkId(2), now);
     assert_eq!(dial.origin(), DialOrigin::Initial);
 }
+
+#[path = "repair_tests.rs"]
+mod repair_tests;

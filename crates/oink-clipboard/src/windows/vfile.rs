@@ -6,7 +6,7 @@
 //!   virtual files alongside it. Unavailable platforms retain virtual files.
 //! - `FileGroupDescriptorW`（HGLOBAL）：清单，含目录、大小、修改时间、长文件名（相对路径 ≤ 259 个 UTF-16 单元，
 //!   包含更长路径时整批返回 Unsupported，调用方可预取为 CF_HDROP；见 [`super::files::descriptors`]）；
-//! - `FileContents`（按 `lindex` 取，`IStream`）：[`FileStream`]，`Read` 从 [`FileContents::open`] 读取，
+//! - `FileContents`（按 `lindex` 取，`IStream`）：[`FileStream`]，`Read` 从 [`FileContents::open_for_seek`] 读取，
 //!   数据未到时阻塞等待；
 //! - received 文件的 `Preferred DropEffect` = COPY | MOVE，原源始终 COPY；同时写入的其他表示形式（文件名文本等）与隐私标记（HGLOBAL）；
 //! - Shell 拖拽图像 helper 的私有 IStream 上下文按 COM 引用计数保存并返回。
@@ -23,7 +23,7 @@
 //!
 //! ## 取消（`FileContents::cancel`）
 //! - `IDataObjectAsyncCapability::EndOperation` 报告失败（用户在进度窗口点「取消」时为 `E_ABORT`）或效果为无；
-//! - 某个流已经开始读取、还没读到结尾就被释放（同步粘贴时取消，或粘贴方中途放弃）。
+//! - 释放单个流只释放该读取器，其他流仍可读取。
 //!
 //! ## 进程退出（`OleFlushClipboard` 的取舍）
 //! 虚拟文件的内容只能由本进程提供，进程退出后无法再粘贴。退出时（剪贴板线程收到 `WM_CLOSE`）如果剪贴板上仍是
@@ -1248,13 +1248,7 @@ struct StreamState {
     reader_pos: u64,
     /// 流的逻辑位置（`Seek` 改变它，`Read` 时再对齐读取器）。
     pos: u64,
-    /// 当前读到了结尾。
-    eof: bool,
-    /// 曾经完整读完过一次（之后即使 Seek 回去再释放，也不算取消）。
-    completed: bool,
     logged_caller: bool,
-    consumed_to: u64,
-    proof_sent: bool,
 }
 
 #[implement(IStream, Agile = false)]
@@ -1273,24 +1267,6 @@ struct FileStream {
 }
 
 impl FileStream {
-    fn consumed_range(&self, st: &mut StreamState, start: u64, count: usize) {
-        if start <= st.consumed_to {
-            st.consumed_to = st.consumed_to.max(start + count as u64);
-        }
-        if !st.proof_sent
-            && st.eof
-            && st.consumed_to == st.pos
-            && let Some(cloud) = &self.shared.cloud
-        {
-            match cloud.target_consumed(self.entry) {
-                Ok(()) => st.proof_sent = true,
-                Err(error) => {
-                    tracing::debug!(%error, "stream consumption proof not persisted; retain received copy")
-                }
-            }
-        }
-    }
-
     fn current_size(&self) -> std::io::Result<u64> {
         self.metadata_size(self.shared.contents.metadata(self.entry)?)
     }
@@ -1314,9 +1290,6 @@ impl FileStream {
         }
         let size = self.current_size()?;
         if st.pos >= size {
-            st.eof = true;
-            // Seek 到末尾本身不等于读完整个文件。
-            st.completed |= size == 0;
             return Ok(0);
         }
         let want = (size - st.pos).min(buf.len() as u64) as usize;
@@ -1325,10 +1298,15 @@ impl FileStream {
             st.logged_caller = true;
             tracing::debug!(entry = self.entry, "native file reader started");
         }
-        // 对齐读取器与逻辑位置：往回需要重新打开，往前读掉中间的数据
+        // Only seek when opening anyway. A forward skip on an existing
+        // stream must retain its selected handle and authorization guard.
         if st.reader.is_none() || st.pos < st.reader_pos {
-            st.reader = Some(self.shared.contents.open(self.entry)?);
-            st.reader_pos = 0;
+            let (reader, position) = self.shared.contents.open_for_seek(self.entry, st.pos)?;
+            if position > st.pos {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            st.reader = Some(reader);
+            st.reader_pos = position;
         }
         let reader = st.reader.as_mut().expect("刚打开");
         let mut skip = st.pos - st.reader_pos;
@@ -1356,10 +1334,6 @@ impl FileStream {
         }
         st.reader_pos += done as u64;
         st.pos = st.reader_pos;
-        if st.pos >= size {
-            st.eof = true;
-        }
-        st.completed |= st.eof;
         Ok(done)
     }
 }
@@ -1377,12 +1351,8 @@ impl ISequentialStream_Impl for FileStream_Impl {
         let Ok(mut st) = self.st.lock() else {
             return STG_E_READFAULT;
         };
-        let start = st.pos;
         match self.read_into(&mut st, buf) {
             Ok(n) => {
-                if cb != 0 {
-                    self.consumed_range(&mut st, start, n);
-                }
                 tracing::trace!(requested = cb, read = n, offset = st.pos, "native file read");
                 if !pcbread.is_null() {
                     // SAFETY: 调用方提供的输出参数。
@@ -1429,7 +1399,6 @@ impl IStream_Impl for FileStream_Impl {
         let new = u64::try_from(new).map_err(|_| windows::core::Error::from(STG_E_INVALIDFUNCTION))?;
         tracing::trace!("Seek({dlibmove}, {}) {} → {new}", dworigin.0, self.name);
         st.pos = new;
-        st.eof = false;
         if !plibnewposition.is_null() {
             // SAFETY: 调用方提供的输出参数。
             unsafe { *plibnewposition = new };
@@ -1456,14 +1425,13 @@ impl IStream_Impl for FileStream_Impl {
         let mut result = Ok(());
         while left > 0 {
             let want = left.min(buf.len() as u64) as usize;
-            let (start, n) = {
+            let n = {
                 let mut st = self
                     .st
                     .lock()
                     .map_err(|_| windows::core::Error::from(STG_E_READFAULT))?;
-                let start = st.pos;
                 match self.read_into(&mut st, &mut buf[..want]) {
-                    Ok(n) => (start, n),
+                    Ok(n) => n,
                     Err(e) => {
                         tracing::warn!(target: "oink_file_diagnostics", file_stage = 21_u8,
                             file_object = self.shared.publication.observe(None).object, file_index = self.entry,
@@ -1476,9 +1444,6 @@ impl IStream_Impl for FileStream_Impl {
                 }
             };
             if n == 0 {
-                if let Ok(mut st) = self.st.lock() {
-                    self.consumed_range(&mut st, start, 0);
-                }
                 break;
             }
             read += n as u64;
@@ -1493,9 +1458,6 @@ impl IStream_Impl for FileStream_Impl {
             if w != n as u32 {
                 result = Err(STG_E_WRITEFAULT.into());
                 break;
-            }
-            if let Ok(mut st) = self.st.lock() {
-                self.consumed_range(&mut st, start, n);
             }
             left -= n as u64;
             if n < want {
@@ -1638,8 +1600,11 @@ fn mta_stream(stream: FileStream) -> windows::core::Result<IStream> {
     let packet = rx
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| windows::core::Error::from(STG_E_READFAULT))??;
-    // SAFETY: 封送数据流来自 CoMarshalInterThreadInterfaceInStream，只解封一次。
-    unsafe { CoGetInterfaceAndReleaseStream::<_, IStream>(&packet.0) }
+    // CoGetInterfaceAndReleaseStream 无论成败都会释放这个流，而 windows crate 只借用它。
+    // 所以这里不能再让它析构，否则会重复释放，写坏堆内存。
+    let packet = ManuallyDrop::new(packet.0);
+    // SAFETY: 封送数据流来自 CoMarshalInterThreadInterfaceInStream，只解封一次，所有权交给系统。
+    unsafe { CoGetInterfaceAndReleaseStream::<_, IStream>(&*packet) }
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -2185,13 +2150,147 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn native_seek_and_sequential_skip_have_identical_ole_results() {
+        use crate::content::namespace::{Files, Namespace};
+        use crate::model::{ContentSize, DirectoryCursor, DirectoryPage, FileNode, NodeId, NodeKind, Unavailable};
+        use std::io::{self, Read};
+
+        const SIZE: usize = 256 * 1024 + 13;
+        struct Source {
+            native: bool,
+            starts: Mutex<Vec<u64>>,
+            cancelled: AtomicBool,
+            size: AtomicUsize,
+            reads: Arc<AtomicUsize>,
+        }
+        struct Body(io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
+        impl Read for Body {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                let count = self.0.read(bytes)?;
+                self.1.fetch_add(count, Ordering::Relaxed);
+                Ok(count)
+            }
+        }
+        impl Namespace for Source {
+            fn roots(&self) -> Vec<FileNode> {
+                vec![self.select(NodeId(7)).unwrap()]
+            }
+            fn list(&self, _: NodeId, _: Option<DirectoryCursor>) -> io::Result<DirectoryPage> {
+                unreachable!()
+            }
+            fn select(&self, id: NodeId) -> io::Result<FileNode> {
+                assert_eq!(id, NodeId(7));
+                Ok(FileNode {
+                    id,
+                    parent: None,
+                    name: "file".into(),
+                    kind: NodeKind::File,
+                    version: 1,
+                    size: ContentSize::Known(self.size.load(Ordering::SeqCst) as u64),
+                    modified_ms: None,
+                    exec_bits: None,
+                })
+            }
+            fn native_open(&self, id: NodeId, offset: u64) -> Option<io::Result<crate::FileReader>> {
+                self.native.then(|| self.open(id, 1, offset))
+            }
+            fn open(&self, id: NodeId, version: u64, offset: u64) -> io::Result<crate::FileReader> {
+                assert_eq!((id, version), (NodeId(7), 1));
+                self.starts.lock().unwrap().push(offset);
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return Err(crate::content::unavailable(Unavailable::Cancelled));
+                }
+                let mut body = io::Cursor::new((0..SIZE).map(|i| (i % 251) as u8).collect());
+                body.set_position(offset);
+                Ok(Box::new(Body(body, self.reads.clone())))
+            }
+            fn cancel(&self) {
+                assert!(!self.cancelled.swap(true, Ordering::SeqCst));
+            }
+        }
+        let run = |native| {
+            let source = Arc::new(Source {
+                native,
+                starts: Mutex::new(Vec::new()),
+                cancelled: AtomicBool::new(false),
+                size: AtomicUsize::new(SIZE),
+                reads: Arc::new(AtomicUsize::new(0)),
+            });
+            let files = Files::new(source.clone(), crate::sync::files::TargetOs::Windows).unwrap();
+            let (mut file, _) = stream(SIZE as u64, &[]);
+            file.declared_size = Some(file.size);
+            Arc::get_mut(&mut file.shared).unwrap().contents = files.clone();
+            let ole: IStream = file.into();
+            let mut results = Vec::new();
+            // SAFETY: direct local COM object. All buffers and counters outlive their calls.
+            unsafe {
+                let mut stat = STATSTG::default();
+                ole.Stat(&mut stat, STATFLAG_NONAME).unwrap();
+                assert_eq!(stat.cbSize, SIZE as u64);
+                for (offset, origin, request) in [
+                    (-4, STREAM_SEEK_END, 8),
+                    (2, STREAM_SEEK_SET, 3),
+                    (0, STREAM_SEEK_CUR, 2),
+                    (17, STREAM_SEEK_CUR, 5),
+                    (1, STREAM_SEEK_END, 2),
+                    (0, STREAM_SEEK_SET, 0),
+                ] {
+                    let mut position = 0;
+                    ole.Seek(offset, origin, Some(&mut position)).unwrap();
+                    let mut bytes = [0u8; 8];
+                    let mut count = 99;
+                    let hr = ole.Read(bytes.as_mut_ptr().cast(), request, Some(&mut count));
+                    let mut after = 0;
+                    ole.Seek(0, STREAM_SEEK_CUR, Some(&mut after)).unwrap();
+                    assert_eq!(after, position + u64::from(count));
+                    results.push((position, hr, count, bytes));
+                }
+                assert_eq!(results[0].2, 4);
+                assert_eq!(
+                    source.reads.load(Ordering::Relaxed),
+                    if native { 31 } else { SIZE + 29 }
+                );
+                source.size.store(SIZE + 1, Ordering::SeqCst);
+                let mut byte = 0u8;
+                let mut count = 99;
+                assert_eq!(ole.Read((&raw mut byte).cast(), 1, Some(&mut count)), STG_E_READFAULT);
+                assert_eq!(count, 0);
+                source.size.store(SIZE, Ordering::SeqCst);
+                files.cancel();
+                assert_eq!(ole.Read((&raw mut byte).cast(), 1, Some(&mut count)), STG_E_READFAULT);
+                assert_eq!(count, 0);
+                let mut position = 99;
+                ole.Seek(0, STREAM_SEEK_CUR, Some(&mut position)).unwrap();
+                assert_eq!(position, 0);
+            }
+            drop(ole);
+            let expected = if native { [(SIZE - 4) as u64, 2, 0] } else { [0; 3] };
+            assert_eq!(*source.starts.lock().unwrap(), expected);
+            results
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn copy_to_read_only_target_reports_read_count_and_write_error() {
+        let (source, memory) = stream(4, b"abcd");
+        let source: IStream = source.into();
+        let target: IStream = stream(0, b"").0.into();
+        let (mut read, mut written) = (0, 99);
+        // SAFETY: both COM objects and counters live through this synchronous call.
+        let result = unsafe { source.CopyTo(&target, 4, Some(&mut read), Some(&mut written)) };
+        assert_eq!(result.unwrap_err().code(), STG_E_ACCESSDENIED);
+        assert_eq!((read, written), (4, 0));
+        drop(source);
+        assert_eq!(memory.cancels.load(Ordering::SeqCst), 0);
+    }
+    #[test]
     fn full_read_then_rewind_does_not_cancel() {
         let (s, memory) = stream(4, b"abcd");
         {
             let mut st = s.st.lock().unwrap();
             assert_eq!(s.read_into(&mut st, &mut [0; 8]).unwrap(), 4);
             st.pos = 0;
-            st.eof = false; // Explorer 在读取完整个流后 Seek(0)，然后释放。
         }
         drop(s);
         assert_eq!(memory.cancels.load(Ordering::SeqCst), 0);
@@ -2220,7 +2319,7 @@ pub(super) mod tests {
         assert_eq!(s.read_into(&mut st, &mut []).unwrap(), 0);
         st.pos = 100;
         assert_eq!(s.read_into(&mut st, &mut [0; 4]).unwrap(), 0);
-        assert!(!st.completed);
+        assert_eq!(st.pos, 100);
         assert_eq!(memory.opens.load(Ordering::SeqCst), 0);
     }
     #[test]

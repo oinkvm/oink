@@ -116,14 +116,32 @@ fn recovered(
             return None;
         }
     }
+    let capsule = oink_crash::capsule::recover_with_capability(
+        &dir.join("capsule.bin"),
+        consent,
+        manifest,
+        now(),
+        grant.capability,
+    );
+    // The OS report has the throw stack, the capsule has the exception's name.
+    if let Some((crash, _)) = &mut native
+        && let Some(thrown) = &mut crash.objc_exception
+        && let Some((capsule, _)) = &capsule
+        && let Some(named) = &capsule.objc_exception
+    {
+        thrown.name = named.name;
+    }
     native.or_else(|| {
-        oink_crash::capsule::recover_with_capability(
-            &dir.join("capsule.bin"),
-            consent,
-            manifest,
-            now(),
-            grant.capability,
-        )
+        // The C capsule reserves its last bytes for the exception name. The
+        // matched grant already holds the exact OS version from arming time.
+        let (mut crash, at) = capsule?;
+        if crash.component != Component::FileProvider
+            || crash.build.os_version_class != grant.build.os_version_class.broad()
+        {
+            return None;
+        }
+        crash.build = grant.build;
+        Some((crash, at))
     })
 }
 impl Inbox {
@@ -168,7 +186,7 @@ impl Inbox {
             agent_launched_at: oink_crash::macos::process_launch(std::process::id()).ok_or(Error::Invalid)?,
             armed_at: now(),
             debug_id: image.debug_id,
-            build: ingress.build,
+            build: projections::crash_build(ingress.build, consent),
         };
         let wake = ingress.clone();
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -291,7 +309,7 @@ mod tests {
             component: Component::FileProvider,
             image: ImageSlot::FileProvider,
             debug_id: [7; 16],
-            build: owner.ingress.build,
+            build: inbox.grant.build,
         };
         let bytes = serde_json::to_vec(&serde_json::json!({
             "schema":1, "capability":inbox.grant.capability, "lifetime":lifetime,

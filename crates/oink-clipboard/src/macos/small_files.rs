@@ -348,7 +348,7 @@ impl SmallFiles {
                     Err(error) => return Err(error),
                 }
             };
-            let mut reader = content::terminal_reader(self.files.open(node.id, node.version, 0)?);
+            let mut reader = content::terminal_reader(self.files.open_selected(&node)?);
             let mut copied = 0u64;
             let mut buffer = [0u8; 64 * 1024];
             loop {

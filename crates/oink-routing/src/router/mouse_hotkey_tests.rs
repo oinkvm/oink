@@ -297,8 +297,7 @@ fn detached_capture_retires_consumed_mouse_generation_and_deferred_pause() {
     );
 }
 
-#[test]
-fn mouse_lock_escape_is_a_hold_and_consumes_both_edges() {
+fn remote_focus() -> (Router, DeviceId) {
     let mut r = router(true);
     let peer = DeviceId([2; 32]);
     assert!(r.input_message(
@@ -314,6 +313,68 @@ fn mouse_lock_escape_is_a_hold_and_consumes_both_edges() {
         }),
         1,
     ));
+    (r, peer)
+}
+
+#[test]
+fn mouse_chord_takes_precedence_over_lock_escape_until_button_release() {
+    let (mut r, peer) = remote_focus();
+    r.set_hotkeys(vec![
+        HotkeyBinding {
+            chord: crate::Chord::parse(&["Mouse4"]).unwrap(),
+            action: "lock_escape".into(),
+        },
+        HotkeyBinding {
+            chord: crate::Chord::parse(&["Ctrl", "Mouse4"]).unwrap(),
+            action: "return_pointer_home".into(),
+        },
+    ]);
+    let ctrl = |pressed| InputEvent::Key {
+        code: KeyCode::LEFT_CTRL,
+        pressed,
+    };
+    event(&mut r, ctrl(true));
+    r.drain_outputs();
+    assert_eq!(button(&mut r, MouseButton::Back, true), Disposition::Swallow);
+    // Releasing Ctrl first must not turn the held button into an escape.
+    event(&mut r, ctrl(false));
+    assert_eq!(button(&mut r, MouseButton::Back, false), Disposition::Swallow);
+    let outputs = r.drain_outputs();
+    assert_eq!(
+        outputs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Status(StatusEvent::Hotkey { action }) => Some(action.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["return_pointer_home"]
+    );
+    assert!(!outputs.iter().any(|o| matches!(
+        o,
+        Output::Send {
+            msg: Message::Control(ControlMsg::LockEscape { .. }) | Message::Input(InputMsg::Button { .. }),
+            ..
+        }
+    )));
+
+    // A fresh press without Ctrl still opens and closes the escape gate.
+    for pressed in [true, false] {
+        assert_eq!(button(&mut r, MouseButton::Back, pressed), Disposition::Swallow);
+        assert!(r.drain_outputs().iter().any(|o| matches!(
+            o,
+            Output::Send {
+                to,
+                msg: Message::Control(ControlMsg::LockEscape { held }),
+                ..
+            } if *to == peer && *held == pressed
+        )));
+    }
+}
+
+#[test]
+fn mouse_lock_escape_is_a_hold_and_consumes_both_edges() {
+    let (mut r, peer) = remote_focus();
     r.set_hotkeys(vec![HotkeyBinding {
         chord: crate::Chord::parse(&["Mouse4"]).unwrap(),
         action: "lock_escape".into(),
@@ -342,21 +403,7 @@ fn mouse_lock_escape_is_a_hold_and_consumes_both_edges() {
 
 #[test]
 fn mouse_lock_escape_uses_mouse_source_when_keyboard_is_local() {
-    let mut r = router(true);
-    let peer = DeviceId([2; 32]);
-    assert!(r.input_message(
-        peer,
-        Packet::Control(ControlMsg::FocusState {
-            epoch: 1,
-            holder: peer,
-            lock_state: None,
-            scope: Some(FocusScope {
-                members: vec![(r.me(), r.routing_session()), (peer, [2; 16])],
-            }),
-            session: Some([2; 16]),
-        }),
-        1,
-    ));
+    let (mut r, peer) = remote_focus();
     let mut settings = r.cfg.settings.clone();
     settings.keyboard_mode = InputMode::Local;
     r.set_settings(settings);

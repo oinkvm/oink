@@ -25,50 +25,111 @@ pub struct Model {
 
 fn label(language: UiLanguage, id: &str) -> &'static str {
     let text = match id {
-        "keyboard" => ["Keyboard", "键盘", "キーボード", "키보드"],
-        "mouse" => ["Mouse", "鼠标", "マウス", "마우스"],
-        "game" => ["Game mode", "游戏模式", "ゲームモード", "게임 모드"],
-        "microphone" => ["Microphone", "麦克风", "マイク", "마이크"],
-        "audio" => ["Audio", "音频", "オーディオ", "오디오"],
-        "keyboard-disabled" | "mouse-disabled" => ["Disabled", "禁用", "無効", "비활성화"],
-        "keyboard-local" | "mouse-local" | "audio-local" | "microphone-local" => ["Local", "本地", "ローカル", "로컬"],
-        "keyboard-shared" | "mouse-shared" | "microphone-shared" => ["Shared", "共享", "共有", "공유"],
-        "game-auto" => ["Automatic", "自动", "自動", "자동"],
-        "game-on" => ["On", "开启", "オン", "켜기"],
-        "game-off" => ["Off", "关闭", "オフ", "끄기"],
-        "audio-forward" => ["Forward", "转发", "転送", "전달"],
-        "audio-exit" => ["Audio exit", "出口", "音声出力先", "오디오 출력"],
-        "lock" => ["Lock pointer", "锁定指针", "ポインターをロック", "포인터 잠금"],
+        "keyboard" => ["Keyboard", "键盘", "キーボード", "키보드", "鍵盤", "Teclado"],
+        "mouse" => ["Mouse", "鼠标", "マウス", "마우스", "滑鼠", "Mouse"],
+        "game" => [
+            "Game mode",
+            "游戏模式",
+            "ゲームモード",
+            "게임 모드",
+            "遊戲模式",
+            "Modo de jogo",
+        ],
+        "microphone" => ["Microphone", "麦克风", "マイク", "마이크", "麥克風", "Microfone"],
+        "audio" => ["Audio", "音频", "オーディオ", "오디오", "音訊", "Áudio"],
+        "keyboard-disabled" | "mouse-disabled" => ["Disabled", "禁用", "無効", "비활성화", "停用", "Desativar"],
+        "keyboard-local" | "mouse-local" | "audio-local" | "microphone-local" => {
+            ["Local", "本地", "ローカル", "로컬", "本地", "Local"]
+        }
+        "keyboard-shared" | "mouse-shared" | "microphone-shared" => {
+            ["Shared", "共享", "共有", "공유", "共享", "Compartilhar"]
+        }
+        "game-auto" => ["Automatic", "自动", "自動", "자동", "自動", "Automático"],
+        "game-on" => ["On", "开启", "オン", "켜기", "開啟", "Ativado"],
+        "game-off" => ["Off", "关闭", "オフ", "끄기", "關閉", "Desativado"],
+        "audio-forward" => ["Forward", "转发", "転送", "전달", "轉送", "Redirecionar"],
+        "audio-exit" => ["Audio exit", "出口", "音声出力先", "오디오 출력", "出口", "Saída"],
+        "lock" => [
+            "Lock pointer",
+            "锁定指针",
+            "ポインターをロック",
+            "포인터 잠금",
+            "鎖定指標",
+            "Travar ponteiro",
+        ],
         "unlock" => [
             "Unlock pointer",
             "解锁指针",
             "ポインターのロックを解除",
             "포인터 잠금 해제",
+            "解鎖指標",
+            "Destravar ponteiro",
         ],
         "hide-screens" => [
             "Hide all screens",
             "隐藏全部屏幕",
             "すべての画面を隠す",
             "모든 화면 숨기기",
+            "隱藏全部螢幕",
+            "Ocultar todas as telas",
         ],
         "show-screens" => [
             "Show all screens",
             "显示全部屏幕",
             "すべての画面を表示",
             "모든 화면 표시",
+            "顯示全部螢幕",
+            "Mostrar todas as telas",
         ],
-        "pause" => ["Pause sharing", "暂停共享", "共有を一時停止", "공유 일시 중지"],
-        "resume" => ["Resume sharing", "恢复共享", "共有を再開", "공유 재개"],
-        "show" => ["Show main window", "显示主界面", "メインウインドウを表示", "주 창 표시"],
-        "about" => ["About Oink", "关于 Oink", "Oink について", "Oink 정보"],
-        "quit" => ["Quit Oink", "退出 Oink", "Oink を終了", "Oink 종료"],
-        _ => ["", "", "", ""],
+        "pause" => [
+            "Pause sharing",
+            "暂停共享",
+            "共有を一時停止",
+            "공유 일시 중지",
+            "暫停共享",
+            "Pausar compartilhamento",
+        ],
+        "resume" => [
+            "Resume sharing",
+            "恢复共享",
+            "共有を再開",
+            "공유 재개",
+            "恢復共享",
+            "Retomar compartilhamento",
+        ],
+        "show" => [
+            "Show main window",
+            "显示主界面",
+            "メインウインドウを表示",
+            "주 창 표시",
+            "顯示主視窗",
+            "Mostrar janela principal",
+        ],
+        "about" => [
+            "About Oink",
+            "关于 Oink",
+            "Oink について",
+            "Oink 정보",
+            "關於 Oink",
+            "Sobre o Oink",
+        ],
+        "quit" => [
+            "Quit Oink",
+            "退出 Oink",
+            "Oink を終了",
+            "Oink 종료",
+            "結束 Oink",
+            "Encerrar o Oink",
+        ],
+        _ => ["", "", "", "", "", ""],
     };
     text[match language {
         UiLanguage::SimplifiedChinese => 1,
         UiLanguage::Japanese => 2,
         UiLanguage::Korean => 3,
-        _ => 0,
+        UiLanguage::TraditionalChinese => 4,
+        UiLanguage::BrazilianPortuguese => 5,
+        UiLanguage::English | UiLanguage::Auto => 0,
     }]
 }
 fn invokable(action: Option<&CardAction>) -> bool {
@@ -524,6 +585,72 @@ mod tests {
         assert_eq!(item(&menu, "audio-forward").label, "转发");
         assert!(!item(&menu, "audio-forward").enabled);
     }
+
+    #[test]
+    fn every_menu_label_is_translated_in_every_language() {
+        const IDS: [&str; 26] = [
+            "keyboard",
+            "mouse",
+            "game",
+            "microphone",
+            "audio",
+            "keyboard-disabled",
+            "mouse-disabled",
+            "keyboard-local",
+            "mouse-local",
+            "audio-local",
+            "microphone-local",
+            "keyboard-shared",
+            "mouse-shared",
+            "microphone-shared",
+            "game-auto",
+            "game-on",
+            "game-off",
+            "audio-forward",
+            "audio-exit",
+            "lock",
+            "unlock",
+            "hide-screens",
+            "show-screens",
+            "pause",
+            "resume",
+            "show",
+        ];
+        // Every id the model can emit must be in the list above.
+        let menu = model(&cards(), UiLanguage::English);
+        for id in menu
+            .groups
+            .iter()
+            .flat_map(|g| std::iter::once(g.id).chain(g.items.iter().map(|i| i.id)))
+            .chain(menu.tasks.iter().map(|i| i.id))
+        {
+            assert!(IDS.contains(&id) || ["about", "quit"].contains(&id), "{id}");
+        }
+        for language in [
+            UiLanguage::English,
+            UiLanguage::SimplifiedChinese,
+            UiLanguage::TraditionalChinese,
+            UiLanguage::Japanese,
+            UiLanguage::Korean,
+            UiLanguage::BrazilianPortuguese,
+        ] {
+            for id in IDS.into_iter().chain(["about", "quit"]) {
+                let text = label(language, id);
+                assert!(!text.trim().is_empty(), "{language:?} {id}");
+                // Portuguese spells "Mouse" and "Local" like English.
+                let same = language == UiLanguage::BrazilianPortuguese && (id == "mouse" || id.ends_with("-local"));
+                if language != UiLanguage::English && !same {
+                    assert_ne!(text, label(UiLanguage::English, id), "{language:?} {id}");
+                }
+            }
+        }
+        let menu = model(&cards(), UiLanguage::TraditionalChinese);
+        assert_eq!(
+            menu.groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>()[..3],
+            ["鍵盤", "滑鼠", "遊戲模式"]
+        );
+        assert_eq!(item(&menu, "quit").label, "結束 Oink");
+    }
 }
 
 #[cfg(test)]
@@ -726,8 +853,10 @@ mod startup_menu_tests {
         for language in [
             UiLanguage::English,
             UiLanguage::SimplifiedChinese,
+            UiLanguage::TraditionalChinese,
             UiLanguage::Japanese,
             UiLanguage::Korean,
+            UiLanguage::BrazilianPortuguese,
         ] {
             let menu = disconnected_model(language);
             assert!(menu.groups.is_empty());

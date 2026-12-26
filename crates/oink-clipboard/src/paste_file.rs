@@ -92,10 +92,14 @@ pub fn text_bytes(text: &str, windows: bool) -> Vec<u8> {
     }
 }
 pub fn stem(kind: Kind, language: &str, timestamp: &str) -> String {
+    // The caller passes the resolved UI language tag; any other Chinese tag keeps
+    // the Simplified names it had before Traditional Chinese was added.
     let labels = match language.split('-').next().unwrap_or(language) {
+        "zh" if language == "zh-Hant" => ["貼上的圖片", "貼上的格式化文字", "貼上的文字"],
         "zh" => ["粘贴的图片", "粘贴的富文本", "粘贴的文本"],
         "ja" => ["貼り付けた画像", "貼り付けたリッチテキスト", "貼り付けたテキスト"],
         "ko" => ["붙여넣은 이미지", "붙여넣은 서식 있는 텍스트", "붙여넣은 텍스트"],
+        "pt" => ["Imagem colada", "Texto formatado colado", "Texto colado"],
         _ => ["Pasted image", "Pasted rich text", "Pasted text"],
     };
     format!(
@@ -156,6 +160,11 @@ pub fn save(
             let namespace = provider
                 .namespace()
                 .ok_or_else(|| io::Error::other("clipboard files unavailable"))?;
+            // Local::list discovers children lazily, including a newly created
+            // output folder. Check all roots before even fulfilling promises.
+            if namespace.contains_local_destination(directory)? {
+                return Ok(vec![]);
+            }
             namespace.prepare()?;
             let mut paths = Vec::new();
             for node in namespace.roots() {
@@ -413,9 +422,12 @@ mod tests {
     fn filenames_follow_each_ui_language() {
         for (language, label) in [
             ("zh-CN", "粘贴的图片"),
+            ("zh-Hans", "粘贴的图片"),
+            ("zh-Hant", "貼上的圖片"),
             ("en", "Pasted image"),
             ("ja", "貼り付けた画像"),
             ("ko", "붙여넣은 이미지"),
+            ("pt-BR", "Imagem colada"),
         ] {
             assert_eq!(
                 stem(Kind::Image, language, "2026-11-06 09.30.12"),
@@ -514,6 +526,86 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
         }
     }
+    #[test]
+    fn pasting_inside_any_selected_local_folder_skips_the_entire_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("folder");
+        let child = root.join("child");
+        let other = temp.path().join("other.txt");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        std::fs::write(&other, b"y").unwrap();
+
+        let single = local_files(&[&root]);
+        assert!(save(&single, &root, "en", "time", cfg!(windows)).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        let mixed = local_files(&[&other, &root]);
+        assert!(save(&mixed, &child, "en", "time", cfg!(windows)).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&child).unwrap().count(), 0);
+
+        let paths = save(&single, temp.path(), "en", "time", cfg!(windows)).unwrap();
+        assert_eq!(paths, [temp.path().join("folder (2)")]);
+        assert_eq!(std::fs::read(paths[0].join("a.txt")).unwrap(), b"x");
+        assert!(paths[0].join("child").is_dir());
+    }
+
+    fn local_files(paths: &[&Path]) -> Fixture {
+        use crate::content::namespace::{Local, Namespace};
+        let roots = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| (NodeId(i as u64 + 1), path.to_path_buf()))
+            .collect();
+        let files = Local::clipboard(roots).unwrap();
+        let mut inventory = inventory(&[]);
+        inventory.roots = files.roots();
+        Fixture {
+            inventory,
+            bytes: vec![],
+            files: Some(files),
+        }
+    }
+
+    #[test]
+    fn local_folder_check_resolves_source_and_destination_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("folder");
+        let child = root.join("child");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir_all(&child).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&alias)
+                .arg(&root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let real = local_files(&[&root]);
+        let linked = local_files(&[&alias]);
+        assert!(
+            save(&real, &alias.join("child"), "en", "time", cfg!(windows))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(save(&linked, &child, "en", "time", cfg!(windows)).unwrap().is_empty());
+        let alternate_case = temp.path().join("FOLDER/child");
+        if alternate_case.is_dir() {
+            assert!(
+                save(&real, &alternate_case, "en", "time", cfg!(windows))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(std::fs::read_dir(child).unwrap().count(), 0);
+    }
+
     #[test]
     fn files_beat_images_and_copy_a_folder_without_overwriting() {
         let source = tempfile::tempdir().unwrap();

@@ -12,11 +12,11 @@ fn uuid(bytes: &[u8; 16]) -> String {
 pub fn encode(report: &AdmittedReport) -> Result<Vec<u8>> {
     report.validate()?;
     let build = report.report.build();
-    let os = match build.os_version_class {
+    let os = match build.os_version_class.broad() {
         OsVersionClass::Windows10 => "windows10".into(),
         OsVersionClass::Windows11 => "windows11".into(),
         OsVersionClass::MacOSMajor(v) => format!("macos_{v}"),
-        OsVersionClass::Unknown => "unknown".into(),
+        _ => "unknown".into(),
     };
     let mut tags = json!({"schema_version":SCHEMA_VERSION,"policy_version":POLICY_VERSION,"os_version_class":os});
     let release = match report.source_revision {
@@ -42,6 +42,9 @@ pub fn encode(report: &AdmittedReport) -> Result<Vec<u8>> {
             }
             tags["component"] = json!(c.component);
             tags["crash_kind"] = json!(c.crash_kind);
+            if let Some(thread) = &c.thread {
+                tags["crash_thread"] = json!(thread);
+            }
             let mut images = Vec::<Value>::new();
             let mut project = |source: Vec<&Frame>| -> Vec<Value> {
                 let mut frames: Vec<Value> = source.into_iter().map(|f| match f {
@@ -49,7 +52,7 @@ pub fn encode(report: &AdmittedReport) -> Result<Vec<u8>> {
                     let mut id = uuid(debug_id);
                     if *debug_age != 0 { id.push_str(&format!("-{debug_age:x}")); }
                     let index = images.iter().position(|i| i["debug_id"] == id).unwrap_or_else(|| {
-                        let windows = code_id.is_some() || matches!(build.os_version_class, OsVersionClass::Windows10 | OsVersionClass::Windows11);
+                        let windows = code_id.is_some() || matches!(build.os_version_class.broad(), OsVersionClass::Windows10 | OsVersionClass::Windows11);
                         // Labels come exclusively from shipped-code enums. Relative mode
                         // identifies a debug image without exporting an ASLR load address.
                         let mut value = json!({"type":if windows {"pe"} else {"macho"}, "debug_id":id,
@@ -62,6 +65,13 @@ pub fn encode(report: &AdmittedReport) -> Result<Vec<u8>> {
                     });
                     json!({"instruction_addr":format!("0x{offset:x}"), "addr_mode":format!("rel:{index}"), "in_app":true})
                 }
+                // No image or address: the name and offset are the whole location, and
+                // looking up a vendor symbol for it is left to the reader.
+                Frame::System { module, offset } => json!({
+                    "package":module,
+                    "function":if module.is_other() { module.as_str().to_owned() } else { format!("{}+0x{offset:x}", module.as_str()) },
+                    "in_app":false,
+                }),
                 Frame::Script { script: ScriptSlot::Main, line, column } =>
                     json!({"filename":"app:///main.js","lineno":line,"colno":column,"in_app":true}),
             }).collect();
@@ -99,6 +109,32 @@ pub fn encode(report: &AdmittedReport) -> Result<Vec<u8>> {
             exceptions.push(exception);
             event["exception"] = json!({"values":exceptions});
             event["contexts"] = json!({"oink_crash":{"type":"oink_crash","exception_code":c.exception_code,"stack_available":!frames.is_empty(),"callsite":c.callsite,"line":c.line,"column":c.column}});
+            // Use the stored crash version even after an OS upgrade. No host,
+            // kernel banner or other machine metadata enters Sentry's OS context.
+            match build.os_version_class {
+                OsVersionClass::WindowsBuild {
+                    major,
+                    minor,
+                    build,
+                    ubr,
+                } => {
+                    event["contexts"]["os"] = json!({"type":"os","name":"Windows",
+                        "version":format!("{major}.{minor}.{build}.{ubr}"),"build":format!("{build}.{ubr}")});
+                }
+                OsVersionClass::MacOSBuild {
+                    major,
+                    minor,
+                    patch,
+                    build,
+                } => {
+                    let version = match patch {
+                        Some(patch) => format!("{major}.{minor}.{patch}"),
+                        None => format!("{major}.{minor}"),
+                    };
+                    event["contexts"]["os"] = json!({"type":"os","name":"macOS","version":version,"build":build});
+                }
+                _ => {}
+            }
             if let Some(source) = &c.source {
                 event["contexts"]["oink_crash"]["file"] = json!(source.as_str());
             }
@@ -373,6 +409,38 @@ mod tests {
         assert!(event["contexts"]["oink_crash"].get("native_frames").is_none());
     }
     #[test]
+    fn a_stack_overflow_names_its_thread_and_system_code_but_nothing_unlisted() {
+        let mut crash = SafeCrash::empty(
+            BuildContext {
+                os_version_class: OsVersionClass::Windows11,
+                ..context().build
+            },
+            Component::Agent,
+            CrashKind::NativeException,
+            ExceptionClass::StackOverflow,
+        );
+        crash.exception_code = Some(0xc000_00fd);
+        crash.thread = Some(ThreadName::identify("oink-dnd"));
+        crash.frames[0][0] = Some(Frame::system(SystemModule::identify("ntdll.dll"), 0x1234));
+        crash.frames[0][1] = Some(Frame::system(SystemModule::identify("poison.dll"), 0x5678));
+        let admitted = AdmittedReport::new(Report::SafeCrash(crash.clone()), 3600).unwrap();
+        let bytes = encode_persisted(&serde_json::to_vec(&admitted).unwrap()).unwrap();
+        let event: Value = serde_json::from_slice(bytes.split(|b| *b == b'\n').nth(2).unwrap()).unwrap();
+        let exception = &event["exception"]["values"][0];
+        assert_eq!(exception["type"], "stack_overflow");
+        assert_eq!(event["tags"]["crash_thread"], "oink-dnd");
+        assert_eq!(
+            exception["stacktrace"]["frames"],
+            json!([
+                {"package":"other","function":"other","in_app":false},
+                {"package":"ntdll.dll","function":"ntdll.dll+0x1234","in_app":false},
+            ])
+        );
+        assert!(event.get("debug_meta").is_none());
+        crash.crash_kind = CrashKind::RustPanic;
+        assert!(Report::SafeCrash(crash).validate().is_err());
+    }
+    #[test]
     fn pe_frames_keep_pdb_age_and_code_identity() {
         let mut crash = SafeCrash::empty(
             BuildContext {
@@ -404,6 +472,64 @@ mod tests {
         poison["report"]["data"]["frames"][0][0]["module_path"] = json!("PRIVATE");
         assert!(encode_persisted(&serde_json::to_vec(&poison).unwrap()).is_err());
     }
+    #[test]
+    fn queued_crashes_send_only_the_typed_os_context_and_the_existing_broad_tag() {
+        for (os_version_class, tag, expected) in [
+            (
+                OsVersionClass::WindowsBuild {
+                    major: 10,
+                    minor: 0,
+                    build: 26100,
+                    ubr: 2605,
+                },
+                "windows11",
+                json!({"type":"os","name":"Windows","version":"10.0.26100.2605","build":"26100.2605"}),
+            ),
+            (
+                OsVersionClass::WindowsBuild {
+                    major: 10,
+                    minor: 0,
+                    build: 19045,
+                    ubr: 0,
+                },
+                "windows10",
+                json!({"type":"os","name":"Windows","version":"10.0.19045.0","build":"19045.0"}),
+            ),
+            (
+                OsVersionClass::macos("27.2.1", Some("26C1234b")),
+                "macos_27",
+                json!({"type":"os","name":"macOS","version":"27.2.1","build":"26C1234b"}),
+            ),
+            (
+                OsVersionClass::macos("15.0", Some("24A335")),
+                "macos_15",
+                json!({"type":"os","name":"macOS","version":"15.0","build":"24A335"}),
+            ),
+        ] {
+            let build = BuildContext {
+                os_version_class,
+                ..context().build
+            };
+            let crash = SafeCrash::empty(
+                build,
+                Component::Agent,
+                CrashKind::NativeException,
+                ExceptionClass::StackOverflow,
+            );
+            let admitted = AdmittedReport::new(Report::SafeCrash(crash), 3600).unwrap();
+            let bytes = encode_persisted(&serde_json::to_vec(&admitted).unwrap()).unwrap();
+            let event: Value = serde_json::from_slice(bytes.split(|b| *b == b'\n').nth(2).unwrap()).unwrap();
+            assert_eq!(event["contexts"]["os"], expected);
+            assert_eq!(event["tags"]["os_version_class"], tag);
+            assert_eq!(event["contexts"]["oink_crash"]["stack_available"], false);
+            assert!(MeasurementContext { build, ..context() }.validate().is_err());
+            let mut poisoned = serde_json::to_value(&admitted).unwrap();
+            let stored = &mut poisoned["report"]["data"]["build"]["os_version_class"];
+            *stored = json!({"macos_build":{"major":27,"minor":2,"build":"private/path"}});
+            assert!(encode_persisted(&serde_json::to_vec(&poisoned).unwrap()).is_err());
+        }
+    }
+
     #[test]
     fn queued_crash_retains_its_source_suffix_independently_of_the_sender_build() {
         let mut admitted = AdmittedReport::new(
@@ -483,6 +609,7 @@ mod tests {
             let bytes = encode_persisted(&spool).unwrap();
             let event: Value = serde_json::from_slice(bytes.split(|b| *b == b'\n').nth(2).unwrap()).unwrap();
             assert_eq!(event["type"], "transaction");
+            assert!(event["contexts"].get("os").is_none());
             assert_eq!(event["transaction"], metric.name());
             assert_eq!(event["spans"], json!([]));
             assert_eq!(event["contexts"]["trace"]["data"], json!({}));
@@ -591,6 +718,7 @@ mod tests {
             }
             assert_eq!(event["release"], "com.hachiwii.oink@1.2.3+4");
             if admitted.report.crash() {
+                assert!(event["contexts"].get("os").is_none(), "old crashes stay coarse");
                 assert_eq!(event["level"], "fatal");
                 assert_eq!(event["exception"]["values"][0]["mechanism"]["handled"], false);
             }
@@ -733,7 +861,7 @@ mod objc_privacy_tests {
         };
         crash.frames[0][0] = frame(24);
         let mut thrown = ObjcException {
-            name: ExceptionName::from_native(name),
+            name: ExceptionName::identify(name),
             frames: [[None; 32]; 2],
         };
         thrown.frames[0][0] = frame(48);
@@ -741,14 +869,14 @@ mod objc_privacy_tests {
         crash
     }
     #[test]
-    fn fatal_throw_has_its_own_symbolicatable_stack_and_identifier_only() {
+    fn fatal_throw_has_its_own_symbolicatable_stack_and_a_listed_name_only() {
         for (name, expected) in [
             ("NSInvalidArgumentException", "NSInvalidArgumentException"),
+            ("PrivateException", "other"),
             ("/Users/private/file", "other"),
             ("private reason text", "other"),
             ("原因", "other"),
             ("", "other"),
-            (&"a".repeat(129), "other"),
         ] {
             let report = AdmittedReport::new(Report::SafeCrash(crash(name)), 3600).unwrap();
             let bytes = encode(&report).unwrap();
@@ -765,12 +893,12 @@ mod objc_privacy_tests {
                 assert!(exception.get("reason").is_none());
                 assert_eq!(exception["mechanism"]["handled"], false);
             }
-            assert!(!String::from_utf8_lossy(&bytes).contains("private"));
+            assert!(!String::from_utf8_lossy(&bytes).to_lowercase().contains("private"));
             assert_eq!(event["tags"]["policy_version"], POLICY_VERSION);
         }
     }
     #[test]
-    fn persisted_report_cannot_smuggle_reason_or_nonidentifier_name() {
+    fn persisted_report_cannot_smuggle_reason_or_unlisted_name() {
         let report = AdmittedReport::new(Report::SafeCrash(crash("NSException")), 3600).unwrap();
         let clean = serde_json::to_value(report).unwrap();
         let mut poisoned = clean.clone();

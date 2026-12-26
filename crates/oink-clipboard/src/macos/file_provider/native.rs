@@ -217,30 +217,37 @@ impl Batch {
             .and_then(|key| key.to_str())
             .ok_or(io::ErrorKind::InvalidData)?;
         let manifest = linked_catalog_nodes(key, catalog)?;
+        if roots.is_empty() {
+            catalog.file_policies();
+            return Ok(());
+        }
+        let manifest = completed::Manifest::new(&manifest);
+        let arrived: HashSet<_> = catalog.arrived.iter().copied().collect();
+        let mut records = HashMap::new();
+        let mut children = HashMap::new();
+        for record in &catalog.records {
+            if let Some(node) = record.node {
+                records.entry(node).or_insert(record);
+            }
+            *children.entry(&record.parent).or_insert(0_u64) += 1;
+        }
         for root in roots {
             if catalog.failed.contains(&root.node) {
                 continue;
             }
-            let entries = completed::subtree(root.node, &manifest)?;
+            let entries = manifest.subtree(root.node)?;
             if entries.iter().all(|entry| {
-                catalog.arrived.contains(&entry.id)
+                arrived.contains(&entry.id)
                     && (entry.kind != NodeKind::Directory
-                        || catalog
-                            .records
-                            .iter()
-                            .find(|record| record.node == Some(entry.id.0))
-                            .is_some_and(|record| {
-                                record.children
-                                    == Some(
-                                        catalog.records.iter().filter(|child| child.parent == record.id).count() as u64
-                                    )
-                            }))
+                        || records.get(&entry.id.0).is_some_and(|record| {
+                            record.children == Some(children.get(&record.id).copied().unwrap_or_default())
+                        }))
             }) {
-                catalog.settlement.commit(&mut catalog.source, &root, &manifest)?;
-                tracing::debug!(
-                    items = entries.len(),
-                    "one-shot receive complete; FinalLocal without verification"
-                );
+                let items = entries.len();
+                catalog
+                    .settlement
+                    .commit_with(&mut catalog.source, &root, || Ok(entries))?;
+                tracing::debug!(items, "one-shot receive complete; FinalLocal without verification");
             }
         }
         catalog.file_policies();
@@ -880,6 +887,38 @@ mod tests {
         save_catalog(&batch.catalog, &batch.state.lock().unwrap().catalog).unwrap();
         (batch, descriptor)
     }
+    #[test]
+    fn closed_extension_socket_does_not_fail_the_one_shot_source() {
+        let root = tempfile::tempdir().unwrap();
+        let (batch, _) = one_shot_batch(root.path());
+        let file = root.path().join("received");
+        std::fs::write(&file, b"content").unwrap();
+        *batch.contents.lock().unwrap() = crate::content::namespace::Local::new(vec![(NodeId(1), file)]).unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = "a".repeat(64);
+        let bridge = Bridge {
+            port: address.port(),
+            batches: Mutex::new(HashMap::from([(key.clone(), batch.clone())])),
+        };
+        let mut client = TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        writeln!(
+            client,
+            "{}",
+            serde_json::json!({"operation":"read","batch":key,"token":"token","node":1})
+        )
+        .unwrap();
+        // Deterministic write failure while the source itself is still readable.
+        server.shutdown(Shutdown::Write).unwrap();
+        assert!(serve(server, &bridge).is_err());
+        assert_eq!(*batch.readers.lock().unwrap(), 0);
+        let saved: Catalog = serde_json::from_slice(&std::fs::read(&batch.catalog).unwrap()).unwrap();
+        assert!(saved.failed.is_empty() && saved.source.is_some());
+        assert!(saved.records.iter().any(|record| record.node == Some(1)));
+        batch.source_available(NodeId(1)).unwrap();
+    }
+
     #[test]
     fn build72_pending_receipt_recovery_keeps_complete_bytes_and_withdraws_missing_bytes() {
         for damage in [

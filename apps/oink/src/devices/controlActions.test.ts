@@ -8,7 +8,7 @@ afterEach(()=>vi.useRealTimers());
 const mouse=(desired:string):ControlAction=>({kind:'card',resource:'mouse',desired});
 const volume=(value:number,extra:Partial<Extract<ControlAction,{kind:'speakerVolume'}>>={}):ControlAction=>({kind:'speakerVolume',output:false,volume:value,muted:false,...extra});
 const value=(action:ControlAction)=>action.kind==='card'?action.desired:'mode' in action?action.mode:[action.volume,action.muted];
-function owner() {
+function owner(refresh = async () => {}) {
   const facts=new Map<string,{token:string;action:ControlAction}>();
   const writes:{id:string;device:string;action:ControlAction;token:string|null}[]=[];
   const fail=vi.fn(),show=vi.fn();
@@ -17,12 +17,20 @@ function owner() {
   const controller=new ControlActions({
     read:(device,action)=>({token:facts.get(key(device,action))?.token??'v1',matches:JSON.stringify(value(facts.get(key(device,action))?.action??mouse('shared')))===JSON.stringify(value(action))}),
     send:(id,device,action)=>{writes.push({id,device,action,token:facts.get(key(device,action))?.token??'v1'});return reply(id,action);},
-    refresh:async()=>{},show,fail,
+    refresh,show,fail,
   });
   const report=(action:ControlAction,token='v2',device='a')=>{facts.set(key(device,action),{token,action});controller.snapshot();};
   const complete=(index:number,result:DeviceControlResult={outcome:'applied'})=>controller.complete(writes[index].id,result);
   return {controller,writes,fail,show,report,complete,setReply:(next:typeof reply)=>{reply=next;}};
 }
+it.each([true,false])('only fetches cards if volume is still unconfirmed (reported=%s)',reported=>{
+  const refresh=vi.fn(async()=>{}),o=owner(refresh);
+  o.controller.set('a',volume(80));
+  if(reported)o.report(volume(80));
+  o.complete(0);
+  expect(refresh).toHaveBeenCalledTimes(reported?0:1);
+  o.controller.dispose();
+});
 it.each<ControlAction>([
   mouse('local'),{kind:'card',resource:'keyboard',desired:'disabled'},
   {kind:'card',resource:'clipboard',desired:'local'},{kind:'card',resource:'game',desired:'on'},

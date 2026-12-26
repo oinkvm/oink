@@ -72,13 +72,17 @@
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <!-- Never restart or prompt on install, upgrade, repair or silent runs.
          Only CheckMicrophoneRestart clears it, for an interactive uninstall
-         whose microphone removal needs a restart; the full-UI wizard's
+         with an owed restart; the full-UI wizard's
          Remove button also clears it (Dialogs.wxs) so that UI can prompt. -->
     <Property Id="REBOOT" Value="ReallySuppress" />
     <!-- Product builds can change without changing PE semver. Force the owned
          payload/receipt to match this MSI even when file versions are equal.
          No user data is an MSI component. Never use 'v' on a fresh install. -->
     <Property Id="REINSTALLMODE" Value="amus" />
+    <!-- Plain /i of an installed ProductCode otherwise leaves InputService
+         at Action: Null. Never turn an uninstall or a patch into a repair. -->
+    <SetProperty Id="REINSTALL" Action="RepairInstalledProduct" Value="ALL" Before="CostInitialize" Sequence="execute"
+                 Condition="Installed AND NOT REMOVE AND NOT REINSTALL AND NOT UPGRADINGPRODUCTCODE AND NOT PATCH AND NOT ADDLOCAL AND NOT RESUME" />
     <!-- Resolve from the system-known folder again in native preflight. No UI
          path selector and no user-supplied install directory are supported. -->
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -91,6 +95,7 @@
           <RegistryValue Root="HKLM" Key="$(var.RegistryKey)" Name="Build" Value="$(var.Build)" Type="integer" />
           <RegistryValue Root="HKLM" Key="$(var.RegistryKey)" Name="DisplayVersion" Value="$(var.DisplayVersion)" Type="string" />
           <RegistryValue Root="HKLM" Key="$(var.RegistryKey)" Name="ProductCode" Value="[ProductCode]" Type="string" />
+          <RemoveRegistryValue Id="RemoveUninstallIntentOnInstall" Root="HKLM" Key="$(var.RegistryKey)" Name="UninstallProductCode" />
           <RegistryValue Root="HKLM" Key="$(var.RegistryKey)" Name="DesktopShortcut" Value="[OINK_DESKTOP_SHORTCUT]" Type="string" />
           <RegistryValue Id="ArpDisplayVersion" Root="HKLM"
                          Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\[ProductCode]"
@@ -99,7 +104,11 @@
         <Component Id="InputService" Guid="*">
           <File Id="ServiceExe" Source="$(var.Payload)/$(var.ServiceExe)" KeyPath="yes" />
           <ServiceInstall Id="InputServiceInstall" Name="$(var.ServiceName)" DisplayName="$(var.ServiceDisplayName)"
-                          Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" Vital="yes" />
+                          Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" Vital="yes">
+            <!-- Keep the default interactive read/control rights and add only SERVICE_START (RP).
+                 Fresh installs and repairs apply the same service descriptor. -->
+            <PermissionEx Sddl="D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)" />
+          </ServiceInstall>
           <ServiceControl Id="InputServiceControl" Name="$(var.ServiceName)" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         </Component>
         <Component Id="UserEntry" Guid="*">
@@ -181,10 +190,24 @@
       </Component>
     </StandardDirectory>
     <Binary Id="InstallerCA" SourceFile="$(var.CustomAction)" />
+    <CustomAction Id="OpenCleanup" BinaryRef="InstallerCA" DllEntry="OpenCleanup" Execute="immediate" Return="ignore" />
     <CustomAction Id="CheckInstallPath" BinaryRef="InstallerCA" DllEntry="CheckInstallPath" Execute="immediate" Return="check" />
+    <CustomAction Id="RepairServiceRegistration" BinaryRef="InstallerCA" DllEntry="RepairServiceRegistration"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="CheckMaintenanceLock" BinaryRef="InstallerCA" DllEntry="CheckMaintenanceLock" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="ForgetManualRecovery" BinaryRef="InstallerCA" DllEntry="RetireManualRecovery"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="FinishManualRecovery" BinaryRef="InstallerCA" DllEntry="RetireManualRecovery"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RestoreUpdateState" BinaryRef="InstallerCA" DllEntry="RestoreUpdateState" Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="FinishUpdateState" BinaryRef="InstallerCA" DllEntry="RestoreUpdateState" Execute="commit" Impersonate="no" Return="ignore" />
     <CustomAction Id="CheckProtectedState" BinaryRef="InstallerCA" DllEntry="CheckProtectedState" Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="CheckQuiescence" BinaryRef="InstallerCA" DllEntry="CheckQuiescence" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="BeginMsiSwitchSignal" BinaryRef="InstallerCA" DllEntry="BeginMsiSwitchSignal" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RollbackMsiSwitchSignal" BinaryRef="InstallerCA" DllEntry="ReleaseMsiSwitchSignal" Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="ReleaseMsiSwitchSignal" BinaryRef="InstallerCA" DllEntry="ReleaseMsiSwitchSignal" Execute="commit" Impersonate="no" Return="ignore" />
+    <CustomAction Id="CheckReplacedProcesses" BinaryRef="InstallerCA" DllEntry="CheckReplacedProcesses" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="FlushUpgradePayload" BinaryRef="InstallerCA" DllEntry="FlushUpgradePayload" Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="CleanupMicrophone" BinaryRef="InstallerCA" DllEntry="CleanupMicrophone" Execute="commit" Impersonate="no" Return="ignore" />
     <!-- Commit actions cannot request a restart. After InstallFinalize this
          immediate action turns the cleanup's volatile microphone restart
@@ -194,7 +217,7 @@
     <CustomAction Id="CleanupUserData" BinaryRef="InstallerCA" DllEntry="CleanupUserData" Execute="commit" Impersonate="no" Return="ignore" />
     <CustomAction Id="CleanupMaintenance" BinaryRef="InstallerCA" DllEntry="CleanupMaintenance" Execute="commit" Impersonate="no" Return="ignore" />
     <!-- Commit-only: a failed uninstall must not silently disable autostart. -->
-    <CustomAction Id="RemoveLoginEntry" BinaryRef="InstallerCA" DllEntry="RemoveLoginEntry" Execute="commit" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveLoginEntry" BinaryRef="InstallerCA" DllEntry="RemoveLoginEntry" Execute="commit" Impersonate="no" Return="ignore" />
     <!-- The elevated installer records the machine-level pre-login owner for
          the installing user when launch at login was chosen. Return=ignore:
          the product still installs; the backend reports the missing machine
@@ -211,52 +234,144 @@
     <CustomAction Id="RelaunchUserSessions" BinaryRef="InstallerCA" DllEntry="RelaunchUserSessions" Execute="commit" Impersonate="no" Return="ignore" />
     <!-- Called only by the successful full-UI Finish button, in the client. -->
     <CustomAction Id="FinishInstall" BinaryRef="InstallerCA" DllEntry="FinishInstall" Execute="immediate" Return="check" />
-    <!-- Execute sequence only: full UI must return from its final Install/
-         repair/remove confirmation and show ProgressDlg before requesting Quit.
-         A UI action Before ExecuteAction can be linked before the maintenance
-         welcome dialog, disconnecting a user controlling Windows through Oink.
-         Immediate impersonating code retains the caller token and runs before
-         InstallValidate files-in-use detection, including /qn and ARP removal.
-         The post-StopServices gate also waits for the existing SCM notification
-         to drain other sessions. Nested old-product removal skips the request.
-         No Restart Manager force-close or process kill. -->
-    <CustomAction Id="PrepareUserSessions" BinaryRef="InstallerCA" DllEntry="PrepareUserSessions" Execute="immediate" Return="check" />
-    <!-- OinkInput registers only its own CLSID on startup. Uninstall asks the
-         protected SYSTEM service image to remove it and the auto unlock vault
-         before any payload is removed. The DLL action runs the image and copies
-         its exit code and stderr (the failing step) into the MSI log; an EXE
-         action logged only "error code 1" (issue #46). Fatal: a failed removal
-         rolls back instead of leaving the provider or the vault behind.
-         Upgrade keeps registration pointing at the stable MSI-owned DLL path. -->
-    <CustomAction Id="UnregisterCredentialProvider" BinaryRef="InstallerCA" DllEntry="UnregisterCredentialProvider"
+    <!-- Quit under the caller's token before the files-in-use scan. The
+         deferred pass after StopServices ends any remaining verified Oink processes. -->
+    <CustomAction Id="PrepareUserSessions" BinaryRef="InstallerCA" DllEntry="PrepareUserSessions" Execute="immediate" Return="ignore" />
+    <CustomAction Id="ConfigureServiceRecovery" BinaryRef="InstallerCA" DllEntry="ConfigureServiceRecovery"
                   Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="ClassifyRemoval" BinaryRef="InstallerCA" DllEntry="ClassifyRemoval" Execute="immediate" Return="ignore" />
+    <CustomAction Id="QuiesceUninstall" BinaryRef="InstallerCA" DllEntry="QuiesceUninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RestoreUninstallService" BinaryRef="InstallerCA" DllEntry="RestoreUninstallService"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="ForgetUninstallIntent" BinaryRef="InstallerCA" DllEntry="UninstallIntent"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RecordUninstallIntent" BinaryRef="InstallerCA" DllEntry="UninstallIntent"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="BindRemovalRecovery" BinaryRef="InstallerCA" DllEntry="BindRemovalRecovery"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="ForgetRemovalRecovery" BinaryRef="InstallerCA" DllEntry="RetireManualRecovery"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="PrepareRemovalRecovery" BinaryRef="InstallerCA" DllEntry="PrepareRemovalRecovery"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="FinishRemovalRecovery" BinaryRef="InstallerCA" DllEntry="FinishRemovalRecovery"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="CleanupUninstallService" BinaryRef="InstallerCA" DllEntry="CleanupUninstallService"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+    <CustomAction Id="UnregisterCredentialProvider" BinaryRef="InstallerCA" DllEntry="UnregisterCredentialProvider"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+    <CustomAction Id="CleanupFirewall" BinaryRef="InstallerCA" DllEntry="CleanupFirewall"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+    <CustomAction Id="CleanupInstalledFiles" BinaryRef="InstallerCA" DllEntry="CleanupInstalledFiles"
+                  Execute="commit" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="UnregisterCredentialProvider" Before="RemoveFiles"
-              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
-      <Custom Action="PrepareUserSessions" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
-      <!-- RegisterProduct writes the numeric upgrade version to ARP. Apply the
-           human version afterward through the transactional Registry table, so
-           repair/rollback/uninstall retain MSI ownership of the single entry.
-           The pinned WiX standard RegisterProduct position is 6100; the native
-           table check verifies this ordering before any package is accepted. -->
-      <WriteRegistryValues Sequence="6101" />
+      <!-- Marking the top feature absent in full UI can populate REMOVE=ALL
+           only at InstallValidate. Classify this same removal before scripting. -->
+      <Custom Action="ClassifyRemoval" After="InstallValidate" Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="BindRemovalRecovery" After="ClassifyRemoval"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="PrepareUserSessions" Before="InstallValidate"
+              Condition='NOT UPGRADINGPRODUCTCODE AND ($InputService = 3 OR &amp;Product = 2 OR REMOVE~="ALL")' />
+      <!-- The first script registers component references and copies files.
+           Publish the product only after REP (6501). Otherwise recovery can
+           see both ProductCodes and enter maintenance, which skips REP.
+           RegisterProduct writes the numeric ARP version, then the Registry
+           table supplies the human version in the same Installer transaction. -->
+      <RegisterUser Sequence="6502" />
+      <RegisterProduct Sequence="6503" />
+      <WriteRegistryValues Sequence="6504" />
+      <PublishFeatures Sequence="6505" />
+      <PublishProduct Sequence="6506" />
       <!-- Keep the broker and its helpers stopped through the nested old MSI
            uninstall. Start the new service inside the transaction afterward;
            otherwise the old preflight sees the new service's interactive helper. -->
-      <StartServices Sequence="6502" />
-      <Custom Action="CheckInstallPath" Before="InstallInitialize" />
-      <Custom Action="CheckMaintenanceLock" After="InstallInitialize" />
-      <Custom Action="CheckProtectedState" After="StopServices" />
-      <Custom Action="CheckQuiescence" After="CheckProtectedState" />
-      <!-- Commit-only: never destroy user data if MSI rolls back. Cloud Files
-           unregister happens inside this action before deleting any data tree. -->
-      <Custom Action="CleanupMicrophone" Before="CleanupUserData" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="CheckMicrophoneRestart" After="InstallFinalize" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="CleanupUserData" Before="CleanupMaintenance" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="CleanupMaintenance" Before="InstallFinalize" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="RemoveLoginEntry" Before="RemoveRegistryValues" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="EnablePrelogin" After="StartServices" Condition="OINK_START_AT_LOGIN = &quot;1&quot; AND NOT REMOVE" />
-      <Custom Action="RelaunchUserSessions" After="EnablePrelogin" Condition="NOT REMOVE" />
+      <Custom Action="RepairServiceRegistration" Before="InstallServices" Condition='NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="ConfigureServiceRecovery" Sequence="6507" Condition='NOT REMOVE~="ALL" AND $InputService = 3' />
+      <StartServices Sequence="6508" />
+      <!-- The outer installer owns the gates and product quiescence for major
+           upgrades. Nested removal only releases this MSI's component references. -->
+      <!-- The wizard can still have REMOVE=Product until InstallValidate. -->
+      <Custom Action="CheckInstallPath" Before="PrepareUserSessions"
+              Condition='NOT UPGRADINGPRODUCTCODE AND NOT REMOVE~="ALL" AND &amp;Product &lt;&gt; 2' />
+      <!-- The first SYSTEM script action admits an authenticated worker or
+           arms manual recovery before native ProcessComponents registers any
+           of the replacement components. Rollback owns capsule retirement. -->
+      <Custom Action="ForgetManualRecovery" After="InstallInitialize"
+              Condition='WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="CheckMaintenanceLock" After="ForgetManualRecovery" Condition='NOT REMOVE~="ALL"' />
+      <StopServices Condition='NOT (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE)' />
+      <DeleteServices Condition='NOT (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE)' />
+      <Custom Action="RestoreUpdateState" After="StopServices" Condition='NOT REMOVE~="ALL"' />
+      <Custom Action="CheckProtectedState" After="RestoreUpdateState" Condition='NOT REMOVE~="ALL"' />
+      <!-- A frozen old MSI does its own quiescence check after InstallExecute.
+           Publish the new UI's gate before the first scan, then end old UI
+           launched during file replacement before the frozen nested removal. -->
+      <Custom Action="FinishUpdateState" After="CheckProtectedState" Condition='NOT REMOVE~="ALL"' />
+      <Custom Action="RollbackMsiSwitchSignal" After="FinishUpdateState"
+              Condition='WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="BeginMsiSwitchSignal" After="RollbackMsiSwitchSignal"
+              Condition='WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="CheckQuiescence" After="BeginMsiSwitchSignal" Condition='NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="CheckReplacedProcesses" After="InstallFiles"
+              Condition='WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="FlushUpgradePayload" After="CheckReplacedProcesses"
+              Condition='WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="ReleaseMsiSwitchSignal" Sequence="6520"
+              Condition='WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="RestoreUninstallService" After="CheckQuiescence"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND OinkRestartService AND NOT OinkSharedRemoval' />
+      <Custom Action="ForgetUninstallIntent" After="RestoreUninstallService"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="RecordUninstallIntent" After="ForgetUninstallIntent"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="ForgetRemovalRecovery" After="RecordUninstallIntent"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="PrepareRemovalRecovery" After="ForgetRemovalRecovery"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="QuiesceUninstall" After="PrepareRemovalRecovery"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval' />
+      <!-- MSI's native removal uses path names. Full uninstall uses the same
+           payload inventory through pinned, no-reparse handles and leaves
+           unknown entries alone. Keep native removal for upgrades and repair. -->
+      <!-- A matching pair already belongs to the old installation. WiX
+           queues a delete on rollback even when it reused both rules. -->
+      <Custom Action="override Wix5SchedFirewallExceptionsInstall_X64" After="FlushUpgradePayload"
+              Condition="VersionNT &gt;= 600 AND NOT OinkFirewallCurrent" />
+      <Custom Action="override Wix5SchedFirewallExceptionsUninstall_X64" Before="RemoveFiles"
+              Condition='VersionNT &gt;= 600 AND NOT (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE)' />
+      <RemoveFiles Condition='NOT (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE)' />
+      <RemoveFolders Condition='NOT (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE)' />
+      <!-- The registration identifies the still-usable files until SYSTEM
+           actually removes them. On Win10 22H2 a power loss while queuing
+           commit actions can leave the uninstall suspended with all payload
+           files present but native RemoveRegistryValues already applied.
+           Keep native component accounting for nested and worker removals.
+           InstallFinalize still owns unpublishing the Windows Installer product. -->
+      <RemoveRegistryValues Condition='NOT (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval)' />
+      <Custom Action="CleanupFirewall" Before="CleanupUninstallService"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval' />
+      <Custom Action="CleanupUninstallService" Before="UnregisterCredentialProvider"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval' />
+      <Custom Action="UnregisterCredentialProvider" Before="CleanupInstalledFiles"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="CleanupMicrophone" Before="CleanupUserData"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="CheckMicrophoneRestart" After="InstallFinalize"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="FinishRemovalRecovery" After="CheckMicrophoneRestart"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="CleanupUserData" Before="CleanupMaintenance"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="CleanupInstalledFiles" Before="CleanupMicrophone"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval' />
+      <Custom Action="CleanupMaintenance" Before="InstallFinalize"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="RemoveLoginEntry" Before="CleanupUserData"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />
+      <Custom Action="EnablePrelogin" Sequence="6512" Condition="OINK_START_AT_LOGIN = &quot;1&quot; AND NOT REMOVE" />
+      <Custom Action="FinishManualRecovery" After="ReleaseMsiSwitchSignal"
+              Condition='WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3' />
+      <Custom Action="RelaunchUserSessions" After="FinishManualRecovery" Condition="NOT REMOVE" />
     </InstallExecuteSequence>
     <Feature Id="Product" Title="$(var.ProductName)" Level="1">
       <ComponentRef Id="InstallRoot" />

@@ -1,6 +1,6 @@
 //! Single authenticated connection shared by injection, probes and keepalive.
 use super::*;
-use crate::owner::{Client, Transport};
+use crate::owner::{Client, PIPE_IO_TIMEOUT, Transport};
 use crate::wire::{Command, FRAME_SIZE, REPLY_SIZE, Reply, Request};
 use std::{
     sync::{
@@ -214,7 +214,7 @@ impl Transport for Endpoint {
         // SAFETY: zero-time test of the live owned write event.
         match unsafe { WaitForSingleObject(c.writer.event(), 0) } {
             WAIT_OBJECT_0 => {}
-            WAIT_TIMEOUT if started.elapsed() < Duration::from_millis(150) => return Ok(None),
+            WAIT_TIMEOUT if started.elapsed() < PIPE_IO_TIMEOUT => return Ok(None),
             WAIT_TIMEOUT => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -256,7 +256,7 @@ impl Transport for Endpoint {
             .as_ref()
             .and_then(|c| c.sending.map(|(_, at)| (c.writer.event(), at)));
         let timeout = write.map_or(timeout, |(_, at)| {
-            timeout.min(Duration::from_millis(150).saturating_sub(at.elapsed()))
+            timeout.min(PIPE_IO_TIMEOUT.saturating_sub(at.elapsed()))
         });
         let handles = [
             self.wake.handle(),
@@ -280,6 +280,39 @@ impl Transport for Endpoint {
         }
     }
 }
+fn open_when_available<T>(name: &[u16], mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut busy = match open() {
+        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => e,
+        result => return result,
+    };
+    // Closing our previous handle does not complete the helper's DisconnectNamedPipe.
+    // Wait only before delivery and within the local IPC budget. The name has
+    // not been authenticated yet, so do not accept a server-selected wait time.
+    let deadline = std::time::Instant::now() + PIPE_IO_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(busy);
+        }
+        // Round up: zero would select the server's default. Availability does
+        // not reserve the pipe; another client may win the following open.
+        let ms = remaining.as_nanos().div_ceil(1_000_000) as u32;
+        // SAFETY: the caller supplies a live NUL-terminated local pipe name.
+        if let Err(error) = check(unsafe { WaitNamedPipeW(name.as_ptr(), ms) }) {
+            return Err(if error.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32) {
+                busy
+            } else {
+                non_absence(context("WaitNamedPipeW", error))
+            });
+        }
+        match open() {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => busy = e,
+            // Observed an existing service. Its disappearance cannot authorize
+            // local fallback, even before our first authenticated connection.
+            result => return result.map_err(non_absence),
+        }
+    }
+}
 fn connect() -> io::Result<Connection> {
     let own = session()?;
     // A foreign console uses the separate broker-authorized endpoint. The
@@ -298,22 +331,25 @@ fn connect() -> io::Result<Connection> {
     }
     // Exact rights exclude FILE_CREATE_PIPE_INSTANCE; identification impersonation allows
     // token identity inspection, never impersonation capable of acting as the user.
-    // SAFETY: local fixed pipe name, non-inherited handle, existing object only.
-    let pipe = Handle::new(unsafe {
-        CreateFileW(
-            if routed { prelogin_pipe_name(id) } else { pipe_name(id) }.as_ptr(),
-            FILE_READ_DATA
-                | FILE_WRITE_DATA
-                | FILE_READ_ATTRIBUTES
-                | FILE_WRITE_ATTRIBUTES
-                | READ_CONTROL
-                | SYNCHRONIZE,
-            0,
-            ptr::null(),
-            OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED,
-            ptr::null_mut(),
-        )
+    let name = if routed { prelogin_pipe_name(id) } else { pipe_name(id) };
+    let pipe = open_when_available(&name, || {
+        // SAFETY: local fixed pipe name, non-inherited handle, existing object only.
+        Handle::new(unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_READ_DATA
+                    | FILE_WRITE_DATA
+                    | FILE_READ_ATTRIBUTES
+                    | FILE_WRITE_ATTRIBUTES
+                    | READ_CONTROL
+                    | SYNCHRONIZE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED,
+                ptr::null_mut(),
+            )
+        })
     })
     .map_err(|e| {
         let error = context(&format!("CreateFileW(input pipe target={id})"), e);
@@ -479,6 +515,70 @@ pub fn release_if_connected() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn busy_instance_reopens_after_previous_connection_retires() {
+        let name = wide(&format!(r"\\.\pipe\oink-busy-test-{}", std::process::id()));
+        // SAFETY: NUL-terminated private test name and default security.
+        let server = Handle::new(unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                3000,
+                ptr::null(),
+            )
+        })
+        .unwrap();
+        let open = || {
+            // SAFETY: the same private name and only an existing pipe instance.
+            Handle::new(unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    FILE_READ_DATA | FILE_WRITE_DATA,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                )
+            })
+        };
+        let previous = open().unwrap();
+        let busy = open_when_available(&name, open).unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(ERROR_PIPE_BUSY as i32));
+        drop(previous);
+        let mut connecting = pipe_io::Operation::new(&server).unwrap();
+        let mut attempts = 0;
+        let client = open_when_available(&name, || {
+            let result = open();
+            attempts += 1;
+            if attempts == 1 {
+                assert_eq!(
+                    result.as_ref().unwrap_err().raw_os_error(),
+                    Some(ERROR_PIPE_BUSY as i32)
+                );
+                // SAFETY: both operations use our live private server handle.
+                check(unsafe { DisconnectNamedPipe(server.0) }).unwrap();
+                connecting.connect().unwrap();
+            }
+            result
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        drop(client);
+    }
+
+    #[test]
+    fn open_rejection_keeps_its_win32_error() {
+        let name = wide(&format!(r"\\.\pipe\oink-absent-test-{}", std::process::id()));
+        let error = open_when_available::<()>(&name, || Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+    }
+
     #[test]
     fn ordinary_observers_are_isolated_but_input_queries_and_cleanup_are_barriers() {
         use oink_foundation::realtime::ThreadRole;

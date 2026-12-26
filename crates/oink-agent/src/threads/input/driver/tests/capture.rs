@@ -61,6 +61,7 @@ pub(super) fn pair_target(target_os: Os) -> (Router, Router) {
         }),
         1,
     );
+    source.return_pointer_home(); // This fixture models an already shared mouse.
     source.input_message(
         peer(),
         Message::Control(ControlMsg::FocusState {
@@ -359,6 +360,7 @@ fn native_contacts_keep_desktop_and_start_gestures_out_of_the_shortcut_mapper() 
                         phase,
                         progress,
                         velocity: 0.,
+                        inverted: None,
                     })),
                     0,
                 );
@@ -407,6 +409,7 @@ fn target_contacts_off_reaches_windows_shortcut_mapper() {
                     phase,
                     progress,
                     velocity: 1.,
+                    inverted: None,
                 })),
                 0,
             );
@@ -471,6 +474,7 @@ fn touchpad_options_matrix_reaches_windows_mapper_for_non_scroll_gestures() {
                         phase: GesturePhase::Ended,
                         progress: 0.2,
                         velocity: 0.,
+                        inverted: None,
                     },
                 ] {
                     let (source, mut target) = pair_target(Os::Windows);
@@ -494,6 +498,7 @@ fn touchpad_options_matrix_reaches_windows_mapper_for_non_scroll_gestures() {
                                     phase: GesturePhase::Began,
                                     progress: 0.,
                                     velocity: 0.,
+                                    inverted: None,
                                 },
                             }),
                             0,

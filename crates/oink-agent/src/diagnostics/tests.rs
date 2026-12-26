@@ -590,6 +590,47 @@ fn anonymity_is_consistent_across_devices_and_domain_separated() {
     assert!(!a.screen(id, "private-screen").contains("private-screen"));
 }
 #[test]
+fn borrowed_batches_match_owned_bytes_across_size_and_clock_splits() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = store(temp.path());
+    s.snapshot.layout = Some(empty_layout_for_export(7));
+    s.clocks
+        .push(ClockSample::estimate("b".repeat(24), "c".repeat(24), 1, 2, 3, 4).unwrap());
+    let rows: Vec<_> = (0..1025)
+        .map(|i| Row {
+            clock_id: if i < 1024 { 0 } else { 1 },
+            event: Event::Log {
+                module: "synthetic".repeat(70),
+                line: 1,
+                level: 2,
+                fields: Default::default(),
+                labels: vec![],
+            },
+            ..motion(i)
+        })
+        .collect();
+    s.append(rows.iter().rev().cloned().collect(), 13).unwrap();
+    assert_eq!(s.segments.len(), 3);
+    for (i, range) in [0..512, 512..1024, 1024..1025].into_iter().enumerate() {
+        let owned = store::Segment {
+            schema: SCHEMA,
+            device: s.device.clone(),
+            instance: s.instance.clone(),
+            seq: i as u64 + 1,
+            dropped: if i == 0 { 13 } else { 0 },
+            snapshot: s.snapshot.clone(),
+            clock_samples: s.clocks.clone(),
+            rows: rows[range].to_vec(),
+        };
+        let meta = &s.segments[i];
+        assert_eq!(meta.clock_id, owned.rows[0].clock_id);
+        assert_eq!(meta.first_mono_us, owned.rows[0].mono_us);
+        assert_eq!(meta.last_mono_us, owned.rows.last().unwrap().mono_us);
+        assert_eq!(s.read(meta).unwrap(), store::encode(&owned).unwrap());
+    }
+}
+
+#[test]
 fn rolling_size_and_duplicate_replay_are_bounded() {
     let temp = tempfile::tempdir().unwrap();
     let mut s = store(temp.path());
@@ -1975,6 +2016,61 @@ fn isolated_process_startup_and_term_are_bounded() {
 }
 
 #[test]
+fn recovery_deduplicates_overlapping_directories_and_only_pins_pending_crashes() {
+    for pending in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = store(dir.path());
+        old.clocks
+            .push(ClockSample::estimate("b".repeat(24), "c".repeat(24), 1, 2, 3, 4).unwrap());
+        old.append(vec![motion(1)], 3).unwrap();
+        let bytes = old.read(&old.segments[0]).unwrap();
+        let duplicate = dir.path().join(format!("recover-{}-interrupted", old.device));
+        std::fs::create_dir(&duplicate).unwrap();
+        let file = std::fs::read_dir(dir.path().join("buffer"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        std::fs::hard_link(file.path(), duplicate.join(file.file_name())).unwrap();
+        if !pending {
+            old.clean_shutdown().unwrap();
+        }
+        drop(old);
+
+        let mut live = store::Store::open(dir.path().into(), "a".repeat(24), true).unwrap();
+        let source = live.clone();
+        live.append(vec![motion(2)], 0).unwrap();
+        let mut adopted = 0;
+        let snapshot = source
+            .recover(
+                |segment, meta, path| {
+                    adopted += 1;
+                    live.adopt_recovered(segment, meta, path)
+                },
+                |_| panic!("valid duplicate"),
+            )
+            .unwrap();
+        assert_eq!(adopted, 1);
+        assert_eq!(live.segments.len(), 2);
+        assert_eq!(live.clocks.len(), 1);
+        assert_eq!(live.read(&live.segments[1]).unwrap(), bytes);
+        assert_eq!(snapshot.segments.len(), usize::from(pending));
+        let staging = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("export-"))
+            .count();
+        assert_eq!(staging, usize::from(pending));
+        source.finish_recovery().unwrap();
+        live.limit = 0;
+        live.prune().unwrap();
+        if pending {
+            assert_eq!(snapshot.clocks.len(), 1);
+            assert_eq!(snapshot.read(&snapshot.segments[0]).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
 fn open_returns_before_any_segment_content_is_read_or_validated() {
     let temp = tempfile::tempdir().unwrap();
     let mut old = store(temp.path());
@@ -3112,9 +3208,14 @@ async fn diagnostic_preference_commit_precedes_apply_and_failed_marker_can_be_re
     assert!(node.settings().diagnostics_enabled);
     assert!(recorder.status().configured_enabled);
     assert!(!recorder.status().enabled);
+    assert_eq!(
+        recorder.status().unavailable.unwrap().location,
+        "Logs/Diagnostics/running"
+    );
     std::fs::remove_dir(&marker).unwrap();
     node.set_diagnostics_enabled(true).unwrap();
     assert!(recorder.enabled());
+    assert!(recorder.status().unavailable.is_none());
     node.set_diagnostics_enabled(false).unwrap();
     std::fs::create_dir(&marker).unwrap();
     assert!(node.set_diagnostics_enabled(false).is_err());
@@ -3393,5 +3494,172 @@ fn modifier_duration_and_boundary_sample_survive_wire_projection() {
         assert_eq!(data.steps().unwrap(), steps);
         assert_eq!(data.native_error().unwrap(), Some(flags));
         assert_eq!(data.success().unwrap(), success);
+    }
+}
+
+thread_local! {
+    pub(super) static DOMAIN_WRITE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn failed_recorder_open_is_inactive_across_pause_rekey_and_shutdown() {
+    #[cfg(unix)]
+    let failures = [
+        (libc::EACCES, "permission"),
+        (libc::EROFS, "readonly"),
+        (libc::ENOSPC, "full"),
+    ];
+    #[cfg(windows)]
+    let failures = [(5, "permission"), (19, "readonly"), (112, "full")];
+    for (code, reason) in failures {
+        for configured in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let me = DeviceId([1; 32]);
+            DOMAIN_WRITE_ERROR.set(Some(code));
+            let recorder = isolated_suspended(temp.path().into(), me, None, configured, true).unwrap();
+            let status = recorder.status();
+            assert!(!status.enabled && !status.recovering && status.suspended);
+            assert_eq!(status.configured_enabled, configured);
+            let issue = status.unavailable.unwrap();
+            assert_eq!(issue.operation, "write");
+            assert_eq!(issue.location, "Logs/Diagnostics/domain");
+            assert_eq!(issue.code, Some(code));
+            assert_eq!(issue.reason, reason);
+            assert!(!issue.to_string().contains(temp.path().to_string_lossy().as_ref()));
+            recorder.set_suspended(false);
+            recorder.rekey(me, Some(GroupId([2; 16]))).unwrap();
+            recorder.record(motion(1).event);
+            assert!(!recorder.enabled());
+            assert_eq!(recorder.status().queued, 0);
+            assert!(recorder.set_enabled(true).is_err());
+            assert!(recorder.folder().is_err());
+            assert!(recorder.save(Reason::Manual).is_err());
+            assert!(recorder.save(Reason::Emergency).is_err());
+            recorder.shutdown();
+            assert!(!temp.path().join("running").exists());
+        }
+    }
+}
+
+#[test]
+fn failed_domain_read_does_not_discard_the_old_buffer() {
+    let temp = tempfile::tempdir().unwrap();
+    let buffer = temp.path().join("buffer");
+    std::fs::create_dir(&buffer).unwrap();
+    std::fs::write(buffer.join("old.dseg"), b"untouched").unwrap();
+    std::fs::create_dir(temp.path().join("domain")).unwrap();
+    let recorder = isolated(temp.path().into(), DeviceId([1; 32]), None, true).unwrap();
+    let issue = recorder.status().unavailable.unwrap();
+    assert_eq!(issue.operation, "read");
+    assert_eq!(issue.location, "Logs/Diagnostics/domain");
+    recorder.shutdown();
+    assert_eq!(std::fs::read(buffer.join("old.dseg")).unwrap(), b"untouched");
+}
+
+#[test]
+fn interrupted_rotation_preserves_previous_segments_when_marker_cannot_be_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let me = DeviceId([1; 32]);
+    let group = GroupId([2; 16]);
+    let mut old = store::Store::open(temp.path().into(), Anonymizer::new(group).device(me), true).unwrap();
+    old.append(vec![motion(0)], 0).unwrap();
+    let previous = old.instance.clone();
+    drop(old);
+    #[cfg(unix)]
+    DOMAIN_WRITE_ERROR.set(Some(libc::ENOSPC));
+    #[cfg(windows)]
+    DOMAIN_WRITE_ERROR.set(Some(112));
+    let failed = isolated(temp.path().into(), me, Some(group), true).unwrap();
+    assert!(failed.status().unavailable.is_some());
+    failed.shutdown();
+    assert_eq!(std::fs::read_to_string(temp.path().join("running")).unwrap(), previous);
+    let restored = isolated(temp.path().into(), me, Some(group), true).unwrap();
+    restored.wait_recovery();
+    assert!(restored.enabled());
+    assert!(restored.status().segments > 0);
+    assert!(
+        restored
+            .list()
+            .unwrap()
+            .iter()
+            .any(|b| b.reason == Reason::RecoveredCrash)
+    );
+    restored.shutdown();
+}
+
+#[test]
+fn failed_live_segment_write_stops_recording_and_publishes_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let r = isolated(temp.path().into(), DeviceId([1; 32]), None, true).unwrap();
+    r.wait_recovery();
+    let status = r.status_changes();
+    let mut store = lock(&r.inner.store);
+    std::fs::rename(temp.path().join("buffer"), temp.path().join("previous")).unwrap();
+    assert!(r.append(&mut store, vec![motion(0)]).is_err());
+    drop(store);
+    assert!(status.has_changed().unwrap());
+    assert!(!r.enabled());
+    assert_eq!(r.status().unavailable.unwrap().location, "Logs/Diagnostics/buffer");
+    assert!(r.save_range(None).is_err());
+    r.shutdown();
+}
+
+#[test]
+fn directory_repair_moves_only_the_link_and_leaves_directory_links_intact() {
+    use std::fs;
+    for relative in ["Diagnostics", "Diagnostics/buffer"] {
+        for kind in ["dangling", "file", "directory"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("Diagnostics");
+            let path = temp.path().join(relative);
+            let parent = path.parent().unwrap();
+            let target = temp.path().join("target");
+            fs::create_dir_all(parent).unwrap();
+            if kind == "file" {
+                fs::write(&target, b"untouched").unwrap();
+            } else if kind == "directory" {
+                fs::create_dir(&target).unwrap();
+                fs::write(target.join("keep"), b"original").unwrap();
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            #[cfg(windows)]
+            {
+                let result = if kind == "directory" {
+                    std::os::windows::fs::symlink_dir(&target, &path)
+                } else {
+                    std::os::windows::fs::symlink_file(&target, &path)
+                };
+                if result.as_ref().is_err_and(|e| e.raw_os_error() == Some(1314)) {
+                    eprintln!("Windows account cannot create symlinks; verify on a symlink-capable host");
+                    return;
+                }
+                result.unwrap();
+            }
+            let original_link = fs::read_link(&path).unwrap();
+            let recorder = isolated(root, DeviceId([1; 32]), None, true).unwrap();
+            if kind == "directory" {
+                assert_eq!(recorder.status().unavailable.unwrap().reason, "link");
+                assert_eq!(fs::read_link(&path).unwrap(), original_link);
+                assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+                assert_eq!(fs::read(target.join("keep")).unwrap(), b"original");
+            } else {
+                recorder.wait_recovery();
+                assert!(recorder.enabled());
+                assert!(path.is_dir() && !path.is_symlink());
+                let backup = fs::read_dir(parent)
+                    .unwrap()
+                    .flatten()
+                    .find(|e| e.path().is_symlink())
+                    .unwrap();
+                assert_eq!(fs::read_link(backup.path()).unwrap(), original_link);
+                if kind == "file" {
+                    assert_eq!(fs::read(target).unwrap(), b"untouched");
+                } else {
+                    assert!(!target.exists());
+                }
+            }
+            recorder.shutdown();
+        }
     }
 }

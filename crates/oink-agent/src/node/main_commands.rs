@@ -174,10 +174,18 @@ impl Node {
                     });
                 }
             }
-            MainCommand::SyncUnlock { source, epoch } => {
+            MainCommand::SyncLock { permit, safety } => {
                 let node = self.clone();
                 self.inner.rt.spawn_blocking(move || {
-                    crate::auto_unlock::sync_attempt(&node, source, epoch);
+                    if node.profile() == Profile::User && node.input_status().is_ok_and(|s| !s.paused) {
+                        permit.execute(node.input_backend().as_ref(), safety);
+                    }
+                });
+            }
+            MainCommand::SyncUnlock { source, epoch, valid } => {
+                let node = self.clone();
+                self.inner.rt.spawn_blocking(move || {
+                    crate::auto_unlock::sync_attempt(&node, source, epoch, &valid);
                 });
             }
             MainCommand::UnlockRemoteInput { source, age_ms } => {
@@ -186,6 +194,7 @@ impl Node {
                 });
             }
             MainCommand::UnlockAttempt {
+                valid,
                 epoch,
                 source,
                 initial_input_age_ms,
@@ -199,7 +208,7 @@ impl Node {
                                 .as_ref()
                                 .is_some_and(|f| f.epoch == epoch && f.holder == node.id())
                     }) {
-                        crate::auto_unlock::attempt(&node, epoch, source, initial_input_age_ms);
+                        crate::auto_unlock::attempt(&node, epoch, source, initial_input_age_ms, &valid);
                     }
                 });
             }

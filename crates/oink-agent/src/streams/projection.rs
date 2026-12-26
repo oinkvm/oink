@@ -37,8 +37,6 @@ struct Peer {
     supported: bool,
     opening: Vec<Message>,
     opening_at: Instant,
-    received: Vec<Message>,
-    operations: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Ordinary-thread owner of this module's streams. `poll` returns messages to its
@@ -49,8 +47,6 @@ pub struct ProjectionStreams {
     config: ConfigModule,
     wake: std::sync::Arc<tokio::sync::Notify>,
     peers: HashMap<DeviceId, Peer>,
-    low: Vec<InboundLow>,
-    closed: Vec<(DeviceId, StreamId)>,
 }
 
 impl ProjectionStreams {
@@ -60,8 +56,6 @@ impl ProjectionStreams {
             config,
             wake: Default::default(),
             peers: HashMap::new(),
-            low: Vec::new(),
-            closed: Vec::new(),
         }
     }
 
@@ -202,7 +196,6 @@ impl ProjectionStreams {
                     delivered.push((peer, message));
                 }
             }
-            state.operations.retain(|operation| !operation.is_finished());
             if let Some((stream, code)) = invalid {
                 // Cleanup must be final: a preceding buffered message cannot restore
                 // the receive state after this same stream was rejected.
@@ -216,14 +209,6 @@ impl ProjectionStreams {
 
     pub fn deadline(&self) -> Option<Instant> {
         self.peers.values().filter_map(|p| p.machine.deadline()).min()
-    }
-    /// The business consumer clears only the state belonging to these exact handles.
-    pub fn take_closed(&mut self) -> Vec<(DeviceId, StreamId)> {
-        std::mem::take(&mut self.closed)
-    }
-    /// Each operation is served in its own task, including while locally paused.
-    pub fn take_low(&mut self) -> Vec<InboundLow> {
-        std::mem::take(&mut self.low)
     }
 }
 
@@ -243,8 +228,6 @@ impl StreamModule for ProjectionStreams {
             supported,
             opening: Vec::new(),
             opening_at: Instant::now(),
-            received: Vec::new(),
-            operations: Vec::new(),
         });
     }
     fn link_lost(&mut self, link: LinkId, peer: DeviceId, _reason: LinkLost) {
@@ -252,16 +235,9 @@ impl StreamModule for ProjectionStreams {
             return;
         }
         let state = self.peers.remove(&peer).unwrap();
-        for operation in state.operations {
-            operation.abort();
-        }
-        if let Some(rx) = state.rx {
-            self.closed.push((peer, rx.id()));
-        }
-        if let Some(tx) = state.tx {
-            self.closed.push((peer, tx.id()));
-        }
-        self.low.retain(|op| op.stream.link() != link);
+        // Dropping a handle closes its queue. Keep the receive-before-send order.
+        drop(state.rx);
+        drop(state.tx);
     }
     fn inbound(&mut self, stream: InboundStream) {
         let Some(state) = self.peers.get_mut(&stream.peer).filter(|p| p.link == stream.link) else {
@@ -278,9 +254,7 @@ impl StreamModule for ProjectionStreams {
         }
         if let Some(old) = state.rx.take() {
             self.links.close_stream(old.id(), StreamCode::None);
-            self.closed.push((stream.peer, old.id()));
         }
-        state.received.clear();
         let (mut rx, packets) = stream.accept(
             QueueSpec::reliable(StreamKind::Projection).1,
             QueueSpec::datagram(StreamKind::Projection),
@@ -304,16 +278,10 @@ impl StreamModule for ProjectionStreams {
             StreamDir::In if state.rx.as_ref().is_some_and(|s| s.id() == stream) => {
                 state.rx = None;
                 state.packets_rx = None;
-                state.received.clear();
-                for operation in state.operations.drain(..) {
-                    operation.abort();
-                }
-                self.closed.push((peer, stream));
             }
             StreamDir::Out if state.tx.as_ref().is_some_and(|s| s.id() == stream) => {
                 state.tx = None;
                 state.packets_tx = None;
-                self.closed.push((peer, stream));
                 let failure = match reason {
                     StreamClosed::Peer(code) => Failure::Peer(code),
                     StreamClosed::Local | StreamClosed::LinkLost => return,
@@ -342,9 +310,6 @@ impl StreamModule for ProjectionStreams {
 impl Drop for ProjectionStreams {
     fn drop(&mut self) {
         for peer in self.peers.values_mut() {
-            for operation in peer.operations.drain(..) {
-                operation.abort();
-            }
             if let Some(stream) = peer.tx.take() {
                 self.links.close_stream(stream.id(), StreamCode::None);
             }

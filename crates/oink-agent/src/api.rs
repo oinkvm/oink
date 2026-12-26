@@ -423,6 +423,9 @@ pub enum PauseScope {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Overview {
     pub this_device: DeviceSummary,
+    /// The operating system's computer name; `this_device.name` follows it unless
+    /// the user set their own.
+    pub computer_name: String,
     /// Present even for a group of one. Absent only in the recovery state where the
     /// group file is unreadable and sharing has not started.
     pub group: Option<GroupSummary>,
@@ -613,6 +616,8 @@ pub struct Screen {
     pub gain: f64,
     /// Extra pointer speed multiplier used only for foreign pointer sources.
     pub remote_gain: f64,
+    /// The owning device's corner block, 0–100 % of half of each edge.
+    pub corner_block: u8,
     /// 不参与布局与传送门（仅由用户隐藏）。
     pub hidden: bool,
     /// Visible/editable placement whose device cannot be a focus target.
@@ -679,6 +684,8 @@ pub struct Layout {
     pub revision: u64,
     pub source: LayoutSource,
     pub geometry: LayoutGeometry,
+    /// Push needed to leave any device's screens for another device.
+    pub crossing_resistance: CrossingResistance,
 }
 
 /// [`layout_geometry`] 需要的每块屏幕的附加信息（布局本身不含设备名与完整的显示器信息）。
@@ -758,6 +765,7 @@ pub fn layout_geometry(
                     .unwrap_or_default()
                     .screen(placement)
                     .remote_gain,
+                corner_block: layout.corner_block(v.id.device),
                 hidden: !v.enabled,
                 device_disabled: if placement.device_visibility_known {
                     placement.device_hidden
@@ -1006,7 +1014,7 @@ pub struct Hotkey {
     pub enabled: bool,
 }
 
-pub use oink_display::layout::EventFrequency;
+pub use oink_display::layout::{CrossingResistance, EventFrequency};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeySupport {
     pub macos: Vec<oink_foundation::input::KeyCode>,
@@ -1034,6 +1042,9 @@ pub struct InputSettings {
     /// Read-only native support, projected from the actual platform tables.
     #[serde(default, skip_deserializing)]
     pub key_support: KeySupport,
+    #[cfg(target_os = "macos")]
+    #[serde(default = "default_true")]
+    pub low_latency_network: bool,
     /// Local source motion rate.
     #[serde(default)]
     pub event_frequency: EventFrequency,
@@ -1064,6 +1075,9 @@ pub struct InputSettings {
     /// preference, never replicated to peers; default off.
     #[serde(default)]
     pub sync_unlock_others: bool,
+    /// Manual lock propagation is a sender-only, local option.
+    #[serde(default)]
+    pub sync_lock_others: bool,
     /// Read-only live native injector availability; absent means unavailable.
     #[serde(default)]
     pub contacts_injection_available: bool,
@@ -1080,9 +1094,13 @@ pub struct InputSettings {
     /// Respond to group user activity by waking displays.
     #[serde(default = "default_return_pointer_on_display_sleep")]
     pub wake_displays_on_input: bool,
-    /// Group-wide circle gesture / trail switch, persisted and synchronized with LayoutSettings.
+    /// This device's trail switch: off means never, both as source and as renderer.
     #[serde(default = "default_true")]
     pub cursor_trail: bool,
+    /// With cursor_trail on: show the trail on any motion of this device's
+    /// pointer input instead of after a quick circle. Local, never replicated.
+    #[serde(default)]
+    pub cursor_trail_always: bool,
     /// Group-wide ribbon-point lifetime (100–60000 ms), synchronized with LayoutSettings.
     #[serde(
         default = "oink_display::layout::default_cursor_trail_duration_ms",
@@ -1809,8 +1827,6 @@ pub enum ApiEvent {
     EmergencyStop(EmergencyStop),
     /// The local open-window shortcut requests that the UI bring its main window forward.
     ShowWindow,
-    /// Local status-item click; coordinates never travel to peers.
-    TogglePanel(crate::backend::PanelAnchor),
     /// Windows backend asks the tray/UI process to explicitly reopen both processes.
     ReopenOink,
     /// core：某块屏幕的壁纸缩略图变了（本机的或其他设备的）；界面重新调用 `wallpapers`。
@@ -1961,6 +1977,8 @@ pub trait AgentApi: Send + Sync {
     fn notify(&self, notification: Notification) -> ApiResult<Option<NotificationReceipt>>;
     fn ui_preferences(&self) -> ApiResult<UiPreferences>;
     fn set_ui_preferences(&self, settings: PreferencePatch<UiPreferences>) -> ApiResult<UiPreferences>;
+    /// Name this device; `None` or a blank name follows the computer name.
+    fn set_device_name(&self, name: Option<String>) -> ApiResult<()>;
     fn reset_initial_layout(&self) -> ApiResult<Layout>;
 
     // 界面框架（core）
@@ -2008,6 +2026,15 @@ pub trait AgentApi: Send + Sync {
     fn save_layout(&self, placements: Vec<Placement>) -> ApiResult<Layout>;
     fn set_screen_gain(&self, screen: ScreenKey, gain: f64) -> ApiResult<()>;
     fn set_screen_remote_gain(&self, screen: ScreenKey, gain: f64) -> ApiResult<()>;
+    /// Keep the pointer from leaving this device near its screen corners:
+    /// `percent` of half of each edge, saved with the current layout.
+    fn set_corner_block(&self, percent: u8) -> ApiResult<()>;
+    /// Draw the blocked stretches on this device's screens for up to two
+    /// seconds; `None` hides them. Changes no configuration.
+    fn preview_corner_block(&self, percent: Option<u8>) -> ApiResult<()>;
+    /// Push needed to leave any device's screens for another device, for the
+    /// whole group; saved with the current layout.
+    fn set_crossing_resistance(&self, level: CrossingResistance) -> ApiResult<()>;
     fn set_screen_hidden(&self, screen: ScreenKey, hidden: bool) -> ApiResult<()>;
     /// Briefly identify screens on this device and attached peers.
     /// 各屏幕（本机的与其他设备的）当前桌面壁纸的缩略图。`refresh` 为真时另外让服务重新读一次本机的
@@ -2311,6 +2338,9 @@ pub enum Request {
     SetUiPreferences {
         settings: PreferencePatch<UiPreferences>,
     },
+    SetDeviceName {
+        name: Option<String>,
+    },
     QueryUpdateStatus,
     Update {
         command: UpdateCommand,
@@ -2384,6 +2414,15 @@ pub enum Request {
     SetScreenRemoteGain {
         screen: ScreenKey,
         gain: f64,
+    },
+    SetCornerBlock {
+        percent: u8,
+    },
+    PreviewCornerBlock {
+        percent: Option<u8>,
+    },
+    SetCrossingResistance {
+        level: CrossingResistance,
     },
     SetScreenGain {
         screen: ScreenKey,
@@ -2686,6 +2725,7 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::Notify { notification } => api.notify(notification).map(Reply::Notification),
         R::UiPreferences => api.ui_preferences().map(Reply::UiPreferences),
         R::SetUiPreferences { settings } => api.set_ui_preferences(settings).map(Reply::UiPreferences),
+        R::SetDeviceName { name } => unit(api.set_device_name(name)),
         R::AudioStatus => api.audio_status().map(Reply::Audio),
         R::RefreshAudioDevices => unit(api.refresh_audio_devices()),
         R::RestartSystem => unit(api.restart_system()),
@@ -2713,6 +2753,9 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::SaveLayout { placements } => api.save_layout(placements).map(Reply::Layout),
         R::SetScreenGain { screen, gain } => unit(api.set_screen_gain(screen, gain)),
         R::SetScreenRemoteGain { screen, gain } => unit(api.set_screen_remote_gain(screen, gain)),
+        R::SetCornerBlock { percent } => unit(api.set_corner_block(percent)),
+        R::PreviewCornerBlock { percent } => unit(api.preview_corner_block(percent)),
+        R::SetCrossingResistance { level } => unit(api.set_crossing_resistance(level)),
         R::SetScreenHidden { screen, hidden } => unit(api.set_screen_hidden(screen, hidden)),
         R::Wallpapers { refresh } => api.wallpapers(refresh).map(Reply::Wallpapers),
         R::PreviewLayoutProjection {
@@ -3190,6 +3233,8 @@ fn test_input_settings() -> InputSettings {
         keyboard_release_keys: keyboard_release_keys(),
         mac_caps_switches_input_source: None,
         key_support: Default::default(),
+        #[cfg(target_os = "macos")]
+        low_latency_network: true,
         event_frequency: Default::default(),
         accept_contacts: true,
         touchpad_injection_enabled: true,
@@ -3201,6 +3246,7 @@ fn test_input_settings() -> InputSettings {
         quicker_compat: false,
         forward_wheel_by_lines: true,
         sync_unlock_others: false,
+        sync_lock_others: false,
         emergency_hold_ms: 5000,
         device_gain: 1.,
         scroll: ScrollSettings { speed: 1. },
@@ -3214,6 +3260,7 @@ fn test_input_settings() -> InputSettings {
         return_pointer_on_display_sleep: true,
         wake_displays_on_input: true,
         cursor_trail: true,
+        cursor_trail_always: false,
         cursor_trail_duration_ms: 270,
         gap_travel: false,
     }
@@ -3221,6 +3268,25 @@ fn test_input_settings() -> InputSettings {
 #[cfg(test)]
 mod input_validation_tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn old_input_settings_default_low_latency_on() {
+        let mut value = serde_json::to_value(test_input_settings()).unwrap();
+        value.as_object_mut().unwrap().remove("low_latency_network");
+        assert!(
+            serde_json::from_value::<InputSettings>(value)
+                .unwrap()
+                .low_latency_network
+        );
+    }
+
+    #[test]
+    fn old_input_settings_default_sync_lock_off() {
+        let mut value = serde_json::to_value(test_input_settings()).unwrap();
+        value.as_object_mut().unwrap().remove("sync_lock_others");
+        assert!(!serde_json::from_value::<InputSettings>(value).unwrap().sync_lock_others);
+    }
+
     #[test]
     fn old_input_settings_default_foreground_capture_off() {
         let mut value = serde_json::to_value(test_input_settings()).unwrap();

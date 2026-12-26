@@ -5,10 +5,10 @@ import { ACCENT_SWATCHES } from '../settings/appearance';
 import { FoldItem, NearbyRow, RefreshButton } from '../pairing/AddPanel';
 import { ManualSearch, PairBody } from '../pairing/PairDialog';
 import { Morph } from '../pairing/Morph';
-import { agent, useAgent } from '../api/store';
+import { agent, useAgent, useLocalAddressRefresh } from '../api/store';
 import { shell } from '../api/client';
 import { pairingApi } from '../api/pairing';
-import { LANGUAGES, secondaryName, tr, trNodes, useLanguage } from '../i18n';
+import { LANGUAGES, secondaryName, tr, useLanguage } from '../i18n';
 import type { PrefsApi } from '../settings/prefs';
 import type { Pairing } from '../pairing/usePairing';
 import { useListPresence } from '../pairing/useListPresence';
@@ -55,6 +55,7 @@ export function Onboarding({ platform, pairing, perms, onGrant, onOpenSettings, 
   const [step, setStep] = useState<OnboardingStep>('welcome');
   const [exiting, setExiting] = useState(false);
   const [connectReady, setConnectReady] = useState(false);
+  useLocalAddressRefresh(step === 'connect' && !leaving);
   useEffect(() => {
     let current = true;
     setConnectReady(false);
@@ -182,8 +183,9 @@ function Telemetry({ leaving, preferences, onNext }: {
               label={tr('上报崩溃记录和性能数据')}
               description={
                 <>
-                  {trNodes('崩溃和性能报告发送至 Sentry（欧盟数据中心），不含您的按键和个人信息，{0}',
-                    <a className="ob-a ok-focusable" href={PRIVACY_URL} target="_blank" rel="noreferrer" onClick={e => { e.preventDefault(); void shell.openUrl(PRIVACY_URL).catch(() => agent.fail('unavailable')); }}>{tr('查看隐私政策')}</a>)}
+                  {tr('崩溃和性能报告发送至 Sentry（欧盟数据中心）。')}{' '}
+                  {tr('崩溃报告可能包含准确的系统版本号和构建号、出错线程的内部名称、操作系统模块名和代码位置，以及系统异常名。报告不包含屏幕内容、按键、文件内容、文件名、路径、设备名、用户名或异常文字。')}{' '}
+                  <a className="ob-a ok-focusable" href={PRIVACY_URL} target="_blank" rel="noreferrer" onClick={e => { e.preventDefault(); void shell.openUrl(PRIVACY_URL).catch(() => agent.fail('unavailable')); }}>{tr('查看隐私政策')}</a>
                 </>
               }
             >

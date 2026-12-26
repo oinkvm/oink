@@ -28,6 +28,19 @@ fn service_info(a: &Advert, ty: &str) -> Option<ServiceInfo> {
         .ok()
 }
 
+/// The registered name to withdraw for `new`. DNS names ignore case.
+fn replaced_name<'a>(registered: Option<&'a str>, new: &str) -> Option<&'a str> {
+    registered.filter(|old| old.to_lowercase() != new.to_lowercase())
+}
+
+#[test]
+fn only_another_instance_name_is_withdrawn() {
+    assert_eq!(replaced_name(None, "Studio (ab)"), None);
+    assert_eq!(replaced_name(Some("Studio (ab)"), "Studio (ab)"), None);
+    assert_eq!(replaced_name(Some("studio (ab)"), "Studio (ab)"), None);
+    assert_eq!(replaced_name(Some("Laptop (ab)"), "Studio (ab)"), Some("Laptop (ab)"));
+}
+
 #[test]
 fn mdns_publishes_all_interface_addresses_automatically() {
     let advert = Advert::local(
@@ -115,16 +128,19 @@ impl Builtin {
     }
 
     pub fn update(&self, a: &Advert) {
+        let Some(info) = service_info(a, &self.ty) else {
+            return;
+        };
+        let full = info.get_fullname().to_string();
         let mut cur = self.fullname.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = cur.take() {
-            let _ = self.daemon.unregister(&old);
+        // Registering the same name again replaces its TXT values. Unregistering
+        // it first would repeat a goodbye for that name after the new announcement.
+        if let Some(old) = replaced_name(cur.as_deref(), &full) {
+            let _ = self.daemon.unregister(old);
         }
-        if let Some(info) = service_info(a, &self.ty) {
-            let full = info.get_fullname().to_string();
-            match self.daemon.register(info) {
-                Ok(()) => *cur = Some(full),
-                Err(e) => tracing::warn!("mDNS 注册失败：{e}"),
-            }
+        match self.daemon.register(info) {
+            Ok(()) => *cur = Some(full),
+            Err(e) => tracing::warn!("mDNS 注册失败：{e}"),
         }
     }
 

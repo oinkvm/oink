@@ -58,6 +58,12 @@ struct ClipboardObligation {
     delivery: DeliveryId,
     activity: Arc<Mutex<Activity>>,
 }
+/// Shared by both halves of a grant, never persisted. Reads can arrive on
+/// another registry and must not keep a drag alive or depend on its validity.
+#[derive(Default)]
+pub(super) struct GrantPin {
+    drag: std::sync::OnceLock<Weak<Source>>,
+}
 struct Source {
     grants: Option<grants::SourceGrants>,
     offer: OfferId,
@@ -82,16 +88,11 @@ impl Source {
         if let Some(grants) = &self.grants
             && grants.discard_pending(self.offer).is_err()
         {
-            tracing::warn!("provisional source grant removal could not be persisted");
+            tracing::warn!("provisional source cleanup failed");
         }
     }
     fn progress(&self, kind: u8, id: u64, through: u64) {
-        let mut activity = self.activity.lock().unwrap();
-        let previous = activity.progress.entry((kind, id)).or_default();
-        if through > *previous {
-            *previous = through;
-            activity.last = tokio::time::Instant::now();
-        }
+        self.activity.lock().unwrap().mark(kind, id, through);
     }
 }
 impl Activity {
@@ -564,7 +565,7 @@ impl Registry {
                     .provider
                     .namespace()
                     .ok_or_else(|| unavailable(Unavailable::NoSuchItem))?;
-                let token = grants.issue_for(peer, Some(offer), files.as_ref(), &roots, demand)?;
+                let (token, pin) = grants.issue_pinned(peer, Some(offer), files.as_ref(), &roots, demand)?;
                 if !source.valid.load(Ordering::Acquire) || !validity() {
                     if !source.valid.load(Ordering::Acquire) {
                         source.discard_pending();
@@ -575,20 +576,23 @@ impl Registry {
                     }
                     return Err(unavailable(Unavailable::Cancelled));
                 }
+                if matches!(demand, Demand::Drop(_)) && source.activity.lock().unwrap().started {
+                    let _ = pin.drag.set(Arc::downgrade(&source));
+                }
                 let files = grants.open(peer, token)?;
                 let roots = files.roots();
                 let native = files.native_file_metadata();
                 let fulfilled = grants.fulfilled_roots(peer, token)?;
-                Ok((token, roots, fulfilled, native))
+                Ok((token, roots, fulfilled, native, pin))
             })
             .await
             .map_err(|_| unavailable(Unavailable::ReadFailed))
             .and_then(|r| r);
-            let token = result.as_ref().ok().map(|(token, _, _, _)| *token);
+            let sending = result.as_ref().ok().map(|(token, _, _, _, pin)| (*token, pin.clone()));
             let symlinks = result
                 .as_ref()
                 .ok()
-                .map(|(_, roots, _, _)| {
+                .map(|(_, roots, _, _, _)| {
                     roots
                         .iter()
                         .filter(|root| root.kind.symlink_target().is_some())
@@ -597,7 +601,7 @@ impl Registry {
                 })
                 .unwrap_or_default();
             let response = match result {
-                Ok((token, roots, fulfilled, native)) => ContentMsg::CloudLinkOffer {
+                Ok((token, roots, fulfilled, native, _)) => ContentMsg::CloudLinkOffer {
                     native,
                     offer,
                     token,
@@ -613,7 +617,7 @@ impl Registry {
                 }
             };
             let result = send(channel, response).await;
-            if let (Some(grants), Some(token)) = (&self.4, token) {
+            if let (Some(grants), Some((token, _pin))) = (&self.4, sending) {
                 if result.is_err() {
                     let _ = grants.abandon(peer, token);
                 } else if !matches!(demand, Demand::Hover(_)) {
@@ -885,11 +889,22 @@ struct OneShotSend {
     grants: Option<super::grants::SourceGrants>,
     peer: DeviceId,
     token: Option<super::grants::LinkToken>,
-    successful: bool,
+    abandon_on_drop: bool,
 }
 impl OneShotSend {
+    // Dropping one reader aborts its Low operation. It is neither a completed
+    // node nor evidence that the shared source failed. Keep the existing
+    // cleanup for source failures and failed sends on a still-valid operation.
+    async fn send_file_frame(&mut self, channel: &mut dyn BulkChannel, frame: ContentMsg) -> io::Result<()> {
+        let result = send(channel, frame).await;
+        if result.is_err() && !channel.effect_validity()() {
+            self.abandon_on_drop = false;
+        }
+        result
+    }
+
     fn finish(&mut self, node: Option<crate::model::NodeId>) -> io::Result<()> {
-        self.successful = true;
+        self.abandon_on_drop = false;
         if let (Some(grants), Some(token), Some(node)) = (&self.grants, self.token, node) {
             grants.sent(self.peer, token, node)?;
         }
@@ -898,7 +913,7 @@ impl OneShotSend {
 }
 impl Drop for OneShotSend {
     fn drop(&mut self) {
-        if !self.successful
+        if self.abandon_on_drop
             && let (Some(grants), Some(token)) = (&self.grants, self.token)
         {
             let _ = grants.abandon(self.peer, token);
@@ -965,14 +980,18 @@ impl Registry {
                 ContentMsg::FileFailed { offer, node, reason }
             }
         };
+        let mut drag = None;
         let (source, files) = if let Some(token) = persistent {
             let result = self
                 .4
                 .as_ref()
                 .ok_or_else(|| unavailable(Unavailable::Unsupported))
-                .and_then(|grants| grants.open(peer, token));
+                .and_then(|grants| grants.open_context(peer, token));
             match result {
-                Ok(files) => (None, files),
+                Ok(files) => {
+                    drag = files.pin.drag.get().cloned();
+                    (None, files as Arc<dyn namespace::Namespace>)
+                }
                 Err(error) => return send(channel, failure(reason(&error))).await,
             }
         } else {
@@ -1015,11 +1034,14 @@ impl Registry {
             }
         };
         let validity = channel.effect_validity();
+        // Workers may drop their namespace (and readers close their file)
+        // before the final response is accepted by the transport.
+        let _serving = persistent.map(|_| files.clone());
         let mut one_shot = OneShotSend {
             grants: self.4.clone(),
             peer,
             token: persistent,
-            successful: false,
+            abandon_on_drop: true,
         };
         match request {
             ContentMsg::ListDirectory { cursor, .. } => {
@@ -1139,6 +1161,7 @@ impl Registry {
                 let mut offset = offset;
                 loop {
                     if !active() || !validity() {
+                        one_shot.abandon_on_drop = false;
                         return send(channel, failure(Unavailable::Cancelled)).await;
                     }
                     let left = size - offset;
@@ -1160,6 +1183,7 @@ impl Registry {
                     .map_err(|_| unavailable(Unavailable::ReadFailed))?;
                     reader = returned;
                     if !active() || !validity() {
+                        one_shot.abandon_on_drop = read.is_err();
                         return send(channel, failure(Unavailable::Cancelled)).await;
                     }
 
@@ -1168,34 +1192,43 @@ impl Registry {
                             // Close the source handle before deleting its cache
                             // (Windows does not permit unlinking an open file).
                             drop(reader);
-                            send(
-                                channel,
-                                ContentMsg::FileEnd {
-                                    offer,
-                                    node,
-                                    version,
-                                    size,
-                                },
-                            )
-                            .await?;
+                            one_shot
+                                .send_file_frame(
+                                    channel,
+                                    ContentMsg::FileEnd {
+                                        offer,
+                                        node,
+                                        version,
+                                        size,
+                                    },
+                                )
+                                .await?;
                             one_shot.finish(Some(node))?;
                             return Ok(());
                         }
                         Ok(bytes) => {
                             let length = bytes.len() as u64;
-                            send(
-                                channel,
-                                ContentMsg::FileBlock {
-                                    offer,
-                                    node,
-                                    version,
-                                    offset,
-                                    bytes,
-                                },
-                            )
-                            .await?;
+                            one_shot
+                                .send_file_frame(
+                                    channel,
+                                    ContentMsg::FileBlock {
+                                        offer,
+                                        node,
+                                        version,
+                                        offset,
+                                        bytes,
+                                    },
+                                )
+                                .await?;
                             offset += length;
                             progress(2, node.0, offset);
+                            // Only the authenticated token identifies a drag.
+                            // Never trust the request's offer or renew on metadata.
+                            if let Some(source) = drag.as_ref().and_then(Weak::upgrade)
+                                && source.valid.load(Ordering::Acquire)
+                            {
+                                source.progress(2, node.0, offset);
+                            }
                         }
                         Err(error) => return send(channel, failure(reason(&error))).await,
                     }
@@ -1407,6 +1440,8 @@ mod persistent_tests {
         messages: Vec<ContentMsg>,
         revoke_after_block: Option<grants::SourceGrants>,
         fail_end: bool,
+        block_delay: Option<std::time::Duration>,
+        abort_block: bool,
         validity: Option<Arc<AtomicBool>>,
     }
     impl BulkChannel for Replies {
@@ -1420,7 +1455,16 @@ mod persistent_tests {
         }
         fn send<'a>(&'a mut self, message: &'a ContentMsg) -> BoxFuture<'a, io::Result<()>> {
             Box::pin(async move {
+                if matches!(message, ContentMsg::FileBlock { .. })
+                    && let Some(delay) = self.block_delay
+                {
+                    tokio::time::advance(delay).await;
+                }
                 self.messages.push(message.clone());
+                if self.abort_block && matches!(message, ContentMsg::FileBlock { .. }) {
+                    self.validity.as_ref().unwrap().store(false, Ordering::Release);
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 if self.fail_end && matches!(message, ContentMsg::FileEnd { .. }) {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
@@ -1529,30 +1573,70 @@ mod persistent_tests {
         ));
         lease.cancel();
     }
+    struct OneShot(Arc<namespace::Local>);
+    impl namespace::Namespace for OneShot {
+        fn one_shot_roots(&self) -> Vec<NodeId> {
+            vec![NodeId(1)]
+        }
+        fn roots(&self) -> Vec<crate::model::FileNode> {
+            self.0.roots()
+        }
+        fn list(
+            &self,
+            id: NodeId,
+            cursor: Option<crate::model::DirectoryCursor>,
+        ) -> io::Result<crate::model::DirectoryPage> {
+            self.0.list(id, cursor)
+        }
+        fn select(&self, id: NodeId) -> io::Result<crate::model::FileNode> {
+            self.0.select(id)
+        }
+        fn open(&self, id: NodeId, version: u64, offset: u64) -> io::Result<FileReader> {
+            self.0.open(id, version, offset)
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_one_shot_channel_keeps_its_sibling_authorized() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        for name in ["first", "second"] {
+            std::fs::write(tree.join(name), name).unwrap();
+        }
+        let grants = grants::SourceGrants::load(&dir.path().join("links"), MEMBERS).unwrap();
+        let source = OneShot(namespace::Local::new(vec![(NodeId(1), tree)]).unwrap());
+        let token = grants.issue(PEER, &source, &[NodeId(1)]).unwrap();
+        let files = grants.open(PEER, token).unwrap();
+        let children = files.list(NodeId(1), None).unwrap().entries;
+        grants.sent(PEER, token, NodeId(1)).unwrap();
+        let mut sibling = files.open(children[1].id, children[1].version, 0).unwrap();
+        let registry = Arc::new(Registry::with_source_grants(grants.clone()));
+        let request = ContentMsg::CloudLinkRead {
+            offer: super::super::tests::fixture().inventory().id,
+            token,
+            node: children[0].id,
+            version: children[0].version,
+            offset: 0,
+        };
+        let mut replies = Replies {
+            abort_block: true,
+            validity: Some(Arc::new(AtomicBool::new(true))),
+            ..Default::default()
+        };
+        assert!(registry.serve(PEER, request.clone(), &mut replies).await.is_err());
+        let mut bytes = Vec::new();
+        sibling.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, children[1].name.as_bytes());
+        drop(sibling);
+        grants.sent(PEER, token, children[1].id).unwrap();
+        // The aborted block was not a successful send. Its item must still open.
+        registry.serve(PEER, request, &mut Replies::default()).await.unwrap();
+        assert!(grants.open(PEER, token).is_err());
+    }
+
     #[tokio::test]
     async fn one_shot_transport_completion_and_failure_release_without_receiver_ack() {
-        struct OneShot(Arc<namespace::Local>);
-        impl namespace::Namespace for OneShot {
-            fn one_shot_roots(&self) -> Vec<NodeId> {
-                vec![NodeId(1)]
-            }
-            fn roots(&self) -> Vec<crate::model::FileNode> {
-                self.0.roots()
-            }
-            fn list(
-                &self,
-                id: NodeId,
-                cursor: Option<crate::model::DirectoryCursor>,
-            ) -> io::Result<crate::model::DirectoryPage> {
-                self.0.list(id, cursor)
-            }
-            fn select(&self, id: NodeId) -> io::Result<crate::model::FileNode> {
-                self.0.select(id)
-            }
-            fn open(&self, id: NodeId, version: u64, offset: u64) -> io::Result<FileReader> {
-                self.0.open(id, version, offset)
-            }
-        }
         for fail_end in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("source");
@@ -1599,7 +1683,10 @@ mod persistent_tests {
                     .next()
                     .is_none()
             );
-            assert!(grants.open(PEER, token).unwrap().select(NodeId(1)).is_err());
+            assert_eq!(
+                reason(&grants.open(PEER, token).err().unwrap()),
+                Unavailable::NoSuchItem
+            );
             assert_eq!(std::fs::read(path).unwrap(), b"body");
         }
     }
@@ -1718,6 +1805,72 @@ mod persistent_tests {
             }
         }
     }
+    #[tokio::test(start_paused = true)]
+    async fn persistent_drop_extends_only_its_live_watchdog_on_new_bytes() {
+        use tokio::time::{Duration, advance};
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("large");
+        std::fs::write(&file, vec![7; 3 * FILE_BLOCK as usize]).unwrap();
+        let grants = grants::SourceGrants::load(directory.path(), MEMBERS).unwrap();
+        let drag = Arc::new(Registry::with_source_grants(grants.clone()));
+        let reader = Arc::new(Registry::with_source_grants(grants));
+        let files = namespace::Local::new(vec![(NodeId(1), file)]).unwrap();
+        let provider = with_files(Arc::new(super::super::tests::fixture()), files);
+        let offer = provider.inventory().id;
+        let lease = drag.register(provider).unwrap();
+        let watchdog = drag.obligation(offer).unwrap();
+        tokio::pin!(watchdog);
+        let mut replies = Replies::default();
+        drag.serve(
+            PEER,
+            ContentMsg::CloudLinkRequest {
+                offer,
+                roots: vec![NodeId(1)],
+                demand: Demand::Drop(oink_foundation::content::Holder { device: PEER, epoch: 1 }),
+            },
+            &mut replies,
+        )
+        .await
+        .unwrap();
+        let ContentMsg::CloudLinkOffer { token, roots, .. } = replies.messages.pop().unwrap() else {
+            panic!("grant not issued")
+        };
+        let request = ContentMsg::CloudLinkRead {
+            offer,
+            token,
+            node: NodeId(1),
+            version: roots[0].version,
+            offset: 0,
+        };
+        // Poll explicitly so spawn_blocking I/O cannot auto-advance a sleeping
+        // watchdog. Three successful blocks take six simulated minutes.
+        replies.block_delay = Some(Duration::from_secs(120));
+        reader.serve(PEER, request.clone(), &mut replies).await.unwrap();
+        assert!(matches!(replies.messages.last(), Some(ContentMsg::FileEnd { .. })));
+        let last = tokio::time::Instant::now();
+        let period = Duration::from_millis(crate::model::NO_PROGRESS_MS);
+        advance(period / 2).await;
+        replies.block_delay = None;
+        reader.serve(PEER, request.clone(), &mut replies).await.unwrap();
+        assert!(matches!(replies.messages.last(), Some(ContentMsg::FileEnd { .. })));
+        tokio::select! {
+            biased;
+            _ = &mut watchdog => panic!("ongoing transfer timed out"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(watchdog.await);
+        assert!(
+            last.elapsed() >= period && last.elapsed() < period + Duration::from_secs(1),
+            "retransmission extended the deadline"
+        );
+
+        drop(lease);
+        assert!(drag.0.lock().unwrap()[&offer].upgrade().is_none());
+        replies.messages.clear();
+        reader.serve(PEER, request, &mut replies).await.unwrap();
+        assert!(matches!(replies.messages.last(), Some(ContentMsg::FileEnd { .. })));
+    }
+
     #[tokio::test]
     async fn persistent_reads_survive_source_registry_restart_and_revalidate_device() {
         let directory = tempfile::tempdir().unwrap();

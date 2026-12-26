@@ -27,6 +27,7 @@ pub(super) fn values(settings: &Settings) -> Vec<(LocalOption, RawValue)> {
     let r = &settings.routing;
     let a = &settings.audio;
     use LocalOption::*;
+    let [claim, controls, muted, input] = microphone_values(&settings.microphone);
     vec![
         (
             MouseMode,
@@ -128,26 +129,34 @@ pub(super) fn values(settings: &Settings) -> Vec<(LocalOption, RawValue)> {
         (MacScrollFeel, r.mac_scroll_feel.write()),
         (AudioQuality, a.quality.number().write()),
         (AudioExitClaim, RawValue::Null),
+        claim,
+        controls,
+        muted,
+        input,
+        (SyncSystemArrangement, settings.sync_system_arrangement.write()),
+        (DisableHiddenDisplays, settings.disable_hidden_displays.write()),
+    ]
+}
+
+// Upgrading a stored owner needs only these four defaults. Constructing the
+// full projection would query the OS for a name that is immediately discarded.
+pub(super) fn microphone_values(microphone: &oink_audio::microphone::Settings) -> [(LocalOption, RawValue); 4] {
+    use LocalOption::*;
+    [
         (MicrophoneShareClaim, RawValue::Null),
         (
             MicrophoneControls,
-            map([
-                (1, settings.microphone.volume_percent.write()),
-                (2, settings.microphone.muted.write()),
-            ]),
+            map([(1, microphone.volume_percent.write()), (2, microphone.muted.write())]),
         ),
-        (MicrophoneReceiveMuted, settings.microphone.receive_muted.write()),
+        (MicrophoneReceiveMuted, microphone.receive_muted.write()),
         (
             MicrophoneInput,
-            settings
-                .microphone
+            microphone
                 .input
                 .as_ref()
                 .map(|v| oink_protocol::v1::schema::Text::<512>(v.clone()))
                 .write(),
         ),
-        (SyncSystemArrangement, settings.sync_system_arrangement.write()),
-        (DisableHiddenDisplays, settings.disable_hidden_displays.write()),
     ]
 }
 fn keyboard(value: &input::KeyboardMapping) -> RawValue {
@@ -297,9 +306,44 @@ pub(crate) fn read_transform(value: dto::InputTransformValue) -> Result<input::I
             .collect::<Result<_, StoreError>>()?,
     })
 }
+// Keep the required local options in values() order without encoding the
+// settings we are about to replace. KeyboardDisabled is a wire projection.
+const PROJECTED: &[LocalOption] = {
+    use LocalOption::*;
+    &[
+        MouseMode,
+        KeyboardMode,
+        ClipboardEnabled,
+        ForwardingEnabled,
+        ScreenShared,
+        ScreenPreferences,
+        SpeedMode,
+        CursorTrail,
+        CursorTrailDuration,
+        RemoteScrollSpeed,
+        InputTransform,
+        SourceInputPolicy,
+        ForwardingControls,
+        DeviceName,
+        GameModePreference,
+        AcceptContacts,
+        TouchpadInjection,
+        NativeMultifinger,
+        MacScrollFeel,
+        AudioQuality,
+        AudioExitClaim,
+        MicrophoneShareClaim,
+        MicrophoneControls,
+        MicrophoneReceiveMuted,
+        MicrophoneInput,
+        SyncSystemArrangement,
+        DisableHiddenDisplays,
+    ]
+};
+
 pub(super) fn apply(owner: &OwnerStore, settings: &mut Settings) -> Result<(), StoreError> {
     use LocalOption::*;
-    for (option, _) in values(settings) {
+    for &option in PROJECTED {
         let value = owner.value(option).ok_or(StoreError::Invalid)?;
         validate_value(option, &value).map_err(|_| StoreError::Invalid)?;
         match option {
@@ -456,4 +500,60 @@ pub(super) fn local(settings: &Settings) -> serde_json::Value {
         audio.remove(field);
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microphone_defaults_restore_the_same_owner_bytes() {
+        use LocalOption::*;
+        let defaults = values(&Settings {
+            device_name: Some("stored name".into()),
+            ..Settings::default()
+        });
+        let old = defaults.iter().filter(|(option, _)| {
+            !matches!(
+                option,
+                MicrophoneShareClaim | MicrophoneControls | MicrophoneReceiveMuted | MicrophoneInput
+            )
+        });
+        let mut upgraded = OwnerStore::new(old.cloned()).unwrap();
+        for (option, value) in microphone_values(&Default::default()) {
+            assert!(upgraded.ensure_option(option, value).unwrap());
+        }
+        assert_eq!(
+            upgraded.encode().unwrap(),
+            OwnerStore::new(defaults).unwrap().encode().unwrap()
+        );
+    }
+
+    #[test]
+    fn projection_requires_exactly_the_options_emitted_by_values() {
+        let mut source = Settings {
+            device_name: Some("fixture".into()),
+            ..Settings::default()
+        };
+        source.routing.keyboard_mode = InputMode::Disabled;
+        source.audio.forwarding_volume_percent = 42;
+        source.microphone.input = Some("fixture-input".into());
+        let expected = values(&source);
+        assert_eq!(
+            PROJECTED,
+            expected.iter().map(|(option, _)| *option).collect::<Vec<_>>()
+        );
+        let owner = OwnerStore::new(expected.clone()).unwrap();
+        let mut restored = Settings::default();
+        apply(&owner, &mut restored).unwrap();
+        assert_eq!(values(&restored), expected);
+
+        for &missing in PROJECTED {
+            let owner = OwnerStore::new(expected.iter().filter(|(option, _)| *option != missing).cloned()).unwrap();
+            assert!(
+                matches!(apply(&owner, &mut restored), Err(StoreError::Invalid)),
+                "{missing:?}"
+            );
+        }
+    }
 }

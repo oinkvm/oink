@@ -32,38 +32,41 @@ pub(super) struct Socket {
     fragment: bool,
     transmit_segments: usize,
     receive_segments: usize,
-    send_errors: Option<crate::qos::SendErrors>,
+    #[cfg(target_os = "macos")]
+    priority: Arc<crate::qos::NetworkPriority>,
+    send_errors: crate::qos::SendErrors,
 }
 impl Socket {
-    pub(super) fn bind(address: SocketAddr, wake: Arc<tokio::sync::Notify>) -> io::Result<Arc<Self>> {
-        #[cfg(any(test, feature = "test-support"))]
-        let reserved = crate::test_ports::take_udp(address);
-        #[cfg(not(any(test, feature = "test-support")))]
-        let reserved: Option<std::net::UdpSocket> = None;
-        let socket = match reserved {
-            Some(socket) => socket,
-            None => std::net::UdpSocket::bind(address)?,
-        };
-        Self::from_std(socket, wake)
-    }
-    pub(super) fn from_std(socket: std::net::UdpSocket, wake: Arc<tokio::sync::Notify>) -> io::Result<Arc<Self>> {
-        crate::qos::set_service_type(&socket, crate::qos::ServiceType::Voice);
-        Self::wrap(crate::qos::wrap_udp_socket(socket)?, wake)
-    }
     pub(super) fn from_std_observed(
         socket: std::net::UdpSocket,
         wake: Arc<tokio::sync::Notify>,
         errors: crate::qos::SendErrors,
+        #[cfg(target_os = "macos")] priority: Arc<crate::qos::NetworkPriority>,
     ) -> io::Result<Arc<Self>> {
-        crate::qos::set_service_type(&socket, crate::qos::ServiceType::Voice);
-        let inner = crate::qos::wrap_udp_socket_observed(socket, errors.clone())?;
-        let mut wrapped = Self::wrap(inner, wake)?;
-        Arc::get_mut(&mut wrapped).expect("new socket").send_errors = Some(errors);
-        Ok(wrapped)
+        let inner = crate::qos::wrap_udp_socket_observed(
+            socket,
+            errors.clone(),
+            #[cfg(target_os = "macos")]
+            priority.clone(),
+        )?;
+        Self::wrap(
+            inner,
+            wake,
+            errors,
+            #[cfg(target_os = "macos")]
+            priority,
+        )
     }
-    fn wrap(inner: Arc<dyn AsyncUdpSocket>, wake: Arc<tokio::sync::Notify>) -> io::Result<Arc<Self>> {
+    fn wrap(
+        inner: Arc<dyn AsyncUdpSocket>,
+        wake: Arc<tokio::sync::Notify>,
+        send_errors: crate::qos::SendErrors,
+        #[cfg(target_os = "macos")] priority: Arc<crate::qos::NetworkPriority>,
+    ) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            send_errors: None,
+            send_errors,
+            #[cfg(target_os = "macos")]
+            priority,
             address: inner.local_addr()?,
             fragment: inner.may_fragment(),
             transmit_segments: inner.max_transmit_segments(),
@@ -110,11 +113,15 @@ impl Socket {
             slot.io = None;
         }
         drop(state);
-        let bound = match &self.send_errors {
-            Some(errors) => std::net::UdpSocket::bind(self.address)
-                .and_then(|socket| Self::from_std_observed(socket, self.wake.clone(), errors.clone())),
-            None => Self::bind(self.address, self.wake.clone()),
-        };
+        let bound = std::net::UdpSocket::bind(self.address).and_then(|socket| {
+            Self::from_std_observed(
+                socket,
+                self.wake.clone(),
+                self.send_errors.clone(),
+                #[cfg(target_os = "macos")]
+                self.priority.clone(),
+            )
+        });
         let result = bound.and_then(|socket| {
             endpoint.rebind_abstract(socket.clone())?;
             Ok(socket)

@@ -75,6 +75,7 @@ typedef struct {
     OinkCaptureInfo info;
     bool low_latency;
     bool explicit_master;
+    bool watching_rate;
     bool buffer_before_tap;
     bool tap_private;
     uint32_t requested_frames;
@@ -113,6 +114,54 @@ bool oink_audio_capture_cleanup_failed(void) {
 // AudioHardware.h: service reset invalidates client state, including listeners.
 // Keep the callback process-lived; re-arm outside it before creating a new tap.
 static _Atomic uint64_t service_epoch = 1;
+// A rate switch need not change either the default device or its stream
+// *list*. Keep this separate from metadata invalidation (shared with the mic).
+// No borrowed context: a late notification can only prompt a fresh read.
+extern void oink_audio_devices_wake(void);
+static _Atomic uint64_t format_epoch = 1;
+static const AudioObjectPropertyAddress nominal_rate = {
+    kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+uint64_t oink_audio_format_epoch(void) {
+    return atomic_load_explicit(&format_epoch, memory_order_acquire);
+}
+static OSStatus format_changed(AudioObjectID object, UInt32 count,
+                               const AudioObjectPropertyAddress *addresses, void *context) {
+    (void)object; (void)count; (void)addresses; (void)context;
+    atomic_fetch_add_explicit(&format_epoch, 1, memory_order_release);
+    oink_audio_devices_wake();
+    return noErr;
+}
+static bool supported_rate(double rate) {
+    return isfinite(rate) && rate >= 8000 && rate <= 192000;
+}
+static OSStatus physical_rate(AudioDeviceID device, double *rate) {
+    UInt32 size = sizeof(*rate);
+    OSStatus status = AudioObjectGetPropertyData(device, &nominal_rate, 0, NULL, &size, rate);
+    if (status != noErr) return status;
+    return size == sizeof(*rate) ? noErr : kAudioHardwareBadPropertySizeError;
+}
+
+// Read back the original endpoint for a replacement PCM offer, including
+// while there is no active tap. Never negotiate against another default.
+int32_t oink_audio_bound_output_rate(const char *uid, double *rate) {
+    @autoreleasepool {
+        NSString *name = [NSString stringWithUTF8String:uid];
+        if (!name) return kAudioHardwareBadDeviceError;
+        CFStringRef value = (__bridge CFStringRef)name;
+        AudioObjectPropertyAddress address = {kAudioHardwarePropertyTranslateUIDToDevice,
+            kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioDeviceID device = kAudioObjectUnknown;
+        UInt32 size = sizeof(device);
+        OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &address,
+            sizeof(value), &value, &size, &device);
+        if (status != noErr) return status;
+        if (!device) return kAudioHardwareBadDeviceError;
+        status = physical_rate(device, rate);
+        if (status != noErr) return status;
+        return supported_rate(*rate) ? noErr : kAudioHardwareUnsupportedOperationError;
+    }
+}
 static uint64_t listening_epoch;
 static pthread_mutex_t service_listener_mutex = PTHREAD_MUTEX_INITIALIZER;
 static AudioObjectPropertyAddress service_address = {kAudioHardwarePropertyServiceRestarted,
@@ -308,6 +357,8 @@ int32_t oink_audio_capture_stop(void *opaque, char *error, size_t capacity) {
         if (error && capacity) snprintf(error, capacity, "Audio service reset; absence of old tap/aggregate could not be confirmed");
         return kAudioHardwareUnspecifiedError;
     }
+    if (capture->watching_rate && capture_same_service(capture))
+        AudioObjectRemovePropertyListener(capture->info.physical_device, &nominal_rate, format_changed, NULL);
     OSStatus status = noErr;
     bool retain_context = false;
     bool missing_only = true;
@@ -450,18 +501,12 @@ static void capture_info(OinkCapture *capture) {
                                          kAudioObjectPropertyScopeInput);
     info->safety_frames = device_frames(capture->aggregate, kAudioDevicePropertySafetyOffset,
                                         kAudioObjectPropertyScopeInput);
-    AudioObjectPropertyAddress address = {kAudioDevicePropertyNominalSampleRate,
-        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-    UInt32 size;
     info->physical_buffer_frames = device_frames(info->physical_device, kAudioDevicePropertyBufferFrameSize,
                                                  kAudioObjectPropertyScopeGlobal);
     info->physical_latency_frames = device_frames(info->physical_device, kAudioDevicePropertyLatency,
                                                   kAudioObjectPropertyScopeOutput);
     info->physical_safety_frames = device_frames(info->physical_device, kAudioDevicePropertySafetyOffset,
                                                  kAudioObjectPropertyScopeOutput);
-    address.mSelector = kAudioDevicePropertyNominalSampleRate;
-    size = sizeof(info->physical_sample_rate);
-    AudioObjectGetPropertyData(info->physical_device, &address, 0, NULL, &size, &info->physical_sample_rate);
 }
 
 void oink_audio_capture_info(void *opaque, OinkCaptureInfo *info) {
@@ -531,7 +576,7 @@ static OSStatus capture_io_format(OinkCapture *capture, double *sample_rate) {
             !(format.mFormatFlags & kAudioFormatFlagIsFloat) ||
             (format.mFormatFlags & kAudioFormatFlagIsBigEndian) ||
             format.mBitsPerChannel != 32 || !format.mChannelsPerFrame ||
-            format.mSampleRate < 8000 || format.mSampleRate > 192000 ||
+            !supported_rate(format.mSampleRate) ||
             (i && format.mSampleRate != rate)) {
             status = kAudioHardwareUnsupportedOperationError;
             break;
@@ -863,6 +908,26 @@ void *oink_audio_capture_start(bool mute, uint32_t requested_frames, uint32_t ca
                 status = capture->info.physical_buffer_request_status;
                 goto failed;
             }
+            // Observe before establishing the baseline. A switch while the
+            // tap opens remains visible to the worker's epoch comparison.
+            if (capture->info.physical_device) {
+                if (capture->explicit_master || device_scope(capture_mode) || physical_master(capture_mode)) {
+                    stage = "Observe physical output nominal sample rate";
+                    status = AudioObjectAddPropertyListener(capture->info.physical_device, &nominal_rate, format_changed, NULL);
+                    if (status != noErr) goto failed;
+                    capture->watching_rate = true;
+                }
+                stage = "Read physical output nominal sample rate";
+                status = physical_rate(capture->info.physical_device, &capture->info.physical_sample_rate);
+                if (capture->watching_rate) {
+                    if (status != noErr) goto failed;
+                    if (!supported_rate(capture->info.physical_sample_rate)) {
+                        stage = "Unsupported physical output nominal sample rate";
+                        status = kAudioHardwareUnsupportedOperationError;
+                        goto failed;
+                    }
+                }
+            }
             capture_record_snapshot(capture, @"physical_before_lease");
             if (physical_master(capture_mode)) {
                 stage = "Physical clock master must be an output-only endpoint (duplex devices rejected)";
@@ -917,7 +982,7 @@ void *oink_audio_capture_start(bool mute, uint32_t requested_frames, uint32_t ca
                 !(format.mFormatFlags & kAudioFormatFlagIsFloat) ||
                 (format.mFormatFlags & kAudioFormatFlagIsBigEndian) ||
                 format.mBitsPerChannel != 32 || format.mChannelsPerFrame != 2 ||
-                format.mSampleRate < 8000 || format.mSampleRate > 192000) {
+                !supported_rate(format.mSampleRate)) {
                 stage = "Unsupported system audio format (expected float32 stereo)";
                 status = kAudioHardwareUnsupportedOperationError;
                 goto failed;
@@ -1021,8 +1086,13 @@ int32_t oink_audio_capture_format_health(int32_t status, bool supported, bool ch
     return changed ? 2 : 0;
 }
 
+int32_t oink_audio_physical_rate_health(int32_t status, double previous, double current) {
+    return oink_audio_capture_format_health(status, supported_rate(previous) && supported_rate(current),
+                                            previous != current);
+}
+
 // Invoked by the consumer worker, never by HAL's real-time callback.
-// 0 healthy, 1 terminal error, 2 default output/service reset (caller rebuilds).
+// 0 healthy, 1 terminal error, 2 format change/default output/service reset (caller rebuilds).
 int32_t oink_audio_capture_check(void *opaque, char *error, size_t error_size) {
     OinkCapture *capture = opaque;
     if (capture->service_epoch != atomic_load_explicit(&service_epoch, memory_order_acquire)) {
@@ -1056,19 +1126,22 @@ int32_t oink_audio_capture_check(void *opaque, char *error, size_t error_size) {
         }
         return 1;
     }
-    if (capture->explicit_master) {
-        if (device_frames(capture->info.physical_device,
-            kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal) != 1) {
-            snprintf(error, error_size, "Explicitly selected capture master is unavailable; restart capture");
+    if (capture->watching_rate) {
+        size = sizeof(alive);
+        alive = 0;
+        status = AudioObjectGetPropertyData(capture->info.physical_device, &address, 0, NULL, &size, &alive);
+        if (status != noErr || !alive) {
+            snprintf(error, error_size, "Physical output unavailable: status %d, alive %u", (int)status, alive);
             return 1;
         }
-        double physical_rate = 0;
-        address.mSelector = kAudioDevicePropertyNominalSampleRate;
-        size = sizeof(physical_rate);
-        status = AudioObjectGetPropertyData(capture->info.physical_device, &address, 0, NULL, &size, &physical_rate);
-        if (status != noErr || physical_rate != capture->info.physical_sample_rate) {
-            snprintf(error, error_size, "Explicitly selected capture master format changed; restart capture");
-            return 1;
+        double current = 0, previous = capture->info.physical_sample_rate;
+        status = physical_rate(capture->info.physical_device, &current);
+        int32_t health = oink_audio_physical_rate_health(status, previous, current);
+        if (health != 0) {
+            const char *reason = status != noErr ? "read failed" : health == 2 ? "changed" : "unsupported";
+            snprintf(error, error_size, "Physical nominal rate %s: %.2f -> %.2f Hz (status %d)",
+                     reason, previous, current, (int)status);
+            return health;
         }
     }
     if (device_scope(capture->info.capture_mode)) {
@@ -1087,17 +1160,17 @@ int32_t oink_audio_capture_check(void *opaque, char *error, size_t error_size) {
         format.mFormatID == kAudioFormatLinearPCM &&
         (format.mFormatFlags & kAudioFormatFlagIsFloat) &&
         !(format.mFormatFlags & kAudioFormatFlagIsBigEndian) &&
-        format.mBitsPerChannel == 32 && format.mChannelsPerFrame == 2,
+        format.mBitsPerChannel == 32 && format.mChannelsPerFrame == 2 && supported_rate(format.mSampleRate),
         format.mSampleRate != capture->tap_sample_rate);
     if (format_health != 0) {
-        snprintf(error, error_size, "Audio capture tap unavailable or format changed; restart capture (status %d)", (int)status);
+        snprintf(error, error_size, "Tap format %.2f -> %.2f Hz, %u channels, %u bits (status %d)", capture->tap_sample_rate, format.mSampleRate, format.mChannelsPerFrame, format.mBitsPerChannel, (int)status);
         return format_health;
     }
     double io_rate = 0;
     status = capture_io_format(capture, &io_rate);
     format_health = oink_audio_capture_format_health(status, true, io_rate != capture->sample_rate);
     if (format_health != 0) {
-        snprintf(error, error_size, "Aggregate input IO format changed; restart capture (status %d)", (int)status);
+        snprintf(error, error_size, "Aggregate input IO format %.2f -> %.2f Hz (status %d)", capture->sample_rate, io_rate, (int)status);
         return format_health;
     }
     return 0;

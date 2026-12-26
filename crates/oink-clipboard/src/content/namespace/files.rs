@@ -191,16 +191,21 @@ impl FileContents for Files {
         Some(self.namespace.clone())
     }
     fn open(&self, index: usize) -> io::Result<FileReader> {
+        self.open_for_seek(index, 0).map(|(reader, _)| reader)
+    }
+    fn open_for_seek(&self, index: usize, offset: u64) -> io::Result<(FileReader, u64)> {
         let published = self
             .table()?
             .0
             .get(index)
             .ok_or_else(|| unavailable(Unavailable::NoSuchItem))?;
-        if let Some(reader) = self.namespace.native_open(published.id, 0) {
-            return reader;
+        if let Some(reader) = self.namespace.native_open(published.id, offset) {
+            return reader.map(|reader| (reader, offset));
         }
         let selected = self.selected(index)?;
-        self.namespace.open(selected.id, selected.version, 0)
+        self.namespace
+            .open(selected.id, selected.version, 0)
+            .map(|reader| (reader, 0))
     }
     fn metadata(&self, index: usize) -> io::Result<Option<FileMetadata>> {
         let published = self

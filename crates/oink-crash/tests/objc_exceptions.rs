@@ -143,7 +143,7 @@ fn records_before_tokio_foreign_unwind_and_preserves_catches() {
         let safe = std::fs::read(dir.path().join("safe.jsonl")).unwrap();
         assert!(!String::from_utf8_lossy(&safe).contains("reason"));
         assert!(!String::from_utf8_lossy(&safe).contains("poison"));
-        assert_safe_projection(&safe, mode.ends_with("abort"), mode == "bad_abort", dir.path());
+        assert_safe_projection(&safe, mode.ends_with("abort"), dir.path());
         if mode == "erase" || mode == "bad_abort" || mode == "report_only_abort" || mode == "after_catch" {
             continue;
         }
@@ -199,7 +199,7 @@ fn records_before_tokio_foreign_unwind_and_preserves_catches() {
     }
 }
 
-fn assert_safe_projection(bytes: &[u8], aborted: bool, bad_name: bool, directory: &Path) {
+fn assert_safe_projection(bytes: &[u8], aborted: bool, directory: &Path) {
     use oink_telemetry::*;
     let records: Vec<serde_json::Value> = bytes
         .split(|b| *b == b'\n')
@@ -279,10 +279,8 @@ fn assert_safe_projection(bytes: &[u8], aborted: bool, bad_name: bool, directory
     let (crash, _) = extract(&ips, consent, bytes).unwrap();
     assert_eq!(crash.objc_exception.is_some(), aborted);
     if let Some(throw) = crash.objc_exception {
-        assert_eq!(
-            throw.name.as_str(),
-            if bad_name { "other" } else { "OinkTestException" }
-        );
+        // Neither fixture throws a listed exception.
+        assert_eq!(throw.name.as_str(), "other");
         assert!(throw.frames().count() > 0);
         assert!(
             throw
@@ -319,11 +317,31 @@ fn assert_safe_projection(bytes: &[u8], aborted: bool, bad_name: bool, directory
     );
     poisoned.as_object_mut().unwrap().remove("reason");
     poisoned["name"] = serde_json::json!("/private/free text");
-    assert!(
-        extract(&ips, consent, &serde_json::to_vec(&poisoned).unwrap())
-            .unwrap()
-            .0
-            .objc_exception
-            .is_none()
-    );
+    let thrown = extract(&ips, consent, &serde_json::to_vec(&poisoned).unwrap())
+        .unwrap()
+        .0
+        .objc_exception;
+    assert!(thrown.is_none_or(|thrown| thrown.name.as_str() == "other"));
+    // Without the marker, the OS report itself proves that the exception was not caught.
+    poisoned["name"] = serde_json::json!("NSRangeException");
+    poisoned["fatal"] = serde_json::json!(0);
+    let record = serde_json::to_vec(&poisoned).unwrap();
+    assert!(extract(&ips, consent, &record).unwrap().0.objc_exception.is_none());
+    ips["usedImages"].as_array_mut().unwrap().push(serde_json::json!({
+        "uuid":"02020202-0202-0202-0202-020202020202","arch":"arm64",
+        "name":"libobjc.A.dylib","path":"/usr/lib/libobjc.A.dylib"}));
+    ips["lastExceptionBacktrace"] = serde_json::json!([
+        {"imageIndex":0,"imageOffset":100},{"imageIndex":1,"imageOffset":40},{"imageIndex":0,"imageOffset":24}]);
+    for (records, name) in [(&record[..], "NSRangeException"), (&b""[..], "other")] {
+        let thrown = extract(&ips, consent, records).unwrap().0.objc_exception.unwrap();
+        assert_eq!(thrown.name.as_str(), name);
+        let frames: Vec<_> = thrown.frames().copied().collect();
+        assert_eq!(
+            frames.len(),
+            2,
+            "the throw hook in front of libobjc is dropped: {frames:?}"
+        );
+        assert_eq!(frames[0], Frame::system(SystemModule::identify("libobjc.A.dylib"), 36));
+        assert!(matches!(frames[1], Frame::Native { offset: 20, .. }));
+    }
 }

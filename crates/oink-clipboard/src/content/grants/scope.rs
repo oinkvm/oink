@@ -1,5 +1,5 @@
 //! Resolve a lazy native promise only after authenticating the requester. A
-//! current clipboard's complete mapping is durable alongside its fulfilled bytes.
+//! current clipboard's complete mapping lives alongside its fulfilled bytes.
 use super::*;
 
 pub(super) struct Scope {
@@ -17,10 +17,10 @@ impl SourceGrants {
         let (retained, native) = {
             let state = self.0.state.lock().unwrap();
             let current = state
-                .journal
+                .session
                 .clipboard
                 .as_ref()
-                .filter(|current| clipboard && state.clipboard_confirmed && Some(current.offer) == offered);
+                .filter(|current| clipboard && Some(current.offer) == offered);
             match current {
                 Some(current) => (
                     current
@@ -34,7 +34,7 @@ impl SourceGrants {
                     let mut roots = Vec::new();
                     let mut native = NativeFileMetadata::default();
                     for grant in state
-                        .journal
+                        .session
                         .grants
                         .iter()
                         .filter(|grant| !clipboard && offered.is_some() && grant.offered == offered)

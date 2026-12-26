@@ -2,6 +2,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -103,24 +104,41 @@ pub(super) fn remove(run_loop: &CFRunLoop) {
     });
 }
 
+struct PrivateSource(CFRetained<CGEventSource>);
+// SAFETY: This Quartz CF object has no tap run-loop affinity. The mutex in
+// with_request_source serializes configuration, event creation and posting
+// across callers of the backend's idle reset.
+unsafe impl Send for PrivateSource {}
+
+fn with_request_source<T>(use_source: impl FnOnce(&CGEventSource) -> T) -> Option<T> {
+    static SOURCE: Mutex<Option<PrivateSource>> = Mutex::new(None);
+    let mut slot = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        // On macOS 26.6.2, Quartz leaves the shared memory for each private
+        // event source mapped after release. Keep one source for the lifetime
+        // of the process, including across tap reinstalls.
+        let source = CGEventSource::new(CGEventSourceStateID::Private)?;
+        // Keep local hardware input unsuppressed when posting Null at Session.
+        CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
+        *slot = Some(PrivateSource(source));
+    }
+    slot.as_ref().map(|source| use_source(&source.0))
+}
+
 /// Called only by ResetUserIdle after genuine local/peer input, never a timer,
 /// audio declaration or a mirrored power assertion. No modifier snapshot is queued.
 pub(super) fn request() {
     if !AVAILABLE.load(Ordering::Acquire) {
         return;
     }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
-        return;
-    };
-    // Match the native probe and ordinary injector: a carrier must not start a
-    // local-input suppression interval. This source posts only Null at Session.
-    CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
-    let Some(event) = CGEvent::new(Some(&source)) else {
-        return;
-    };
-    CGEvent::set_type(Some(&event), CGEventType::Null);
-    CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, TAG);
-    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+    with_request_source(|source| {
+        let Some(event) = CGEvent::new(Some(source)) else {
+            return;
+        };
+        CGEvent::set_type(Some(&event), CGEventType::Null);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, TAG);
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+    });
 }
 
 fn admit(last: Option<Instant>, now: Instant, available: bool, allowed: bool) -> bool {
@@ -230,6 +248,21 @@ unsafe extern "C-unwind" fn filter_callback(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn requests_reuse_one_private_source_across_threads() {
+        // Keep the first source alive so a fresh allocation cannot reuse its address.
+        let first = with_request_source(|source| CFRetained::<CGEventSource>::from(source)).unwrap();
+        let address = std::ptr::from_ref(&*first).addr();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let next = with_request_source(|source| std::ptr::from_ref(source).addr()).unwrap();
+                assert_eq!(next, address, "idle requests must reuse the private source");
+            }
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn disabled_filter_recovers_immediately_and_failed_recovery_stays_closed() {

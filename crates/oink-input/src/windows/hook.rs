@@ -4,7 +4,7 @@
 //! 否则系统会跳过、多次超时后**静默卸载**钩子。所以回调里只做：读结构体、查表、`GetCursorPos`、调用
 //! `EventHandler`（契约要求 < 0.5 ms）；线程优先级设为 HIGHEST；鼠标看门狗每秒检查一次：
 //! 可产生 LL 回调的鼠标 Raw Input 在动而鼠标钩子超过 1 s 没被调用 → 重装鼠标钩子（[`hook_lost`]）。
-//! 看门狗先核对鼠标/触摸板 Raw Input 注册没被本进程的其他代码改走（见 [`super::rawinput`]）。
+//! 看门狗先核对鼠标/触摸板/触屏 Raw Input 注册没被本进程的其他代码改走（见 [`super::rawinput`]）。
 //! 后台不注册键盘 Raw Input，以免触发 Windows 的未公开 LL 链绕过行为，因此没有键盘看门狗，
 //! 键盘钩子被系统静默摘除后看门狗不会发现（原因与系统实现证据见 [`super::rawinput::register`]），
 //! 只在下一次进入 `Remote` 时随下面的重新挂接换成新钩子。
@@ -54,6 +54,7 @@ mod local_releases;
 mod modifier_reconcile;
 mod observations;
 mod restore;
+pub(super) mod touch;
 
 pub(crate) use external::physical_keys;
 
@@ -84,9 +85,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
     PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSEXW,
+    WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW,
 };
 use windows::core::w;
 
@@ -122,7 +123,7 @@ pub(crate) type RestoreCompletion = Box<dyn FnOnce(bool) + Send>;
 pub(crate) enum Command {
     DragAnchor(Option<oink_foundation::dnd::DragAnchor>, mpsc::SyncSender<bool>),
     RelativeCapture(bool),
-    SetMode(CaptureMode, mpsc::SyncSender<Option<Marker>>),
+    SetMode(CaptureMode, bool, mpsc::SyncSender<Option<Marker>>),
     RestoreLocal(Point, Option<RestoreCompletion>, mpsc::SyncSender<Option<Marker>>),
     Touchpad(
         (f64, f64),
@@ -307,6 +308,7 @@ struct State {
     touchpad: super::touchpad::Touchpad,
     raw_capture: super::raw_capture::RawCapture,
     relative_requested: bool,
+    touch_uncovered: bool,
     handler: EventHandler,
     mode: CaptureMode,
     park: POINT,
@@ -315,6 +317,8 @@ struct State {
     kbd_hook: Option<HHOOK>,
     hider: Hider,
     park_commit: crate::park_commit::ParkCommit,
+    // Keep provenance across asynchronous mode and park markers, including timer fallback.
+    shortcut_sequence: Option<u64>,
     park_marker: Option<(u64, Marker)>,
     park_acceptance: Option<super::warp::Acceptance>,
     /// 等标记事件到达后执行的切换。
@@ -514,8 +518,8 @@ pub(crate) fn cancel_touchpad_here() {
 }
 
 /// 在截获线程上切换模式：钩子回调里立即执行；否则等标记事件（见模块说明），标记由临时线程注入。
-pub(crate) fn apply_mode_here(mode: CaptureMode) -> Result<(), InputError> {
-    request_here(Transition::of_mode(mode))
+pub(crate) fn apply_mode_here(mode: CaptureMode, pointer_shortcut: bool) -> Result<(), InputError> {
+    request_here(Transition::of_mode(mode), pointer_shortcut)
 }
 
 /// 在截获线程上回到 `Local` 并把光标放到 `at`（执行时机同 [`apply_mode_here`]）。
@@ -527,8 +531,8 @@ pub(crate) fn restore_local_here(at: Point, complete: Option<RestoreCompletion>)
     Ok(())
 }
 
-fn request_here(t: Transition) -> Result<(), InputError> {
-    let marker = with_state(|st| st.request(t)).ok_or(InputError::NotStarted)?;
+fn request_here(t: Transition, pointer_shortcut: bool) -> Result<(), InputError> {
+    let marker = with_state(|st| st.request_with_origin(t, pointer_shortcut)).ok_or(InputError::NotStarted)?;
     if let Some(target) = marker {
         dispatch_marker(target);
     }
@@ -554,18 +558,18 @@ fn dispatch_marker(marker: Marker) {
 }
 
 /// 钩子回调期间置位。
-struct InHook;
+struct InHook(bool);
 
 impl InHook {
     fn enter() -> Self {
-        IN_HOOK.with(|c| c.set(true));
-        Self
+        // Nested keyboard callbacks must restore the outer native context.
+        Self(IN_HOOK.replace(true))
     }
 }
 
 impl Drop for InHook {
     fn drop(&mut self) {
-        IN_HOOK.with(|c| c.set(false));
+        IN_HOOK.set(self.0);
     }
 }
 
@@ -649,9 +653,9 @@ impl HookHandle {
             .map_err(|e| InputError::Platform(format!("PostThreadMessageW: {e}")))
     }
 
-    pub(crate) fn set_mode(&self, mode: CaptureMode) -> Result<(), InputError> {
+    pub(crate) fn set_mode(&self, mode: CaptureMode, pointer_shortcut: bool) -> Result<(), InputError> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.post(Command::SetMode(mode, tx))?;
+        self.post(Command::SetMode(mode, pointer_shortcut, tx))?;
         Self::finish_request(&rx)
     }
 
@@ -808,6 +812,7 @@ fn run(
                 touchpad: super::touchpad::Touchpad::new(),
                 raw_capture: super::raw_capture::RawCapture::default(),
                 relative_requested: false,
+                touch_uncovered: false,
                 drag_anchor: None,
                 handler,
                 mode: CaptureMode::Local,
@@ -817,6 +822,7 @@ fn run(
                 kbd_hook: None,
                 hider,
                 park_commit: Default::default(),
+                shortcut_sequence: None,
                 park_marker: None,
                 park_acceptance: None,
                 pending: None,
@@ -866,7 +872,7 @@ fn run(
         let mut capture_retry = Instant::now();
         let mut resume_hotkey = super::resume_hotkey::Manager::default();
         loop {
-            local_releases::drain();
+            key_releases::drain();
             if let Some(timer) = &pacing {
                 timer.begin_turn();
                 let now = Instant::now();
@@ -877,7 +883,6 @@ fn run(
                 // Native work during poll may have pumped a nested key UP.
                 // The routing owner is no longer borrowed at this boundary.
                 key_releases::drain();
-                local_releases::drain();
                 resume_hotkey.update(crate::capture_loop::paused_hotkey());
                 let requested = crate::capture_loop::capture_requested();
                 mouse_keys.sharing(requested);
@@ -961,12 +966,10 @@ fn run(
                 process_commands();
             } else if msg.hwnd.is_invalid() && msg.message == key_releases::MESSAGE {
                 key_releases::drain();
-                local_releases::drain();
             } else {
                 DispatchMessageW(&msg);
             }
             key_releases::drain();
-            local_releases::drain();
             report_busy("message", msg.message, t0.elapsed());
         }
         keyboard_trace::boundary(
@@ -1035,8 +1038,9 @@ fn process_commands() {
                     st.update_raw_capture();
                 });
             }
-            Some(Command::SetMode(mode, reply)) => {
-                let marker = with_state(|st| st.request(Transition::of_mode(mode))).flatten();
+            Some(Command::SetMode(mode, pointer_shortcut, reply)) => {
+                let marker =
+                    with_state(|st| st.request_with_origin(Transition::of_mode(mode), pointer_shortcut)).flatten();
                 let _ = reply.send(marker);
             }
             Some(Command::RestoreLocal(at, complete, reply)) => {
@@ -1064,6 +1068,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     match msg {
         windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE
         | windows::Win32::UI::WindowsAndMessaging::WM_INPUT_DEVICE_CHANGE => {
+            if msg == windows::Win32::UI::WindowsAndMessaging::WM_INPUT_DEVICE_CHANGE {
+                with_state(|st| st.raw.device_changed(lparam.0, wparam.0 as u32));
+            }
             super::mouse_keys::edge(crate::mouse_keys::Reason::DeviceChange);
             // Device removal can finish asynchronously after the notification.
             // SAFETY: timer belongs to this message window.
@@ -1105,6 +1112,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 with_state(|st| keyboard_trace::held(st)),
                 None,
             );
+            if matches!(
+                wparam.0 as u32,
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_DISCONNECT | WTS_CONSOLE_CONNECT
+            ) {
+                crate::lock_activity::session_changed();
+            }
             if wparam.0 as u32 == WTS_SESSION_LOCK {
                 desktop_trace::session_changed(WTS_SESSION_LOCK, true);
             }
@@ -1119,16 +1132,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_INPUT => {
             let _source_time = crate::source_time::CaptureScope::entry();
             let now = Instant::now();
+            let mut touches = Vec::new();
             let report = with_state(|st| {
                 if !st.capture_enabled || !st.continuity.available() {
+                    // UP can arrive while observation is suspended.
+                    st.raw.reset_contacts();
                     return None;
                 }
-                st.raw.on_input(
-                    lparam,
-                    now,
-                    st.raw_capture.allows_move(),
-                    matches!(st.mode, CaptureMode::Remote { .. }),
-                );
+                st.raw.on_input(lparam, now, st.raw_capture.allows_move(), &mut touches);
                 st.raw.motion.take().map(|(dx, dy)| {
                     (
                         st.handler.clone(),
@@ -1143,6 +1154,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 })
             })
             .flatten();
+            for (at, down) in touches {
+                // Same owner thread as the hook. A synchronous local-mode
+                // request must not schedule a cursor-placement marker.
+                let _in_hook = InHook::enter();
+                touch::observe(at, down, false);
+            }
             if let Some((handler, ev)) = report {
                 handler(&ev);
             }
@@ -1425,7 +1442,7 @@ impl State {
             return;
         }
         let now = Instant::now();
-        // 鼠标/触摸板 Raw Input 注册被本进程的其他代码改走时，看门狗收不到任何设备输入（W01）。
+        // 鼠标/触摸板/触屏 Raw Input 注册被本进程的其他代码改走时，看门狗收不到任何设备输入（W01）。
         if !self.ordinary_observer {
             let reg = rawinput::registration_ok(self.hwnd);
             if reg.is_ok() != self.raw_registration_ok {
@@ -1488,6 +1505,10 @@ impl State {
     /// 请求一次模式切换：钩子回调里立即执行，返回 `None`；否则记下，返回应注入的标记事件，
     /// 在标记的钩子回调里执行（见模块说明）。标记必须由其他线程注入。
     fn request(&mut self, t: Transition) -> Option<Marker> {
+        self.request_with_origin(t, false)
+    }
+
+    fn request_with_origin(&mut self, t: Transition, pointer_shortcut: bool) -> Option<Marker> {
         self.cancel_restore();
         if !self.capture_enabled {
             self.pending = None;
@@ -1495,6 +1516,7 @@ impl State {
             return None;
         }
         self.transitions += 1;
+        self.shortcut_sequence = (pointer_shortcut && matches!(t, Transition::Remote(_))).then_some(self.transitions);
         if crate::native_lifecycle::lifecycle_enabled() {
             crate::native_lifecycle::emit(
                 crate::native_lifecycle::Kind::ModeRequest,
@@ -1550,6 +1572,7 @@ impl State {
 
     /// 执行模式切换（在钩子回调里调用；兜底定时器除外）。
     fn execute(&mut self, t: Transition, via: Via) {
+        self.touch_uncovered = false;
         if matches!(t, Transition::Local(_)) {
             super::mouse_keys::edge(crate::mouse_keys::Reason::Local);
         }
@@ -1601,6 +1624,11 @@ impl State {
                 } else {
                     self.hider.hide(from, p, self.hwnd)
                 };
+                // Non-window strategies park synchronously, without a cover
+                // completion message. Require the same native readback proof.
+                if parked && self.shortcut_sequence == Some(self.transitions) && cursor_pos_checked().ok() == Some(p) {
+                    super::warp::confirmed_shortcut_park(p);
+                }
                 self.restore_watch = None;
                 self.park = if parked { p } else { from };
                 self.mode = CaptureMode::Remote {
@@ -1657,6 +1685,7 @@ impl State {
             .pending
             .is_some_and(|p| matches!(p.transition, Transition::Local(_)));
         self.relative_requested
+            && !self.touch_uncovered
             && self.drag_anchor.is_none()
             && !restoring
             && !self.hider.park_pending()
@@ -1744,6 +1773,9 @@ impl State {
             return;
         }
         self.park_commit.complete(generation);
+        if self.shortcut_sequence == Some(marker.sequence) {
+            super::warp::confirmed_shortcut_park(actual);
+        }
         self.park_acceptance = None;
         self.park = marker.target;
         self.mode = CaptureMode::Remote {
@@ -1985,6 +2017,12 @@ impl State {
         let cursor = (!remote).then(|| Point::new(f64::from(pt.x), f64::from(pt.y)));
         // 滚轮格数（`ScrollUnit::Line` 的约定）：高精度滚轮为小数；换算成行由输入路由按每格行数负责。
         let wheel = || f64::from((info.mouseData >> 16) as u16 as i16) / 120.0;
+        let btn = |button: MouseButton, pressed: bool| {
+            if pressed && external::mouse_origin(info) == crate::windows_external_input::Origin::Physical {
+                crate::lock_activity::physical_down(info.time);
+            }
+            btn(button, pressed)
+        };
         let (event, force_swallow) = match msg {
             WM_MOUSEMOVE => {
                 if let Some(base) = stale {
@@ -2010,7 +2048,10 @@ impl State {
                 }
                 let (dx, dy) = (pt.x - cur.x, pt.y - cur.y);
                 if remote {
-                    if self.drag_anchor.is_none() && (native.x != self.park.x || native.y != self.park.y) {
+                    // A vetoed touch may leave the native cursor uncovered.
+                    // Resume ordinary capture on the next routed move only.
+                    if self.drag_anchor.is_none() && (self.touch_uncovered || native != self.park) {
+                        self.touch_uncovered = false;
                         // A foreign warp can also leave a visible cursor outside our cover.
                         // Reacquire hiding before moving it back; never bypass the same handshake.
                         // A held OLE catcher owns its hit-test surface. Never put
@@ -2082,7 +2123,12 @@ impl State {
             return if remote { Prepared::Swallow } else { Prepared::Pass };
         };
         let Some(physical_code) = keymap::scancode_to_hid(sc).or_else(|| {
-            (physical_keyboard(info) && crate::capture_loop::keyboard_disabled()).then_some(KeyCode::new(0xFFAB, sc))
+            // Disabled mode also tracks otherwise unmapped hardware. Its
+            // replacement UP must be able to retire that private identity.
+            let code = KeyCode::new(0xFFAB, sc);
+            ((physical_keyboard(info) && crate::capture_loop::keyboard_disabled())
+                || (!pressed && self.keys.contains_key(&code.0)))
+            .then_some(code)
         }) else {
             tracing::debug!(remote, pressed, mapped = false, "keyboard hook translation");
             return if remote { Prepared::Swallow } else { Prepared::Pass };
@@ -2148,14 +2194,12 @@ impl State {
                 false,
             )
         } else {
-            // 按下时交给了本机的键，抬起也必须交给本机，否则本机卡键
-            let passed = self.keys.remove(&physical_code.0) == Some(false);
+            // A direct native press normally needs a direct UP too. If a
+            // peer joined this modifier, the router now owns the combined
+            // release and must be allowed to swallow the physical edge.
+            let passed = self.keys.remove(&physical_code.0) == Some(false)
+                && !(code.is_modifier() && crate::capture_loop::injected_key_held(code));
             self.key_outputs.remove(&physical_code.0);
-            if passed && !event.physical && local_releases::physical_passed(physical_code) {
-                // Forwarded external UPs already enter normal source routing.
-                // Close only the matched native local physical observation too.
-                external::retire_physical_key(physical_code);
-            }
             local_releases::forget(physical_code);
             (None, passed)
         };
@@ -2180,6 +2224,7 @@ fn scroll(dx: f64, dy: f64) -> InputEvent {
         unit: ScrollUnit::Line,
         phase: ScrollPhase::None,
         wheel_steps: None,
+        inverted: None,
     }
 }
 
@@ -2519,6 +2564,7 @@ fn capture_availability_changed(desktop_changed: bool) {
         );
         if let InputEvent::Key { code, pressed: true } = event.event {
             with_state(|st| {
+                local_releases::first_down(code, code, event.physical, disposition == Disposition::Swallow);
                 st.keys.insert(code.0, disposition == Disposition::Swallow);
                 st.key_outputs.insert(code.0, code);
             });
@@ -2580,7 +2626,7 @@ fn finish(prepared: Option<Prepared>) -> bool {
             }
             if let Some(track) = track_key {
                 with_state(|st| {
-                    local_releases::first_down(KeyCode(track.physical), event.physical && !swallow);
+                    local_releases::first_down(KeyCode(track.physical), track.output, event.physical, swallow);
                     st.keys.insert(track.physical, swallow);
                     st.key_outputs.insert(track.physical, track.output);
                     st.passed_modifiers.first_down(track.output, event.physical && !swallow);
@@ -2631,6 +2677,9 @@ fn mouse_proc_with_next(code: i32, wparam: WPARAM, lparam: LPARAM, next: impl Fn
     if code >= 0 {
         // SAFETY: HC_ACTION 时 lparam 指向系统提供的 MSLLHOOKSTRUCT，回调期间有效。
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if touch::promoted(info.dwExtraInfo) {
+            return touch::pass(wparam.0 as u32, info, next);
+        }
         if quicker_window_skips(wparam.0 as u32, info, Instant::now()) {
             // Possibly Oink's own untagged button injection: never route, record
             // or classify it. Pass it like opted-out external input.
@@ -2867,6 +2916,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
 /// Translate LL-hook metadata, not Raw Input's MakeCode/RI_KEY_E0 pair.
 fn keyboard_scancode(info: &KBDLLHOOKSTRUCT) -> Option<u16> {
+    // A remapper may send VK_NUMLOCK without the extended flag, but
+    // this is still Num Lock, not Pause, which shares scan 45.
+    if info.vkCode == 0x90 {
+        return Some(0xe045);
+    }
     // Windows' layout table marks real RShift (T36) KBDEXT, although its Set-1
     // scan is 0x36 without E0. Thus LLKHF_EXTENDED does not prove a wire E0 prefix.
     // Windows 11 physical + SendInput evidence both show VK_RSHIFT/0x36/EXTENDED.
@@ -2885,6 +2939,17 @@ fn keyboard_scancode(info: &KBDLLHOOKSTRUCT) -> Option<u16> {
     if shift_scan && (info.scanCode & 0x200 != 0 || info.vkCode == 0xff) {
         return None;
     }
+    // Some injectors omit E0 even with a sided VK. Do not turn an
+    // explicitly right-handed replacement into a left Ctrl/Alt release.
+    if external::key_origin(info) == crate::windows_external_input::Origin::External {
+        match (info.vkCode, info.scanCode) {
+            (0xa3, 0x1d) => return Some(0xe01d),
+            (0xa5, 0x38) => return Some(0xe038),
+            (0x5b, 0x5b) => return Some(0xe05b),
+            (0x5c, 0x5c) => return Some(0xe05c),
+            _ => {}
+        }
+    }
     if info.scanCode == 0 {
         // Some software-synthesized keys omit the scan code.
         // SAFETY: read-only virtual-key to scan-code lookup.
@@ -2895,6 +2960,32 @@ fn keyboard_scancode(info: &KBDLLHOOKSTRUCT) -> Option<u16> {
         return (info.vkCode == 0xa1 && info.scanCode == 0x36).then_some(0x36);
     }
     Some((info.scanCode & 0xff) as u16 | if extended { 0xe000 } else { 0 })
+}
+
+/// Num Lock can change a keypad key's VK between DOWN and UP. Use the
+/// VK_NUMPADn / VK_DECIMAL slot throughout the press, keeping the E0
+/// navigation cluster separate. Routing still uses the original VK.
+fn hold_vk(info: &KBDLLHOOKSTRUCT) -> u32 {
+    // A neutral VK can pair with a sided UP and vice versa. Keep the
+    // external chord and physical bitmap on the same side as the HID press.
+    if matches!(info.vkCode, 0x10..=0x12) {
+        return match keyboard_scancode(info) {
+            Some(0x2a) => 0xa0,
+            Some(0x36) => 0xa1,
+            Some(0x1d) => 0xa2,
+            Some(0xe01d) => 0xa3,
+            Some(0x38) => 0xa4,
+            Some(0xe038) => 0xa5,
+            _ => info.vkCode,
+        };
+    }
+    if info.flags.0 & LLKHF_EXTENDED.0 == 0
+        && matches!(info.scanCode, 0x47..=0x49 | 0x4b..=0x4d | 0x4f..=0x53)
+        && let Some(entry) = keymap::scancode_to_hid(info.scanCode as u16).and_then(keymap::lookup_hid)
+    {
+        return u32::from(entry.vk);
+    }
+    info.vkCode
 }
 
 fn physical_keyboard(info: &KBDLLHOOKSTRUCT) -> bool {
@@ -2933,7 +3024,6 @@ fn keyboard_proc_with_next(code: i32, wparam: WPARAM, lparam: LPARAM, next: impl
         // Complete an earlier reentrant UP before classifying a later DOWN as
         // a repeat. No focus change or elapsed time proves a physical release.
         key_releases::drain();
-        local_releases::drain();
         // SAFETY: HC_ACTION 时 lparam 指向系统提供的 KBDLLHOOKSTRUCT，回调期间有效。
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         use crate::windows_external_input::Origin;
@@ -2942,44 +3032,80 @@ fn keyboard_proc_with_next(code: i32, wparam: WPARAM, lparam: LPARAM, next: impl
         if external::key_origin(info) != Origin::Physical {
             modifier_reconcile::invalidate(info.vkCode);
         } else {
-            modifier_reconcile::physical_entry(info.vkCode, matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN));
+            let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if pressed {
+                crate::lock_activity::physical_down(info.time);
+            }
+            modifier_reconcile::physical_entry(info.vkCode, pressed);
         }
         match external::key_origin(info) {
             Origin::Own | Origin::Marker => {
                 keyboard_trace::outcome(&mut key_trace, TraceOutcome::Own);
                 return next();
             }
-            Origin::External if external::key_local(wparam.0 as u32, info) => {
-                // Observe only the recovery chord: external-local keys must not
-                // enter routing or opt into forwarding as a side effect.
-                if let Some(sc) = keyboard_scancode(info) {
-                    let code = keymap::scancode_to_hid(sc).unwrap_or_else(|| KeyCode::new(0xFFAB, sc));
-                    crate::capture_loop::injected_disable_release(
-                        code,
-                        matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
+            Origin::External => {
+                let msg = wparam.0 as u32;
+                // Always close the external chord, including an UP paired with
+                // hardware. The preference controls admission of DOWN only.
+                let (local, local_down) = external::key_local(msg, info);
+                // WeType 3.0.0.38 on Windows 11 26200 replaced a hardware
+                // Win UP. B-30 extends that pairing to swallowed/crossed
+                // presses too. Snapshot before CallNext can pump new input.
+                let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+                // Only source DOWNs enter this ledger. A peer's OINK-tagged
+                // DOWN is not a local press, even if we hold an injection
+                // reference for it. An IME UP for that alone stays on B.
+                if up && let Some(press) = local_releases::current(info) {
+                    let swallow = press.swallow_replacement(local_down);
+                    keyboard_trace::outcome(
+                        &mut key_trace,
+                        if swallow {
+                            TraceOutcome::Swallowed
+                        } else {
+                            TraceOutcome::Passed
+                        },
                     );
+                    if !swallow {
+                        let result = external::pass_key(next);
+                        if result.0 != 0 {
+                            return result;
+                        }
+                    }
+                    if press.accept_replacement() {
+                        let _in_hook = InHook::enter();
+                        key_releases::submit(msg, info, Some(press));
+                    }
+                    return LRESULT(isize::from(swallow));
                 }
-                keyboard_trace::outcome(&mut key_trace, TraceOutcome::ExternalLocal);
-                // WeType 3.0.0.38 physical trials on Windows 11 26200 showed
-                // a physical local DOWN followed by an external replacement UP.
-                // Keep opted-out synthetic input local, but pair an accepted UP
-                // only if the original physical press still has a Local-only
-                // route. Remote/crossed presses retain their existing ownership.
-                // Capture the press generation before CallNext can reenter; a
-                // rejected UP or a later press must never retire this identity.
-                let release = local_releases::capture(wparam.0 as u32, info);
-                let result = external::pass_key(next);
-                if result.0 == 0 {
-                    local_releases::accepted(release);
+                if local || up {
+                    // Unpaired UPs and opted-out DOWNs remain local. Only
+                    // observe the separate recovery chord for Disabled mode.
+                    if let Some(sc) = keyboard_scancode(info) {
+                        let code = keymap::scancode_to_hid(sc).unwrap_or_else(|| KeyCode::new(0xFFAB, sc));
+                        crate::capture_loop::injected_disable_release(code, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN));
+                    }
+                    keyboard_trace::outcome(&mut key_trace, TraceOutcome::ExternalLocal);
+                    return external::pass_key(next);
                 }
-                return result;
             }
-            Origin::Physical => external::observe_physical_key(wparam.0 as u32, info),
-            _ => {}
+            Origin::Physical => {
+                if local_releases::physical_tail(info, matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+                    keyboard_trace::outcome(&mut key_trace, TraceOutcome::Swallowed);
+                    return LRESULT(1);
+                }
+                external::observe_physical_key(wparam.0 as u32, info);
+            }
         }
         if !crate::capture_loop::callback_available() || STATE.with(|slot| slot.try_borrow_mut().is_err()) {
             keyboard_trace::outcome(&mut key_trace, TraceOutcome::Reentrant);
-            key_releases::defer(wparam.0 as u32, info);
+            let press = local_releases::current(info);
+            key_releases::submit(wparam.0 as u32, info, press);
+            if matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP)
+                && press.is_some_and(local_releases::Press::shared_modifier)
+            {
+                keyboard_trace::outcome(&mut key_trace, TraceOutcome::Swallowed);
+                return LRESULT(1);
+            }
             let n = REENTERED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 tracing::info!(
@@ -3074,7 +3200,10 @@ fn keyboard_proc_with_next(code: i32, wparam: WPARAM, lparam: LPARAM, next: impl
             return LRESULT(1);
         }
         let msg = wparam.0 as u32;
-        if crate::capture_loop::keyboard_remote().unwrap_or(remote) && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        if key != Some(KeyCode::keyboard(0x53))
+            && crate::capture_loop::keyboard_remote().unwrap_or(remote)
+            && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+        {
             // 焦点在其他设备上，按下却交给了本机：只检测、记日志。
             let n = REMOTE_KEY_PASSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
@@ -3464,6 +3593,7 @@ mod tests {
             kbd_hook: None,
             hider: Hider::new(Strategy::None),
             park_commit: Default::default(),
+            shortcut_sequence: None,
             park_marker: None,
             park_acceptance: None,
             pending: None,
@@ -3476,6 +3606,7 @@ mod tests {
             raw: RawTracker::default(),
             raw_capture: super::super::raw_capture::RawCapture::default(),
             relative_requested: false,
+            touch_uncovered: false,
             drag_anchor: None,
             keys: HashMap::new(),
             key_outputs: HashMap::new(),
@@ -3972,6 +4103,111 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_park_preserves_the_fast_rightward_sweep_from_issue_191() {
+        use super::super::cursor::test_native as native;
+        let from = p(1674, 528);
+        let park = p(1280, 720);
+        let _native = native::Guard::at(from);
+        let mut st = hooked_local_state();
+        st.hider = native::hider();
+        st.park = from;
+        let request = st.request_with_origin(Transition::Remote(park), true).unwrap();
+        assert!(matches!(st.prepare_marker(park, request.extra), Prepared::Swallow));
+        native::set_showing(false);
+        let marker = st.cover_acknowledged(1).unwrap();
+        native_park_applies(&mut st, marker);
+
+        // The reporter estimated the departure, and measured output (not
+        // hardware input). Undo the suspected subtraction on the four bad
+        // frames. With this estimate the old code flips the middle two.
+        let reported = [
+            (222, 0),
+            (236, 0),
+            (-154, 192),
+            (-150, 188),
+            (-130, 189),
+            (-161, 186),
+            (210, -9),
+        ];
+        for (i, (mut dx, mut dy)) in reported.into_iter().enumerate() {
+            if (2..6).contains(&i) {
+                dx += from.x - park.x;
+                dy += from.y - park.y;
+            }
+            let info = MSLLHOOKSTRUCT {
+                pt: p(park.x + dx, park.y + dy),
+                ..Default::default()
+            };
+            let Prepared::Event {
+                event, force_swallow, ..
+            } = st.prepare_mouse(WM_MOUSEMOVE, &info, Instant::now())
+            else {
+                panic!("expected a routed movement");
+            };
+            assert!(force_swallow);
+            assert_eq!(event.cursor, None);
+            assert_eq!(
+                event.event,
+                InputEvent::PointerDelta {
+                    dx: f64::from(dx),
+                    dy: f64::from(dy)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn synchronous_shortcut_park_does_not_contribute_a_one_pixel_bias() {
+        use super::super::cursor::test_native as native;
+        let park = p(-1280, 300);
+        let _native = native::Guard::at(p(-1279, 300));
+        let mut st = hooked_local_state();
+        st.hider = Hider::new(Strategy::ParkVisible);
+        let request = st.request_with_origin(Transition::Remote(park), true).unwrap();
+        assert!(matches!(st.prepare_marker(park, request.extra), Prepared::Swallow));
+        assert_eq!(cursor_pos(), park);
+        assert_eq!(st.stale_base_for(p(-1276, 298), park), None);
+    }
+
+    #[test]
+    fn shortcut_during_button_hold_keeps_inflight_steps_and_release() {
+        use super::super::cursor::test_native as native;
+        let from = p(1674, 528);
+        let park = p(1280, 720);
+        let _native = native::Guard::at(from);
+        let mut st = hooked_local_state();
+        st.hider = native::hider();
+        let event = |st: &mut State, msg, pt| {
+            let info = MSLLHOOKSTRUCT {
+                pt,
+                ..Default::default()
+            };
+            let Prepared::Event { event, .. } = st.prepare_mouse(msg, &info, Instant::now()) else {
+                panic!("expected a routed mouse event");
+            };
+            event.event
+        };
+        assert_eq!(event(&mut st, WM_LBUTTONDOWN, from), btn(MouseButton::Left, true));
+        let request = st.request_with_origin(Transition::Remote(park), true).unwrap();
+        assert!(matches!(st.prepare_marker(park, request.extra), Prepared::Swallow));
+        native::set_showing(false);
+        let marker = st.cover_acknowledged(1).unwrap();
+        assert!(matches!(st.prepare_marker(park, marker.extra), Prepared::Pass));
+        let at = p(from.x - 1, from.y + 2);
+        assert_eq!(
+            event(&mut st, WM_MOUSEMOVE, at),
+            InputEvent::PointerDelta { dx: -1., dy: 2. }
+        );
+        native::warp(park);
+        st.finish_park_input(marker.extra, true);
+        assert_eq!(
+            event(&mut st, WM_MOUSEMOVE, at),
+            InputEvent::PointerDelta { dx: 393., dy: -190. }
+        );
+        assert_eq!(event(&mut st, WM_LBUTTONUP, park), btn(MouseButton::Left, false));
+    }
+
+    #[test]
     fn ordinary_park_routes_inflight_steps_without_booking_its_native_displacement() {
         use super::super::cursor::test_native as native;
         for from in [p(2178, 2156), p(2224, 2156)] {
@@ -4108,14 +4344,23 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_game_clip_waits_until_the_input_has_applied_and_completed() {
+    fn game_clip_waits_until_the_input_has_applied_and_completed() {
+        for shortcut in [false, true] {
+            check_game_clip_after_park(shortcut);
+        }
+    }
+
+    fn check_game_clip_after_park(shortcut: bool) {
         use super::super::cursor::test_native as native;
         let from = p(1870, 2156);
         let park = p(1920, 1080);
         let _native = native::Guard::at(from);
         let mut st = remote_state();
         st.hider = native::hider();
-        st.execute(Transition::Remote(park), Via::InHook);
+        {
+            let _callback = InHook::enter();
+            assert!(st.request_with_origin(Transition::Remote(park), shortcut).is_none());
+        }
         native::set_showing(false);
         let marker = st.cover_acknowledged(1).unwrap();
         st.relative_requested = true;

@@ -110,7 +110,7 @@ it.each((['keyboard','mouse'] as const).flatMap(kind=>[
   expect(toggle).not.toHaveBeenCalled();expect(grant).not.toHaveBeenCalled();
 });
 
-it.each(['en','zh-Hans','ja','ko'] as const)('shows the receive warning and explains an absent source in %s',async language=>{
+it.each(['en','zh-Hans','zh-Hant','ja','ko','pt-BR'] as const)('shows the receive warning and explains an absent source in %s',async language=>{
   vi.useFakeTimers();setLanguage(language);
   const action=vi.fn();
   const {container}=render(<OinkProvider><DeviceItem d={{...base,microphone:{...source,mode:'idle',waitingForSource:true}}} now={0} selected={false} collapsed={false} onSelect={()=>{}} onMicrophone={action}/></OinkProvider>);
@@ -119,7 +119,7 @@ it.each(['en','zh-Hans','ja','ko'] as const)('shows the receive warning and expl
   expect(icon.getAttribute('data-tone')).toBe('good');
   fireEvent.pointerEnter(icon,{pointerType:'mouse'});
   await act(async()=>{await vi.advanceTimersByTimeAsync(1000);});
-  const copy={en:'No device is currently sharing a microphone','zh-Hans':'当前没有设备共享麦克风',ja:'現在マイクを共有しているデバイスはありません',ko:'현재 마이크를 공유하는 기기가 없습니다'};
+  const copy={en:'No device is currently sharing a microphone','zh-Hans':'当前没有设备共享麦克风','zh-Hant':'目前沒有裝置共享麥克風',ja:'現在マイクを共有しているデバイスはありません',ko:'현재 마이크를 공유하는 기기가 없습니다','pt-BR':'Nenhum dispositivo está compartilhando um microfone'};
   expect(screen.getByRole('tooltip').textContent).toContain(copy[language]);
   fireEvent.click(icon,{detail:1});expect(action).toHaveBeenCalledWith('local');
 });

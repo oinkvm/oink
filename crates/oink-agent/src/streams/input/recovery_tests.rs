@@ -69,7 +69,7 @@ async fn start() -> Vec<Running> {
     start_with(false, true).await
 }
 /// Node 0 relays between nodes 1 and 2, whose direct path is blocked.
-/// `old_relay` makes node 0 a peer that does not offer sync unlock.
+/// `old_relay` makes node 0 a peer that does not offer sync lock or sync unlock.
 async fn start_with(old_relay: bool, hold_headers: bool) -> Vec<Running> {
     let identities: Vec<_> = (1..=3).map(|seed| Arc::new(Identity::from_seed([seed; 32]))).collect();
     let states = crate::config_module::runtime_tests::same_group(3);
@@ -80,7 +80,9 @@ async fn start_with(old_relay: bool, hold_headers: bool) -> Vec<Running> {
         let network = oink_test_support::network_config(directory.path().into(), "synthetic", 0);
         let mut profile = crate::node::Node::offer_profile();
         if old_relay && n == 0 {
-            profile.capabilities.retain(|c| c != "oink.auto-unlock.sync/1");
+            profile
+                .capabilities
+                .retain(|c| c != "oink.auto-unlock.sync/1" && c != "oink.sync-lock/1");
         }
         let (links, port) = oink_network::link::LinkLayer::start(LinkConfig {
             profile,
@@ -135,6 +137,8 @@ async fn start_with(old_relay: bool, hold_headers: bool) -> Vec<Running> {
         let backend = Arc::new(oink_test_support::input::FakeInput::new());
         let inject = crate::threads::inject::start_with_backend(backend, Box::new(|_| {})).unwrap();
         let snapshots = InputSnapshots {
+            #[cfg(target_os = "macos")]
+            priority: Default::default(),
             mode_switch_in_callback: true,
             capture_reports_key_repeat: false,
             local_input_transform: oink_foundation::input_transform::InputTransform::initial(std::env::consts::OS),
@@ -377,7 +381,7 @@ async fn sync_round_trip(migrate: bool, relay_paused: bool) {
         .input
         .send(InputCommand::SyncUnlockBroadcast { epoch: 41 });
     let (source, epoch) = until(&mut nodes, 2, |command| match command {
-        MainCommand::SyncUnlock { source, epoch } => Some((source, epoch)),
+        MainCommand::SyncUnlock { source, epoch, .. } => Some((source, epoch)),
         _ => None,
     })
     .await;
@@ -442,11 +446,43 @@ async fn sync_round_trip(migrate: bool, relay_paused: bool) {
         started.elapsed()
     );
     assert!(started.elapsed() < crate::auto_unlock::sync::SOURCE_REPLY);
+    // Use C's sync-unlock hint as an ordered marker behind C's new lock
+    // ticket. Observe admission only, never execute a native command.
+    crate::test_watchdog::phase("sync lock on the same logical input session");
+    for (index, boot) in [(1, c.boot()), (2, b.boot())] {
+        nodes[index].owner.input.send(InputCommand::PeerFacts {
+            boot,
+            paused: false,
+            os: oink_routing::Os::Windows,
+            displays: Vec::new(),
+            transform: Some(oink_foundation::input_transform::InputTransform::initial("windows")),
+        });
+    }
+    nodes[2].owner.input.send(InputCommand::SessionLocked(Some(false)));
+    nodes[2]
+        .owner
+        .input
+        .send(InputCommand::SyncUnlockBroadcast { epoch: 42 });
+    until(&mut nodes, 1, |command| match command {
+        MainCommand::SyncUnlock { source, epoch: 42, .. } if source == c.id() => Some(()),
+        _ => None,
+    })
+    .await;
+    nodes[1].owner.input.send(InputCommand::SessionLocked(Some(true)));
+    nodes[1]
+        .owner
+        .input
+        .send(InputCommand::SyncLockBroadcast { at: Instant::now() });
+    until(&mut nodes, 2, |command| match command {
+        MainCommand::SyncLock { .. } => Some(()),
+        _ => None,
+    })
+    .await;
     // The relay negotiated no sync capability with either endpoint and
     // never received the hint itself.
     assert!(
         !std::iter::from_fn(|| nodes[0]._main.try_recv().ok())
-            .any(|command| matches!(command, MainCommand::SyncUnlock { .. }))
+            .any(|command| matches!(command, MainCommand::SyncUnlock { .. } | MainCommand::SyncLock { .. }))
     );
     crate::test_watchdog::phase("input and network shutdown");
     for node in &nodes {
@@ -647,4 +683,72 @@ fn an_unrelated_config_change_keeps_an_unpublished_emergency_pause() {
             }
         },
     );
+}
+
+/// Migration drains the relay reader with FIN. Before the writer posts on
+/// the new path, a pause has no physical stream on which to send RESET.
+/// Deliver only C0 facts to the receiver while the old I0 is still there.
+#[test]
+fn pause_after_cutover_detaches_without_a_reset_and_resume_replaces_the_stream() {
+    crate::test_watchdog::run(module_path!(), "pause after cutover", Some(4), async {
+        let mut nodes = start_with(false, false).await;
+        let b = nodes[1].owner.links.clone();
+        let c = nodes[2].owner.links.clone();
+        while !nodes[1].attached(c.id()) || !nodes[2].attached(b.id()) {
+            step(&mut nodes).await;
+        }
+        let old = nodes[1].owner.peers[&c.id()].inbound.unwrap();
+        assert!(matches!(
+            b.links().by_peer(c.id()).unwrap().path,
+            oink_network::link::LinkPath::Relayed { .. }
+        ));
+        testing::set_direct_blocked(&b, c.id(), false);
+        testing::set_direct_blocked(&c, b.id(), false);
+        b.update_addresses(c.id(), vec![c.local_addr()]);
+        tokio::join!(testing::cutover_finished(&b), testing::cutover_finished(&c));
+        pause(&nodes[2].owner, true);
+        nodes[2].owner.config_state_changed();
+        testing::flush_commands(&c);
+        let receiver = &mut nodes[1];
+        loop {
+            if let Some(crate::config_module::ConfigChange::Facts {
+                device,
+                capabilities_changed,
+            }) = receiver.changes.next().await
+                && device == c.id()
+                && receiver
+                    .owner
+                    .config
+                    .members()
+                    .members
+                    .iter()
+                    .find(|m| m.device == device)
+                    .and_then(|m| m.facts.as_ref())
+                    .and_then(|f| f.pause().ok().flatten())
+                    .is_some_and(|p| p.paused() == Ok(true))
+            {
+                receiver.owner.facts_changed(device, capabilities_changed);
+                break;
+            }
+        }
+        receiver.owner.input.flush_commands_for_test();
+        assert_eq!(receiver.owner.peers[&c.id()].inbound, Some(old));
+        assert!(
+            !receiver.attached(c.id()),
+            "the paused writer is still a pointer target"
+        );
+        pause(&nodes[2].owner, false);
+        while !nodes[1].attached(c.id())
+            || !nodes[2].attached(b.id())
+            || nodes[1].owner.peers[&c.id()].inbound == Some(old)
+        {
+            step(&mut nodes).await;
+        }
+        assert_eq!(b.links().by_peer(c.id()).unwrap().link, old.link);
+        for node in &nodes {
+            node.owner.input.stop();
+            node.owner.config.stop().await;
+            node.owner.links.stop().await;
+        }
+    });
 }

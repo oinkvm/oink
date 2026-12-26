@@ -33,9 +33,10 @@ mod physical_buttons;
 mod physical_motion;
 mod resume_hotkey;
 mod session;
-pub(crate) use session::authoritative as session_locked_authoritative;
+pub(crate) use session::{authoritative as session_locked_authoritative, lid_closed};
 mod sysevent;
 mod system;
+pub use system::mac_natural_scroll;
 mod tap;
 
 use std::sync::Mutex;
@@ -107,6 +108,12 @@ impl InputBackend for MacInput {
     }
     fn held_session_keys(&self) -> Vec<crate::KeyCode> {
         tap::held_session_keys()
+    }
+    fn lock_workstation(&self) -> Result<(), InputError> {
+        if !self.input_safety().active() {
+            return Err(InputError::NotStarted);
+        }
+        session::request_lock()
     }
     fn session_locked(&self) -> Option<bool> {
         session::authoritative()

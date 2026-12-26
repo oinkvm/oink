@@ -17,6 +17,10 @@ const CHECKPOINT_MAX: u64 = 1536 * 1024;
 #[serde(deny_unknown_fields)]
 struct Pending {
     report: AdmittedReport,
+    // The admitted report is immutable. Attempts and next are local only.
+    // Never trust a persisted byte count, even after a software upgrade.
+    #[serde(skip)]
+    wire_len: usize,
     generation: u64,
     collected_at: u64,
     attempts: u8,
@@ -225,6 +229,7 @@ impl Store {
         };
         store.state.consent = consent;
         store.expire(now);
+        store.restore_queue_limits();
         store.persist()?;
         Ok(store)
     }
@@ -293,21 +298,25 @@ impl Store {
         let generation = self.state.consent.generation;
         self.state.queue.retain(|q| {
             q.generation == generation
-                && q.report.validate().is_ok()
                 && now >= q.collected_at
                 && now - q.collected_at < if q.report.report.crash() { 7 * DAY } else { DAY }
         });
         self.state.admissions.retain(|a| now.saturating_sub(a.at) < 31 * DAY);
-        // Validate category byte limits when loading a locally modified checkpoint.
+    }
+    fn restore_queue_limits(&mut self) {
+        // Encoding validates each restored report before counting it. Subsequent
+        // expiration only removes entries. enqueue checks every addition and
+        // prepare validates and charges the actual bytes on every attempt.
         let mut counts = [0usize; 2];
         let mut bytes = [0usize; 2];
-        self.state.queue.retain(|q| {
+        self.state.queue.retain_mut(|q| {
             let i = usize::from(q.report.report.crash());
             let Ok(wire) = wire::encode(&q.report) else {
                 return false;
             };
             counts[i] += 1;
-            bytes[i] += wire.len();
+            q.wire_len = wire.len();
+            bytes[i] += q.wire_len;
             counts[i] <= [256, 10][i] && bytes[i] <= [1024 * 1024, 256 * 1024][i]
         });
     }
@@ -321,7 +330,7 @@ impl Store {
         for q in &self.state.queue {
             if q.report.report.crash() == crash {
                 count += 1;
-                bytes += wire::encode(&q.report)?.len();
+                bytes += q.wire_len;
             }
         }
         if count >= [256, 10][index] || bytes > [1024 * 1024, 256 * 1024][index] {
@@ -329,6 +338,7 @@ impl Store {
         }
         self.state.queue.push(Pending {
             report: admitted,
+            wire_len: size,
             generation: self.state.consent.generation,
             collected_at: at,
             attempts: 0,
@@ -359,7 +369,12 @@ impl Store {
                 build: c.build.app_version,
                 component: c.component,
                 class: c.exception_class,
-                frame: c.frames().next().copied(),
+                // Unrelated crashes meet in the same system function, so prefer our own code.
+                frame: c
+                    .frames()
+                    .find(|f| !matches!(f, Frame::System { .. }))
+                    .or_else(|| c.frames().next())
+                    .copied(),
                 callsite: c.callsite,
             };
             if self.state.admissions.len() >= 5
@@ -739,6 +754,32 @@ mod tests {
         Report::SafeCrash(c)
     }
     #[test]
+    fn crashes_in_the_same_system_function_are_told_apart_by_our_caller() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path(), consent(), DAY).unwrap();
+        let crash = |offset| {
+            let mut c = SafeCrash::empty(
+                build(),
+                Component::Agent,
+                CrashKind::NativeException,
+                ExceptionClass::BadAccess,
+            );
+            c.frames[0][0] = Some(Frame::system(SystemModule::identify("ntdll.dll"), 7));
+            c.frames[0][1] = Some(Frame::Native {
+                image: ImageSlot::Agent,
+                offset,
+                debug_id: [1; 16],
+                debug_age: 1,
+                code_id: None,
+                image_size: 4096,
+            });
+            Report::SafeCrash(c)
+        };
+        store.observe(1, crash(1), DAY, DAY).unwrap();
+        assert_eq!(store.observe(1, crash(1), DAY, DAY), Err(Error::Limit));
+        store.observe(1, crash(2), DAY, DAY).unwrap();
+    }
+    #[test]
     fn opt_out_cleans_only_private_reports_and_preserves_other_storage_classes() {
         let root = tempfile::tempdir().unwrap();
         for name in [
@@ -846,6 +887,47 @@ mod tests {
         assert_eq!(s.observe(3, crash(5), 5 * DAY, 5 * DAY), Err(Error::Limit));
         assert!(s.observe(3, crash(6), 33 * DAY, 33 * DAY).is_ok());
     }
+    #[test]
+    fn queued_lengths_are_rebuilt_from_validated_bytes_and_never_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), consent(), DAY).unwrap();
+        for report in [interval(), crash(1), crash(2)] {
+            store.enqueue(report, DAY, DAY).unwrap();
+        }
+        for item in &store.state.queue {
+            assert_eq!(item.wire_len, wire::encode(&item.report).unwrap().len());
+        }
+        store.checkpoint().unwrap();
+        drop(store);
+        let path = dir.path().join("checkpoint.json");
+        let mut checkpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            checkpoint["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item.get("wire_len").is_none())
+        );
+        checkpoint["queue"][2]["report"]["schema_version"] = 0.into();
+        std::fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let mut store = Store::open(dir.path(), consent(), DAY).unwrap();
+        assert_eq!(store.state.queue.len(), 2);
+        for _ in 0..100 {
+            store.advance(DAY).unwrap();
+        }
+        for item in &store.state.queue {
+            assert_eq!(item.wire_len, wire::encode(&item.report).unwrap().len());
+        }
+        let expected = wire::encode(&store.state.queue[0].report).unwrap();
+        let submission = store.prepare(1, DAY).unwrap().unwrap();
+        assert_eq!(submission.bytes, expected);
+        assert_eq!(store.state.budget.perf_bytes as usize, expected.len());
+        store.advance(2 * DAY).unwrap();
+        assert_eq!((store.status().performance, store.status().crashes), (0, 1));
+        store.advance(8 * DAY).unwrap();
+        assert!(!store.has_work());
+    }
+
     #[test]
     fn queue_bounds_ttl_single_writer_corruption() {
         let dir = tempfile::tempdir().unwrap();

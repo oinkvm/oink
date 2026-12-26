@@ -22,10 +22,21 @@ fn failure(e: impl std::fmt::Display) -> ProfileError {
     ProfileError::new(ErrorCode::PersistenceFailed, format!("Profile storage: {e}"))
 }
 pub fn load(root: &Path, group: GroupKey) -> Result<Option<Catalog>> {
-    read(root, group)
+    read_envelope(root, group, "catalog envelope too large")?
+        .map(|value| read_catalog(&value, group))
+        .transpose()
 }
 
-fn read(root: &Path, group: GroupKey) -> Result<Option<Catalog>> {
+// Startup needs both parts of the same atomic snapshot. Other callers can
+// still read either part independently with its original validation rules.
+pub(super) fn load_with_operations(root: &Path, group: GroupKey) -> Result<Option<(Catalog, Operations)>> {
+    let Some(value) = read_envelope(root, group, "catalog envelope too large")? else {
+        return Ok(None);
+    };
+    Ok(Some((read_catalog(&value, group)?, read_operations(value)?)))
+}
+
+fn read_envelope(root: &Path, group: GroupKey, too_large: &str) -> Result<Option<serde_json::Value>> {
     let file = match std::fs::File::open(path(root, group)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -36,9 +47,12 @@ fn read(root: &Path, group: GroupKey) -> Result<Option<Catalog>> {
         .read_to_end(&mut bytes)
         .map_err(failure)?;
     if bytes.len() > MAX_ENVELOPE {
-        return Err(failure("catalog envelope too large"));
+        return Err(failure(too_large));
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(failure)?;
+    serde_json::from_slice(&bytes).map(Some).map_err(failure)
+}
+
+fn read_catalog(value: &serde_json::Value, group: GroupKey) -> Result<Catalog> {
     if value["schema"] != 1 {
         return Err(failure("unknown catalog schema"));
     }
@@ -53,7 +67,7 @@ fn read(root: &Path, group: GroupKey) -> Result<Option<Catalog>> {
     if catalog.group != group {
         return Err(failure("catalog group mismatch"));
     }
-    Ok(Some(catalog))
+    Ok(catalog)
 }
 pub fn save(root: &Path, catalog: &Catalog) -> Result<()> {
     let operations = load_operations(root, catalog.group)?;
@@ -82,21 +96,14 @@ pub struct Operations {
     pub unknown: Vec<(String, crate::api::DeviceKey, Vec<u8>)>,
 }
 pub fn load_operations(root: &Path, group: GroupKey) -> Result<Operations> {
-    let file = match std::fs::File::open(path(root, group)) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Operations::default()),
-        Err(e) => return Err(failure(e)),
+    let Some(value) = read_envelope(root, group, "catalog/operation envelope size limit")? else {
+        return Ok(Operations::default());
     };
-    let mut bytes = Vec::new();
-    file.take((MAX_ENVELOPE + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(failure)?;
-    if bytes.len() > MAX_ENVELOPE {
-        return Err(failure("catalog/operation envelope size limit"));
-    }
-    let envelope: serde_json::Value = serde_json::from_slice(&bytes).map_err(failure)?;
-    let value: Operations = match envelope.get("operations") {
-        Some(value) => serde_json::from_value(value.clone()).map_err(failure)?,
+    read_operations(value)
+}
+fn read_operations(mut envelope: serde_json::Value) -> Result<Operations> {
+    let value: Operations = match envelope.get_mut("operations") {
+        Some(value) => serde_json::from_value(value.take()).map_err(failure)?,
         None => Operations::default(),
     };
     if value.operations.len() > 256 || value.unknown.len() > 16 {

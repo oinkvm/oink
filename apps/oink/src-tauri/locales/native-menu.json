@@ -29,6 +29,21 @@
     "minimize": "最小化",
     "close_window": "关闭窗口"
   },
+  "zh-Hant": {
+    "about": "關於 Oink",
+    "open": "開啟 Oink",
+    "quit": "結束 Oink",
+    "edit": "編輯",
+    "undo": "還原",
+    "redo": "重做",
+    "cut": "剪下",
+    "copy": "拷貝",
+    "paste": "貼上",
+    "select_all": "全選",
+    "window": "視窗",
+    "minimize": "縮到最小",
+    "close_window": "關閉視窗"
+  },
   "ja": {
     "about": "Oink について",
     "open": "Oink を開く",
@@ -58,5 +73,20 @@
     "window": "윈도우",
     "minimize": "최소화",
     "close_window": "윈도우 닫기"
+  },
+  "pt-BR": {
+    "about": "Sobre o Oink",
+    "open": "Abrir o Oink",
+    "quit": "Encerrar o Oink",
+    "edit": "Editar",
+    "undo": "Desfazer",
+    "redo": "Refazer",
+    "cut": "Cortar",
+    "copy": "Copiar",
+    "paste": "Colar",
+    "select_all": "Selecionar Tudo",
+    "window": "Janela",
+    "minimize": "Minimizar",
+    "close_window": "Fechar Janela"
   }
 }

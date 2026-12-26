@@ -1,3 +1,4 @@
+use super::storage::{At, BUFFER, DOMAIN, ROOT, RUNNING, private_dir};
 use super::*;
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use std::collections::{BTreeMap, VecDeque};
@@ -39,6 +40,9 @@ pub struct BundleInfo {
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecorderStatus {
+    /// Local storage failure, independent of the persisted preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<Box<RecorderIssue>>,
     /// Effective recording state (configuration AND not suspended/stopped).
     pub enabled: bool,
     /// User preference, including changes made during full pause.
@@ -196,17 +200,20 @@ impl ClockSample {
         })
     }
 }
+// One field list for owned reads and borrowed writes. A split may serialize
+// several candidate slices before finding one that fits the raw byte limit.
+pub(crate) type Segment = SegmentData<String, Snapshot, Vec<ClockSample>, Vec<Row>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Segment {
+#[serde(rename = "Segment", deny_unknown_fields)]
+pub(crate) struct SegmentData<Id, Environment, Clocks, Rows> {
     pub schema: u32,
-    pub device: String,
-    pub instance: String,
+    pub device: Id,
+    pub instance: Id,
     pub seq: u64,
     pub dropped: u64,
-    pub snapshot: Snapshot,
-    pub clock_samples: Vec<ClockSample>,
-    pub rows: Vec<Row>,
+    pub snapshot: Environment,
+    pub clock_samples: Clocks,
+    pub rows: Rows,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Meta {
@@ -237,6 +244,7 @@ impl Meta {
 #[derive(Clone)]
 pub(crate) struct Store {
     pub(super) dir: PathBuf,
+    pub(super) control_issue: Option<RecorderIssue>,
     clock: Arc<clock::Clock>,
     export_source: Option<Arc<tempfile::TempDir>>,
     export_clock: Option<clock::Stamp>,
@@ -250,8 +258,6 @@ pub(crate) struct Store {
     next: u64,
     pub snapshot: Snapshot,
     pub(super) network_member_limit: u64,
-    pub(super) network_received: u64,
-    pub(super) network_expanded: u64,
     pub(super) network_environments: BTreeMap<String, (String, oink_protocol::v1::dto::Snapshot)>,
     pub(super) network_ends: BTreeMap<String, oink_protocol::v1::dto::DiagnosticsEnd>,
     pub gathered_environments: BTreeMap<String, (String, Snapshot)>,
@@ -271,14 +277,14 @@ pub(crate) struct Store {
 pub(super) fn token_ok(s: &str) -> bool {
     s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
-fn private_dir(path: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+// Only a missing or malformed marker means "no previous identity". Treating
+// a permissions failure as absence would label the old buffer for deletion.
+fn read_marker(path: &Path, location: &str) -> anyhow::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => Ok(None),
+        Err(e) => Err(e).at("read", location),
     }
-    Ok(())
 }
 fn atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     replace(path, bytes, true)
@@ -370,19 +376,24 @@ impl Store {
     pub fn open(dir: PathBuf, device: String, enabled: bool) -> anyhow::Result<Self> {
         Self::open_with_clock(dir, device, enabled, clock::Clock::system())
     }
+    #[cfg(all(test, debug_assertions))]
     pub(super) fn open_with_clock(
         dir: PathBuf,
         device: String,
         enabled: bool,
         clock: Arc<clock::Clock>,
     ) -> anyhow::Result<Self> {
-        private_dir(&dir)?;
-        private_dir(&dir.join("buffer"))?;
+        let mut store = Self::new(dir, device, enabled, clock);
+        store.initialize()?;
+        Ok(store)
+    }
+    pub(super) fn new(dir: PathBuf, device: String, enabled: bool, clock: Arc<clock::Clock>) -> Self {
         let instance = blake3::hash(format!("{}-{}-{:?}", utc_us(), std::process::id(), Instant::now()).as_bytes())
             .to_hex()[..24]
             .to_owned();
-        let mut s = Self {
+        Self {
             dir,
+            control_issue: None,
             clock,
             export_source: None,
             export_clock: None,
@@ -397,8 +408,6 @@ impl Store {
             snapshot: Snapshot::default(),
             gathered_environments: BTreeMap::new(),
             network_member_limit: oink_protocol::v1::limits::DIAGNOSTIC_COLLECTION as u64,
-            network_received: 0,
-            network_expanded: 0,
             network_environments: BTreeMap::new(),
             network_ends: BTreeMap::new(),
             segments: VecDeque::new(),
@@ -413,23 +422,27 @@ impl Store {
             missing_members: BTreeMap::new(),
             requested_range: None,
             evicted_by_device: BTreeMap::new(),
-        };
-        let domain = fs::read_to_string(s.dir.join("domain")).ok();
-        if domain.as_deref() == Some(s.device.as_str()) {
-            s.previous_instance = fs::read_to_string(s.dir.join("running")).ok().filter(|v| token_ok(v));
+        }
+    }
+    pub(super) fn initialize(&mut self) -> anyhow::Result<()> {
+        private_dir(&self.dir, ROOT)?;
+        private_dir(&self.dir.join("buffer"), BUFFER)?;
+        let domain = read_marker(&self.dir.join("domain"), DOMAIN)?;
+        if domain.as_deref() == Some(self.device.as_str()) {
+            self.previous_instance = read_marker(&self.dir.join("running"), RUNNING)?.filter(|v| token_ok(v));
         }
         // O(1) startup handoff: do not enumerate, read or decompress any segment
         // here. The old directory remains available if recovery is interrupted.
         // New recordings use a fresh directory and can be flushed immediately.
         let old_domain = domain.as_deref().filter(|v| token_ok(v)).unwrap_or("discard");
         fs::rename(
-            s.dir.join("buffer"),
-            s.dir.join(format!("recover-{old_domain}-{}", s.instance)),
-        )?;
-        private_dir(&s.dir.join("buffer"))?;
-        s.write_domain()?;
-        s.set_enabled(enabled)?;
-        Ok(s)
+            self.dir.join("buffer"),
+            self.dir.join(format!("recover-{old_domain}-{}", self.instance)),
+        )
+        .at("rotate buffer", BUFFER)?;
+        private_dir(&self.dir.join("buffer"), BUFFER)?;
+        self.write_domain()?;
+        self.set_enabled(self.recover_enabled)
     }
     pub fn check_cancelled(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -473,17 +486,18 @@ impl Store {
     }
     pub fn adopt_recovered(&mut self, segment: &Segment, meta: &Meta, path: &Path) -> anyhow::Result<()> {
         self.check_cancelled()?;
-        if self
-            .segments
-            .iter()
-            .any(|m| m.device == meta.device && m.instance == meta.instance && m.seq == meta.seq)
+        // recover emits each historical identity once, including across rotated
+        // directories. Only writes by this live instance can race that pass.
+        if meta.instance == self.instance
+            && self
+                .segments
+                .iter()
+                .any(|m| m.device == meta.device && m.instance == meta.instance && m.seq == meta.seq)
         {
             return Ok(());
         }
         let target = self.dir.join("buffer").join(meta.name());
-        // Same immutable segment may have been recovered already; never
-        // overwrite it or count it twice. All writers use this Store mutex.
-        fs::hard_link(path, target)?;
+        fs::hard_link(path, target).at("restore segment", BUFFER)?;
         self.restore_clocks(segment);
         self.bytes += meta.bytes;
         self.segments.push_back(meta.clone());
@@ -525,33 +539,45 @@ impl Store {
         snapshot.bytes = 0;
         snapshot.corrupt = 0;
         snapshot.discarded = DiscardCounts::default();
-        for entry in fs::read_dir(&self.dir)? {
+        for entry in fs::read_dir(&self.dir).at("list", ROOT)? {
             self.check_cancelled()?;
-            let entry = entry?;
+            let entry = entry.at("read entry", ROOT)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if (name.starts_with("export-") || name.starts_with("discard-")) && entry.file_type()?.is_dir() {
+            if (name.starts_with("export-") || name.starts_with("discard-"))
+                && entry.file_type().at("inspect entry", ROOT)?.is_dir()
+            {
                 self.remove_private_dir(&entry.path())?;
-            } else if name.ends_with(".partial") && entry.file_type()?.is_file() {
-                fs::remove_file(entry.path())?;
+            } else if name.ends_with(".partial") && entry.file_type().at("inspect entry", ROOT)?.is_file() {
+                fs::remove_file(entry.path()).at("remove staging file", ROOT)?;
             }
         }
-        snapshot.export_source = Some(Arc::new(
-            tempfile::Builder::new().prefix("export-").tempdir_in(&self.dir)?,
-        ));
-        for entry in fs::read_dir(&self.dir)? {
+        // Only a pending crash export needs pins independent of live pruning.
+        // An interrupted recovery may preserve that marker even on a clean stop.
+        snapshot.export_source = if self.previous_instance.is_some() {
+            Some(Arc::new(
+                tempfile::Builder::new()
+                    .prefix("export-")
+                    .tempdir_in(&self.dir)
+                    .at("create recovery staging", ROOT)?,
+            ))
+        } else {
+            None
+        };
+        let mut seen = std::collections::HashSet::new();
+        for entry in fs::read_dir(&self.dir).at("list", ROOT)? {
             self.check_cancelled()?;
-            let entry = entry?;
+            let entry = entry.at("read entry", ROOT)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("recover-") || !entry.file_type()?.is_dir() {
+            if !name.starts_with("recover-") || !entry.file_type().at("inspect entry", ROOT)?.is_dir() {
                 continue;
             }
             if !self.recover_enabled || !name.starts_with(&format!("recover-{}-", self.device)) {
                 self.remove_private_dir(&entry.path())?;
                 continue;
             }
-            for file in fs::read_dir(entry.path())? {
+            for file in fs::read_dir(entry.path()).at("list recovery", ROOT)? {
                 self.check_cancelled()?;
-                let file = file?;
+                let file = file.at("read recovery entry", ROOT)?;
                 if file.path().extension().is_none_or(|ext| ext != "dseg") {
                     continue;
                 }
@@ -561,29 +587,36 @@ impl Store {
                     Ok((segment, meta)) => {
                         // Unreleased continuous-replication copies are simply discarded.
                         if segment.device != self.device {
-                            fs::remove_file(file.path())?;
+                            fs::remove_file(file.path()).at("remove recovery segment", ROOT)?;
                             continue;
                         }
-                        if snapshot
-                            .segments
-                            .iter()
-                            .any(|m| m.device == meta.device && m.instance == meta.instance && m.seq == meta.seq)
-                        {
+                        // The device was checked above. Keep first-seen order,
+                        // even after the live recorder has evicted a segment.
+                        if !seen.insert((meta.instance.clone(), meta.seq)) {
                             continue;
                         }
-                        fs::hard_link(
-                            file.path(),
-                            snapshot.export_source.as_ref().unwrap().path().join(meta.name()),
-                        )?;
+                        if let Some(source) = &snapshot.export_source {
+                            fs::hard_link(file.path(), source.path().join(meta.name()))
+                                .at("retain recovery segment", ROOT)?;
+                        }
                         adopt(&segment, &meta, &file.path())?;
-                        snapshot.restore_clocks(&segment);
-                        snapshot.bytes += meta.bytes;
-                        snapshot.segments.push_back(meta);
+                        if snapshot.export_source.is_some() {
+                            snapshot.restore_clocks(&segment);
+                            snapshot.bytes += meta.bytes;
+                            snapshot.segments.push_back(meta);
+                        }
                     }
-                    Err((class, _)) => {
+                    Err((class, error)) => {
+                        // A failed read is not evidence of damaged bytes.
+                        if matches!(class, DiscardClass::Read)
+                            && let Some(io) = error.downcast_ref::<std::io::Error>()
+                        {
+                            let issue = RecorderIssue::new("read recovery segment", ROOT, io);
+                            return Err(error.context(issue));
+                        }
                         snapshot.record_discard(class);
                         corrupt(class);
-                        fs::remove_file(file.path())?;
+                        fs::remove_file(file.path()).at("remove recovery segment", ROOT)?;
                     }
                 }
             }
@@ -598,29 +631,32 @@ impl Store {
             let meta = snapshot.segments.pop_front().unwrap();
             snapshot.bytes -= meta.bytes;
             snapshot.evicted += 1;
-            fs::remove_file(snapshot.export_source.as_ref().unwrap().path().join(meta.name()))?;
+            fs::remove_file(snapshot.export_source.as_ref().unwrap().path().join(meta.name()))
+                .at("prune recovery", ROOT)?;
         }
         Ok(snapshot)
     }
     fn remove_private_dir(&self, path: &Path) -> anyhow::Result<()> {
-        for entry in fs::read_dir(path)? {
+        for entry in fs::read_dir(path).at("list staging", ROOT)? {
             self.check_cancelled()?;
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
+            let entry = entry.at("read entry", ROOT)?;
+            if entry.file_type().at("inspect entry", ROOT)?.is_dir() {
                 self.remove_private_dir(&entry.path())?;
             } else {
-                fs::remove_file(entry.path())?;
+                fs::remove_file(entry.path()).at("remove staging file", ROOT)?;
             }
         }
         self.check_cancelled()?;
-        fs::remove_dir(path)?;
+        fs::remove_dir(path).at("remove staging directory", ROOT)?;
         Ok(())
     }
     pub fn finish_recovery(&self) -> anyhow::Result<()> {
-        for entry in fs::read_dir(&self.dir)? {
+        for entry in fs::read_dir(&self.dir).at("list", ROOT)? {
             self.check_cancelled()?;
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with("recover-") && entry.file_type()?.is_dir() {
+            let entry = entry.at("read entry", ROOT)?;
+            if entry.file_name().to_string_lossy().starts_with("recover-")
+                && entry.file_type().at("inspect entry", ROOT)?.is_dir()
+            {
                 self.remove_private_dir(&entry.path())?;
             }
         }
@@ -644,8 +680,19 @@ impl Store {
         source.finish_recovery()?;
         Ok(())
     }
+    pub(super) fn change_domain(&mut self, device: String, snapshot: Snapshot, enabled: bool) -> anyhow::Result<()> {
+        self.set_enabled(false)?;
+        self.device = device;
+        self.snapshot = snapshot;
+        self.write_domain()?;
+        self.set_enabled(enabled)
+    }
     pub fn write_domain(&self) -> anyhow::Result<()> {
-        fs::write(self.dir.join("domain"), self.device.as_bytes())?;
+        #[cfg(all(test, debug_assertions))]
+        if let Some(code) = super::tests::DOMAIN_WRITE_ERROR.take() {
+            return Err(std::io::Error::from_raw_os_error(code)).at("write", DOMAIN);
+        }
+        fs::write(self.dir.join("domain"), self.device.as_bytes()).at("write", DOMAIN)?;
         Ok(())
     }
     pub fn set_enabled(&mut self, enabled: bool) -> anyhow::Result<()> {
@@ -653,32 +700,38 @@ impl Store {
             // Windows FlushFileBuffers requires a writable handle; reopening with
             // File::open makes recorder startup fail with ERROR_ACCESS_DENIED.
             // Keep the write handle through the flush on every platform.
-            let mut marker = File::create(self.dir.join("running"))?;
-            marker.write_all(self.instance.as_bytes())?;
-            marker.sync_all()?;
+            let mut marker = File::create(self.dir.join("running")).at("create", RUNNING)?;
+            marker.write_all(self.instance.as_bytes()).at("write", RUNNING)?;
+            marker.sync_all().at("sync", RUNNING)?;
         } else {
             self.abandon_recovery()?;
             self.clean_shutdown()?;
-            for m in self.segments.drain(..) {
-                let _ = fs::remove_file(self.dir.join("buffer").join(m.name()));
+            while let Some(m) = self.segments.front() {
+                if let Err(e) = fs::remove_file(self.dir.join("buffer").join(m.name()))
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e).at("remove segment", BUFFER);
+                }
+                self.bytes -= m.bytes;
+                self.segments.pop_front();
             }
-            self.bytes = 0;
             self.clocks.clear();
         }
         Ok(())
     }
     pub fn preserve_recovery_marker(&self) -> anyhow::Result<()> {
         if let Some(previous) = &self.previous_instance {
-            atomic(&self.dir.join("running"), previous.as_bytes())?;
+            atomic(&self.dir.join("running"), previous.as_bytes()).at("restore marker", RUNNING)?;
         }
         Ok(())
     }
     pub fn abandon_recovery(&self) -> anyhow::Result<()> {
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
+        for entry in fs::read_dir(&self.dir).at("list", ROOT)? {
+            let entry = entry.at("read entry", ROOT)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("recover-") && entry.file_type()?.is_dir() {
-                fs::rename(entry.path(), self.dir.join(name.replacen("recover-", "discard-", 1)))?;
+            if name.starts_with("recover-") && entry.file_type().at("inspect recovery", ROOT)?.is_dir() {
+                fs::rename(entry.path(), self.dir.join(name.replacen("recover-", "discard-", 1)))
+                    .at("discard recovery", ROOT)?;
             }
         }
         Ok(())
@@ -687,7 +740,7 @@ impl Store {
         match fs::remove_file(self.dir.join("running")) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e).at("remove", RUNNING),
         }
     }
     pub fn append(&mut self, mut rows: Vec<Row>, dropped: u64) -> anyhow::Result<()> {
@@ -699,15 +752,15 @@ impl Store {
             while offset < epoch.len() {
                 let mut length = (epoch.len() - offset).min(1024);
                 loop {
-                    let s = Segment {
+                    let s = SegmentData {
                         schema: SCHEMA,
-                        device: self.device.clone(),
-                        instance: self.instance.clone(),
+                        device: self.device.as_str(),
+                        instance: self.instance.as_str(),
                         seq: self.next + 1,
                         dropped: pending_dropped,
-                        snapshot: self.snapshot.clone(),
-                        clock_samples: self.clocks.clone(),
-                        rows: epoch[offset..offset + length].to_vec(),
+                        snapshot: &self.snapshot,
+                        clock_samples: self.clocks.as_slice(),
+                        rows: &epoch[offset..offset + length],
                     };
                     let raw = serde_json::to_vec(&s)?;
                     if raw.len() > MAX_SEGMENT_RAW && length > 1 {
@@ -716,7 +769,8 @@ impl Store {
                     }
                     let bytes = encode_raw(&raw)?;
                     self.next += 1;
-                    self.insert(&s, &bytes)?;
+                    let meta = Self::meta(&s, bytes.len() as u64);
+                    self.insert_local(meta, &bytes)?;
                     pending_dropped = 0;
                     offset += length;
                     break;
@@ -725,38 +779,48 @@ impl Store {
         }
         Ok(())
     }
-    fn meta(s: &Segment, bytes: u64) -> Meta {
+    fn meta<I: AsRef<str>, S, C, R: AsRef<[Row]>>(s: &SegmentData<I, S, C, R>, bytes: u64) -> Meta {
+        let rows = s.rows.as_ref();
         Meta {
-            device: s.device.clone(),
-            instance: s.instance.clone(),
+            device: s.device.as_ref().to_owned(),
+            instance: s.instance.as_ref().to_owned(),
             seq: s.seq,
-            clock_id: s.rows[0].clock_id,
-            first_mono_us: s.rows.iter().map(|r| r.mono_us).min().unwrap_or(0),
-            last_mono_us: s.rows.iter().map(|r| r.mono_us).max().unwrap_or(0),
-            first_us: s.rows.iter().map(|r| r.utc_us).min().unwrap_or(0),
-            last_us: s.rows.iter().map(|r| r.utc_us).max().unwrap_or(0),
+            clock_id: rows[0].clock_id,
+            first_mono_us: rows.iter().map(|r| r.mono_us).min().unwrap_or(0),
+            last_mono_us: rows.iter().map(|r| r.mono_us).max().unwrap_or(0),
+            first_us: rows.iter().map(|r| r.utc_us).min().unwrap_or(0),
+            last_us: rows.iter().map(|r| r.utc_us).max().unwrap_or(0),
             bytes,
             received_us: utc_us(),
             network: false,
         }
     }
+    #[cfg(all(test, debug_assertions))]
     pub fn insert(&mut self, s: &Segment, bytes: &[u8]) -> anyhow::Result<()> {
-        if self
-            .segments
-            .iter()
-            .any(|m| m.device == s.device && m.instance == s.instance && m.seq == s.seq)
-        {
-            return Ok(());
-        }
-        #[cfg(all(test, debug_assertions))]
         if s.device != self.device {
+            if self
+                .segments
+                .iter()
+                .any(|m| m.device == s.device && m.instance == s.instance && m.seq == s.seq)
+            {
+                return Ok(());
+            }
             if self.export_source.is_none() {
                 *self = self.export_snapshot()?;
             }
             return self.add_gathered(s, bytes);
         }
-        anyhow::ensure!(s.device == self.device, "local recorder accepts only own events");
-        let mut meta = Self::meta(s, bytes.len() as u64);
+        self.insert_local(Self::meta(s, bytes.len() as u64), bytes)
+    }
+    fn insert_local(&mut self, mut meta: Meta, bytes: &[u8]) -> anyhow::Result<()> {
+        if self
+            .segments
+            .iter()
+            .any(|m| m.device == meta.device && m.instance == meta.instance && m.seq == meta.seq)
+        {
+            return Ok(());
+        }
+        anyhow::ensure!(meta.device == self.device, "local recorder accepts only own events");
         meta.received_us = self.clock.now().utc_us;
         // The bounded diagnostic ring is best-effort across power loss. Closing
         // and renaming makes completed segments recoverable after process death
@@ -770,7 +834,8 @@ impl Store {
                 .join(meta.name()),
             bytes,
             false,
-        )?;
+        )
+        .at("write segment", BUFFER)?;
         self.bytes += meta.bytes;
         self.segments.push_back(meta);
         self.prune()
@@ -797,7 +862,8 @@ impl Store {
                     .as_ref()
                     .map_or_else(|| self.dir.join("buffer"), |dir| dir.path().into())
                     .join(m.name()),
-            )?;
+            )
+            .at("remove segment", BUFFER)?;
         }
         Ok(())
     }
@@ -814,6 +880,7 @@ impl Store {
         let stamp = self.clock.now();
         let normalized = |m: &Meta, time: i64| time.saturating_sub(self.offset(m, stamp.clock_id).unwrap_or(0));
         RecorderStatus {
+            unavailable: self.control_issue.clone().map(Box::new),
             bytes: self.bytes,
             limit_bytes: self.limit,
             segments: self.segments.len(),
@@ -826,7 +893,7 @@ impl Store {
         }
     }
     pub fn folder(&self) -> anyhow::Result<String> {
-        private_dir(&self.dir)?;
+        private_dir(&self.dir, ROOT)?;
         Ok(self.dir.to_string_lossy().into_owned())
     }
     #[cfg(all(test, debug_assertions))]

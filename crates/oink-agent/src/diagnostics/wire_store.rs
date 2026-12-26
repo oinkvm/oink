@@ -80,29 +80,6 @@ pub(in crate::diagnostics) fn meta(s: &w::DiagnosticSegment, bytes: u64) -> anyh
 }
 
 impl Store {
-    /// One shared budget for the whole multi-peer save, charged before buffering.
-    pub(in crate::diagnostics) fn receive_bytes(&mut self, bytes: usize) -> anyhow::Result<()> {
-        self.network_received = self
-            .network_received
-            .checked_add(bytes as u64)
-            .ok_or_else(|| anyhow::anyhow!("member:size_limit"))?;
-        anyhow::ensure!(
-            self.network_received <= v1::limits::DIAGNOSTIC_COLLECTION as u64,
-            "member:size_limit"
-        );
-        Ok(())
-    }
-    pub(in crate::diagnostics) fn receive_expanded(&mut self, bytes: usize) -> anyhow::Result<()> {
-        self.network_expanded = self
-            .network_expanded
-            .checked_add(bytes as u64)
-            .ok_or_else(|| anyhow::anyhow!("member:size_limit"))?;
-        anyhow::ensure!(
-            self.network_expanded <= v1::limits::DIAGNOSTIC_COLLECTION as u64,
-            "member:size_limit"
-        );
-        Ok(())
-    }
     pub(in crate::diagnostics) fn network_environment(
         &mut self,
         device: &str,
@@ -646,18 +623,5 @@ mod tests {
                 .to_string()
                 .contains("mixed clock epochs")
         );
-    }
-    #[test]
-    fn all_peers_share_one_compressed_and_expanded_collection_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut local = Store::open(dir.path().into(), "a".repeat(24), true).unwrap();
-        local.receive_bytes(v1::limits::DIAGNOSTIC_COLLECTION - 1).unwrap();
-        local.receive_bytes(1).unwrap();
-        assert!(local.receive_bytes(1).is_err());
-        local.receive_expanded(v1::limits::DIAGNOSTIC_COLLECTION - 1).unwrap();
-        local.receive_expanded(1).unwrap();
-        assert!(local.receive_expanded(1).is_err());
-        assert!(local.segments.is_empty());
-        assert_eq!(local.bytes, 0);
     }
 }

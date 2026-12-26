@@ -468,9 +468,65 @@ pub(crate) fn write_with(
     })
 }
 
+/// The item a lazy pasteboard data provider may serve, or None to ignore the
+/// callback. Every NSPasteboardItemDataProvider here goes through this.
+///
+/// AppKit can deliver a promise after a newer write replaced its item. A
+/// reader's fulfil request is queued on the main run loop (CFPasteboard
+/// resolvePromisedData…) and keeps the provider alive, but the item argument
+/// is looked up when the block runs: after a newer writeObjects it is whatever
+/// now occupies that pasteboard index, i.e. a newer publication's item
+/// (writing would put the stale clip into the new clipboard), or, as in the
+/// 0.4.0-inhouse.90 crash in setData:forType:, an already freed object. So
+/// the callback's item pointer is only an identity token and is never
+/// dereferenced. A provider keeps a zeroing weak reference to the one item it
+/// was registered on (so a replaced item can still be freed and then reads as
+/// gone) and acts only when that item is alive and is the callback's item;
+/// a dead or different item means the offer was replaced and nobody is left
+/// to serve. Catching exceptions cannot help with a dangling pointer. The
+/// returned strong reference keeps the item alive across the provider's
+/// source read (another thread may replace the board meanwhile) and its
+/// setter; the provider also retains itself for that span.
+/// Reproduced by the private-board late-promise checks on macOS 26.6.2.
+pub(super) fn promised_item(
+    registered: Option<&objc2::rc::Weak<NSPasteboardItem>>,
+    callback: *mut NSPasteboardItem,
+) -> Option<Retained<NSPasteboardItem>> {
+    let item = registered
+        .and_then(|item| item.load())
+        .filter(|item| Retained::as_ptr(item) == callback.cast_const());
+    if item.is_none() {
+        #[cfg(all(test, debug_assertions))]
+        LATE_PROMISES_IGNORED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tracing::debug!("ignored a pasteboard promise for a replaced item");
+    }
+    item
+}
+#[cfg(all(test, debug_assertions))]
+pub(super) static LATE_PROMISES_IGNORED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// Pasteboard writers can raise NSException while declaring an item. Keep the
+// rejection local to the current publication, including on a Tokio worker.
+pub(super) fn item_call<T>(call: impl FnOnce() -> T) -> std::io::Result<T> {
+    objc2::exception::catch(std::panic::AssertUnwindSafe(call))
+        .map_err(|_| crate::content::unavailable(crate::model::Unavailable::InvalidData))
+}
+
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_item_exception_returns_invalid_data() {
+        use objc2_foundation::{NSArray, NSString};
+
+        let empty = NSArray::<NSString>::new();
+        let result = super::item_call(|| empty.objectAtIndex(0));
+        assert_eq!(
+            crate::content::reason(&result.unwrap_err()),
+            crate::model::Unavailable::InvalidData
+        );
+    }
 
     #[test]
     fn remote_write_then_repeated_chrome_image_metadata_produces_fresh_offers() {

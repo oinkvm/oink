@@ -11,15 +11,12 @@
     "agent.fail(action?.kind === 'unavailable' ? action.reason : 'unsupported')",
     "fail(error)",
     "agent.fail('unavailable')",
-    "shell.open('main').catch(fail)",
-    "shell.open('about').catch(fail)",
-    "shell.quit().catch(fail)",
-    "shell.open('main').then(()=>pairing.actions.accept(req)).catch(fail)",
     "pairing.actions.reject(req).catch(fail)",
     "pairing.actions.connect(p).catch(fail)",
     "pairing.actions.block(p).catch(fail)",
     "shell.quit().catch(fail)",
     "shell.quit().catch(fail)",
+    "shell.open('about').catch(fail)",
     "agent.fail('')",
     "shell.quit().catch(fail)",
     "(d.group === 'self' ? api.leaveGroup() : api.removeMember(d.id)).then(() => setLeaveId(null)).catch(fail)"
@@ -97,10 +94,6 @@
   ],
   "window/Upgrade.tsx": [
     "agent.fail('unavailable')",
-    "agent.fail('unavailable')",
-    "agent.fail('unavailable')"
-  ],
-  "window/panel.ts": [
     "agent.fail('unavailable')",
     "agent.fail('unavailable')"
   ]

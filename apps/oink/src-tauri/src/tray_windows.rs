@@ -1,4 +1,4 @@
-//! Shell notification selection opens the native menu; double-click opens Oink.
+//! Windows tray selection opens Oink. Only context requests open the native menu.
 #[derive(Clone, Copy, Debug)]
 enum Input {
     LeftDown,
@@ -25,14 +25,17 @@ impl Clicks {
                 Action::None
             }
             Input::DoubleClick => {
-                // Shell still sends the second click's selection/release after
-                // WM_LBUTTONDBLCLK. It must not reopen the menu we just closed.
+                // The first selection already opened Oink. Ignore both the
+                // double-click notification and its trailing selection.
                 self.suppress_release = true;
-                Action::Show
+                Action::None
             }
             Input::Select if std::mem::take(&mut self.suppress_release) => Action::None,
-            Input::Select => Action::Menu,
-            Input::KeyboardSelect | Input::ContextMenu => {
+            Input::Select | Input::KeyboardSelect => {
+                self.suppress_release = false;
+                Action::Show
+            }
+            Input::ContextMenu => {
                 self.suppress_release = false;
                 Action::Menu
             }
@@ -189,8 +192,8 @@ mod platform {
         *state.active.borrow_mut() = Some(menu.clone());
         state.tracking.set(true);
         // SAFETY: menu remains retained, hwnd is its live native command owner.
-        // No timer: a single selection opens immediately. Shell double-click
-        // notifications can reenter this subclass while TrackPopupMenu runs.
+        // A left selection can reenter us during TrackPopupMenu. Finish
+        // tracking before requesting foreground activation.
         unsafe {
             let _ = SetForegroundWindow(hwnd);
             let _ = TrackPopupMenu(
@@ -239,6 +242,8 @@ mod platform {
             let input = match notification {
                 WM_LBUTTONDOWN => Some(Input::LeftDown),
                 WM_LBUTTONDBLCLK => Some(Input::DoubleClick),
+                // v4 can send both mouse-up and selection. Use exactly one
+                // source per protocol, including the first legacy callback.
                 NIN_SELECT => Some(Input::Select),
                 NIN_KEYSELECT => Some(Input::KeyboardSelect),
                 WM_CONTEXTMENU => Some(Input::ContextMenu),
@@ -255,6 +260,8 @@ mod platform {
                         // SAFETY: cancel only our active menu on its UI thread.
                         let _ = unsafe { EndMenu() };
                     }
+                    // Same UI-process entry as WM_HOTKEY and the receiver of
+                    // backend::foreground::handoff. No self-IPC or second grant.
                     Action::Show => crate::app::show_main(&state.app),
                     Action::Menu => {
                         let mut point = POINT::default();
@@ -312,30 +319,42 @@ mod platform {
 mod tests {
     use super::*;
     #[test]
-    fn single_selection_and_both_context_menu_sources_are_immediate() {
+    fn left_selection_opens_main_immediately_even_on_the_first_callback() {
         let mut clicks = Clicks::default();
+        assert_eq!(clicks.input(Input::Select), Action::Show);
         assert_eq!(clicks.input(Input::LeftDown), Action::None);
-        assert_eq!(clicks.input(Input::Select), Action::Menu);
+        assert_eq!(clicks.input(Input::Select), Action::Show);
+    }
+
+    #[test]
+    fn double_click_opens_once_on_first_release_and_never_opens_the_menu() {
+        let mut clicks = Clicks::default();
+        let actions =
+            [Input::LeftDown, Input::Select, Input::DoubleClick, Input::Select].map(|event| clicks.input(event));
+        assert_eq!(actions, [Action::None, Action::Show, Action::None, Action::None]);
+        assert_eq!(clicks.input(Input::LeftDown), Action::None);
+        assert_eq!(clicks.input(Input::Select), Action::Show);
+    }
+
+    #[test]
+    fn missing_second_release_does_not_swallow_the_next_gesture() {
+        for (next, expected) in [
+            (Input::LeftDown, Action::None),
+            (Input::KeyboardSelect, Action::Show),
+            (Input::ContextMenu, Action::Menu),
+        ] {
+            let mut clicks = Clicks::default();
+            assert_eq!(clicks.input(Input::Select), Action::Show);
+            assert_eq!(clicks.input(Input::DoubleClick), Action::None);
+            assert_eq!(clicks.input(next), expected);
+            assert_eq!(clicks.input(Input::Select), Action::Show);
+        }
+    }
+
+    #[test]
+    fn enter_and_space_open_main_while_right_click_and_menu_key_open_the_menu() {
+        let mut clicks = Clicks::default();
+        assert_eq!(clicks.input(Input::KeyboardSelect), Action::Show);
         assert_eq!(clicks.input(Input::ContextMenu), Action::Menu);
-        assert_eq!(clicks.input(Input::KeyboardSelect), Action::Menu);
-    }
-    #[test]
-    fn double_click_does_not_reopen_menu_on_second_release() {
-        let mut clicks = Clicks::default();
-        assert_eq!(clicks.input(Input::LeftDown), Action::None);
-        assert_eq!(clicks.input(Input::Select), Action::Menu);
-        assert_eq!(clicks.input(Input::DoubleClick), Action::Show);
-        assert_eq!(clicks.input(Input::Select), Action::None);
-        assert_eq!(clicks.input(Input::LeftDown), Action::None);
-        assert_eq!(clicks.input(Input::Select), Action::Menu);
-    }
-    #[test]
-    fn missing_second_release_does_not_swallow_next_gesture() {
-        let mut clicks = Clicks::default();
-        assert_eq!(clicks.input(Input::DoubleClick), Action::Show);
-        assert_eq!(clicks.input(Input::LeftDown), Action::None);
-        assert_eq!(clicks.input(Input::Select), Action::Menu);
-        assert_eq!(clicks.input(Input::DoubleClick), Action::Show);
-        assert_eq!(clicks.input(Input::KeyboardSelect), Action::Menu);
     }
 }

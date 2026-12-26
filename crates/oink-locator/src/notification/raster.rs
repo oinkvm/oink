@@ -4,7 +4,7 @@
 use super::{Style, Toast};
 use crate::{
     raster::{Canvas, Color, over},
-    text::{self, Pen, TextRaster},
+    text::{Pen, TextRaster},
 };
 
 fn surface_colors(style: Style) -> (Color, Color, Color) {
@@ -41,12 +41,17 @@ fn lines(text: &str, font: &dyn TextRaster, cap: f64, width: f64, bold: bool, ma
     let mut result = Vec::new();
     let mut line = String::new();
     for ch in text.chars() {
-        let candidate = format!("{line}{ch}");
-        if ch == '\n' || (!line.is_empty() && text::width(font, cap, &candidate, bold) > width) {
-            result.push(std::mem::take(&mut line));
-            if result.len() == max {
-                break;
+        let first = line.is_empty();
+        if ch != '\n' {
+            line.push(ch);
+            if first || font.measure(&line, cap, bold) <= width {
+                continue;
             }
+            line.pop();
+        }
+        result.push(std::mem::take(&mut line));
+        if result.len() == max {
+            break;
         }
         if ch != '\n' {
             line.push(ch);
@@ -57,6 +62,7 @@ fn lines(text: &str, font: &dyn TextRaster, cap: f64, width: f64, bold: bool, ma
     }
     result
 }
+#[derive(Debug)]
 pub(super) struct Layout {
     pub logical_width: f64,
     pub height: f64,
@@ -169,8 +175,7 @@ pub(super) fn paint(
     let mut y = (height - body) / 2. + 4.;
     for line in title {
         let size = 14. * 0.72 * scale;
-        let width = text::width(font, size, line, true);
-        Pen::new(&mut c, font).centered(58. * scale + width / 2., y * scale, size, line, true, fg);
+        Pen::new(&mut c, font).left(58. * scale, y * scale, size, line, true, fg);
         y += 20.3;
     }
     if !desc.is_empty() {
@@ -178,8 +183,7 @@ pub(super) fn paint(
     }
     for line in desc {
         let size = 13. * 0.72 * scale;
-        let width = text::width(font, size, line, false);
-        Pen::new(&mut c, font).centered(58. * scale + width / 2., y * scale, size, line, false, secondary);
+        Pen::new(&mut c, font).left(58. * scale, y * scale, size, line, false, secondary);
         y += 19.5;
     }
     if let Some(label) = &toast.undo {

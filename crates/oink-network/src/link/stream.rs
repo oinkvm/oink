@@ -26,6 +26,11 @@ pub struct SendStream {
 }
 
 impl SendStream {
+    /// Observe closure without posting or replacing the current heartbeat.
+    pub fn is_closed(&self) -> bool {
+        self.queue.is_closed()
+    }
+
     /// Retire this session intentionally. The network owner sends `Cancelled`
     /// even if it observes handle closure before the module's ordinary task.
     /// Like dropping the handle, discards queued and in-flight messages.
@@ -82,6 +87,11 @@ pub struct RecvStream {
 }
 
 impl RecvStream {
+    /// Observe closure without consuming the next message.
+    pub fn is_closed(&self) -> bool {
+        self.queue.is_closed()
+    }
+
     /// Retire this session intentionally and stop the peer with `Cancelled`.
     /// Publishes the cause before closing the queue; safe on the input thread.
     pub fn cancel(&self) {

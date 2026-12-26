@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub const CAPACITY: usize = 64;
+pub(crate) const PIPE_IO_TIMEOUT: Duration = Duration::from_millis(150);
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub trait Transport: Send + 'static {
     fn now(&self) -> Instant {
@@ -20,6 +21,7 @@ pub trait Transport: Send + 'static {
     }
     /// Accept without waiting for an ordinary write. True means already written;
     /// false reports completion later through written(), while ACK reads progress.
+    /// The transport bounds each active write, starting when it reaches the kernel.
     fn send(&mut self, request: Request) -> io::Result<bool>;
     fn written(&mut self) -> io::Result<Option<u32>> {
         Ok(None)
@@ -229,7 +231,9 @@ fn run<T: Transport>(mut transport: T, shared: &Shared) {
                     flights[lane] = Some(Flight {
                         id,
                         work: Some(work),
-                        deadline: Some(transport.now() + Duration::from_millis(150)),
+                        // A pending frame can still be queued behind another kernel write.
+                        // Only start its ACK budget once the transport reports delivery.
+                        deadline: written.then(|| transport.now() + PIPE_IO_TIMEOUT),
                         writing: !written,
                     })
                 }
@@ -248,7 +252,7 @@ fn run<T: Transport>(mut transport: T, shared: &Shared) {
                         *slot = None;
                     } else if let Some(flight) = flights.iter_mut().flatten().find(|f| f.id == id && f.writing) {
                         flight.writing = false;
-                        flight.deadline = Some(transport.now() + Duration::from_millis(150));
+                        flight.deadline = Some(transport.now() + PIPE_IO_TIMEOUT);
                     } else {
                         error = Some(io::ErrorKind::InvalidData);
                         break;
@@ -300,7 +304,7 @@ fn run<T: Transport>(mut transport: T, shared: &Shared) {
                     fail(work, io::ErrorKind::TimedOut);
                 }
                 flight.deadline = None;
-                if lane == 0 || flight.writing {
+                if lane == 0 {
                     error = Some(io::ErrorKind::TimedOut);
                 }
                 // Retain the ordinary flight until its late reply. No second

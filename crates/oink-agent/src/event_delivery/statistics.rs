@@ -62,6 +62,7 @@ pub(crate) fn diagnostic_state(value: &DiagnosticRecorderStatus) -> DiagnosticRe
     DiagnosticRecorderStatus {
         enabled: value.enabled,
         configured_enabled: value.configured_enabled,
+        unavailable: value.unavailable.clone(),
         suspended: value.suspended,
         recovering: value.recovering,
         limit_bytes: value.limit_bytes,

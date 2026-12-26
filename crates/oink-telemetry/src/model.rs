@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Error, ExceptionName, Result, SystemModule, ThreadName};
 use serde::{Deserialize, Serialize};
 pub const POLICY_VERSION: u16 = 3;
 pub const SCHEMA_VERSION: u16 = 4;
@@ -32,6 +32,7 @@ closed!(CrashKind {
 closed!(ExceptionClass {
     Panic,
     BadAccess,
+    StackOverflow,
     BadInstruction,
     Arithmetic,
     Breakpoint,
@@ -281,14 +282,7 @@ impl AppVersion {
         )
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OsVersionClass {
-    Windows10,
-    Windows11,
-    MacOSMajor(u8),
-    Unknown,
-}
+pub use crate::os::{MacBuildId, OsVersionClass};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildContext {
@@ -502,7 +496,8 @@ pub struct MeasurementContext {
 impl MeasurementContext {
     pub fn validate(self) -> Result<()> {
         let family = self.metric.family();
-        if (self.codec.is_some() && family != Family::Audio)
+        if self.build.os_version_class != self.build.os_version_class.broad()
+            || (self.codec.is_some() && family != Family::Audio)
             || (self.transport.is_some() && family != Family::Input)
             || (family == Family::Clipboard && (self.platform_pair.is_some() || self.network_path.is_some()))
             || (matches!(self.metric, Metric::InputCaptureCallbackWindowMax)
@@ -524,40 +519,24 @@ pub enum Frame {
         code_id: Option<u64>,
         image_size: u64,
     },
+    /// Code that is not ours. A module that is not a listed part of the
+    /// operating system is `other` and has no offset.
+    System {
+        module: SystemModule,
+        offset: u64,
+    },
     Script {
         script: ScriptSlot,
         line: u32,
         column: u32,
     },
 }
-/// Only bounded ASCII runtime class identifiers may cross the report boundary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct ExceptionName(String);
-impl ExceptionName {
-    pub fn from_native(name: &str) -> Self {
-        Self(if Self::valid(name) { name } else { "other" }.into())
-    }
-    fn valid(name: &str) -> bool {
-        !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-impl TryFrom<String> for ExceptionName {
-    type Error = &'static str;
-    fn try_from(name: String) -> std::result::Result<Self, Self::Error> {
-        if Self::valid(&name) {
-            Ok(Self(name))
-        } else {
-            Err("invalid exception identifier")
+impl Frame {
+    pub fn system(module: SystemModule, offset: u64) -> Self {
+        Self::System {
+            module,
+            offset: if module.is_other() { 0 } else { offset },
         }
-    }
-}
-impl From<ExceptionName> for String {
-    fn from(name: ExceptionName) -> Self {
-        name.0
     }
 }
 /// The compile-time source file of a Rust panic location, reduced to the
@@ -654,6 +633,9 @@ pub struct SafeCrash {
     pub crash_kind: CrashKind,
     pub exception_class: ExceptionClass,
     pub exception_code: Option<u32>,
+    /// The crashed thread; native crashes only, absent when it has no name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objc_exception: Option<ObjcException>,
     // Two fixed arrays keep both producer allocation and deserialization bounded.
@@ -678,6 +660,7 @@ impl SafeCrash {
             crash_kind,
             exception_class,
             exception_code: None,
+            thread: None,
             objc_exception: None,
             frames: [[None; 32]; 2],
             callsite: None,
@@ -748,11 +731,14 @@ impl Report {
                 if c.source.is_some() && (c.crash_kind != CrashKind::RustPanic || c.line.is_none()) {
                     return Err(Error::Invalid);
                 }
+                if c.thread.is_some() && c.crash_kind != CrashKind::NativeException {
+                    return Err(Error::Invalid);
+                }
                 if let Some(throw) = &c.objc_exception
                     && (c.crash_kind != CrashKind::NativeException
                         || c.exception_class != ExceptionClass::Abort
-                        || !matches!(c.build.os_version_class, OsVersionClass::MacOSMajor(_))
-                        || throw.frames().any(|f| !matches!(f, Frame::Native { .. })))
+                        || !matches!(c.build.os_version_class.broad(), OsVersionClass::MacOSMajor(_))
+                        || throw.frames().any(|f| matches!(f, Frame::Script { .. })))
                 {
                     return Err(Error::Invalid);
                 }
@@ -765,6 +751,9 @@ impl Report {
                             image_size,
                             ..
                         } => *debug_id == [0; 16] || *image_size == 0 || *offset >= *image_size,
+                        Frame::System { module, offset } => {
+                            c.crash_kind != CrashKind::NativeException || (module.is_other() && *offset != 0)
+                        }
                         Frame::Script { line, .. } => *line == 0,
                     })
                 {

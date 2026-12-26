@@ -271,9 +271,19 @@ pub(super) fn capture(
     );
     let worker = Arc::new(super::worker::Worker::spawn_reader()?);
     let identity = current::Identity::new(count);
-    let files = match real_files(&data).map_err(|error| ClipboardError::ContentUnavailable(content::reason(&error)))? {
-        Some(files) => Some(files),
-        None => {
+    // Delayed rendering compares the original OLE layout, including the source
+    // order and the screenshot broker's shell formats.
+    let source = inventory.clone();
+    let files = match capture_file_paths(
+        &data,
+        &mut inventory,
+        std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+    )
+    .map_err(|error| ClipboardError::ContentUnavailable(content::reason(&error)))?
+    {
+        ClipboardFiles::Real(files) => Some(files),
+        ClipboardFiles::Screenshot => None,
+        ClipboardFiles::NoPaths => {
             for item in &mut inventory.items {
                 item.virtual_files = item.file.is_some();
             }
@@ -284,7 +294,6 @@ pub(super) fn capture(
     };
     let check_identity = identity.clone();
     let read_identity = identity.clone();
-    let source = inventory.clone();
     let native = content::clipboard::Clipboard::new(
         inventory,
         Box::new(move |id| {
@@ -323,7 +332,17 @@ pub(super) fn capture(
         content: Some(native),
     })
 }
-pub(super) fn real_files(data: &IDataObject) -> io::Result<Option<Arc<dyn content::namespace::Namespace>>> {
+enum ClipboardFiles {
+    Real(Arc<dyn content::namespace::Namespace>),
+    Screenshot,
+    NoPaths,
+}
+
+fn capture_file_paths(
+    data: &IDataObject,
+    inventory: &mut Inventory,
+    local_app_data: Option<&Path>,
+) -> io::Result<ClipboardFiles> {
     let cf = FORMATETC {
         cfFormat: 15,
         dwAspect: DVASPECT_CONTENT.0,
@@ -347,15 +366,50 @@ pub(super) fn real_files(data: &IDataObject) -> io::Result<Option<Arc<dyn conten
     .map(|b| super::files::parse_hdrop(&b, super::ansi_to_string))
     .unwrap_or_default();
     if roots.is_empty() {
-        return Ok(None);
+        return Ok(ClipboardFiles::NoPaths);
     }
-    Ok(Some(content::namespace::Local::clipboard(
+    if let ([path], Some(local_app_data)) = (roots.as_slice(), local_app_data)
+        && is_screen_clip_png(path, local_app_data)
+        && let [item] = inventory.items.as_mut_slice()
+        && !item.virtual_files
+        && item.file.is_some()
+        && item.representations.iter().any(|rep| {
+            rep.standard == Some(StandardFormat::Png)
+                && rep.aspect == DVASPECT_CONTENT.0
+                && rep.index == -1
+                && matches!(rep.data, RepresentationData::Reader { .. })
+        })
+    {
+        item.file = None;
+        item.representations.retain(|rep| !is_file(&rep.format));
+        return Ok(ClipboardFiles::Screenshot);
+    }
+    Ok(ClipboardFiles::Real(content::namespace::Local::clipboard(
         roots
             .into_iter()
             .enumerate()
             .map(|(index, path)| (NodeId(index as u64 + 1), path))
             .collect(),
     )?))
+}
+
+fn is_screen_clip_png(path: &Path, local_app_data: &Path) -> bool {
+    // Observed on Windows 11: the screenshot broker exposes a temporary PNG
+    // through CF_HDROP alongside the actual bitmap. This is undocumented OLE
+    // behavior. The broker's exact private ScreenClip directory plus a bitmap
+    // content slot (checked by the caller) identifies a screenshot of pixels;
+    // a file selection with a bitmap icon must still publish its file roots.
+    let expected = local_app_data.join(r"Packages\MicrosoftWindows.Client.Core_cw5n1h2txyewy\TempState\ScreenClip");
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        && path
+            .parent()
+            .and_then(Path::to_str)
+            .zip(expected.to_str())
+            .is_some_and(|(parent, expected)| {
+                parent
+                    .trim_start_matches(r"\\?\")
+                    .eq_ignore_ascii_case(expected.trim_start_matches(r"\\?\"))
+            })
 }
 pub(super) struct WindowsTranslator;
 impl Translator for WindowsTranslator {
@@ -472,6 +526,158 @@ mod tests {
             Ole::{OleInitialize, OleUninitialize},
         },
     };
+    // Opt-in desktop acceptance only. A VM driver creates a real snip, passes
+    // its sequence, then reports the first browser paste size via stdin. Keep
+    // the publishing STA alive until that paste has actually happened.
+    #[test]
+    #[ignore = "requires a dedicated Windows VM with clipboard sharing off"]
+    fn replay_desktop_snip_for_paste() {
+        let expected: u64 = std::env::var("OINK_TEST_SNIP_SEQUENCE").unwrap().parse().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let backend = super::super::backend().unwrap();
+        assert_eq!(current::sequence(), expected);
+        let captured = backend.capture(root.path()).unwrap();
+        assert_eq!(captured.snapshot.change_count, expected);
+        let source = captured.content.unwrap();
+        let original = source.inventory();
+        assert!(original.roots.is_empty());
+        let [item] = original.items.as_slice() else {
+            panic!("expected a single snip")
+        };
+        assert!(item.file.is_none());
+        assert!(
+            item.representations
+                .iter()
+                .any(|r| r.format == NativeFormat::WindowsPredefined(2) && r.medium == Medium::Bitmap)
+        );
+        let png = item
+            .representations
+            .iter()
+            .find(|r| {
+                r.medium == Medium::Stream
+                    && matches!(&r.format, NativeFormat::WindowsRegistered(n) if n.eq_ignore_ascii_case("PNG"))
+            })
+            .expect("expected a PNG stream");
+        let contents = Snapshot::capture(root.path(), BatchId::random().unwrap(), source.as_ref()).unwrap();
+        let inventory = contents.inventory();
+        let Some(ContentSize::Known(size)) = content::find(&inventory, png.id).unwrap().data.size() else {
+            panic!("missing captured PNG");
+        };
+        assert!(size > 0);
+        assert!(
+            inventory.items[0]
+                .representations
+                .iter()
+                .all(|r| !matches!(r.data, RepresentationData::Unavailable(_)))
+        );
+        assert_eq!(backend.change_count(), expected);
+        backend
+            .write_native(NativeSpec {
+                inventory,
+                contents,
+                files: vec![],
+                file_contents: None,
+                sensitivity: captured.snapshot.sensitivity,
+            })
+            .unwrap();
+        println!("SNIP_READY {size}");
+        io::Write::flush(&mut io::stdout()).unwrap();
+        let mut response = String::new();
+        io::stdin().read_line(&mut response).unwrap();
+        assert_eq!(response.trim().parse::<u64>().unwrap(), size);
+    }
+
+    #[test]
+    fn windows_screen_clip_projects_as_an_image() {
+        sta(|| {
+            struct NoBytes;
+            impl crate::FileContents for NoBytes {
+                fn open(&self, _: usize) -> io::Result<crate::FileReader> {
+                    panic!("clipboard capture should not render file data")
+                }
+            }
+
+            let local = tempfile::tempdir().unwrap();
+            let screen_clip = local
+                .path()
+                .join(r"Packages\MicrosoftWindows.Client.Core_cw5n1h2txyewy\TempState\ScreenClip");
+            std::fs::create_dir_all(&screen_clip).unwrap();
+            let ordinary = local.path().join("image.png");
+            let temporary = screen_clip.join("image.PNG");
+            let other = screen_clip.join("image.jpg");
+            for path in [&ordinary, &temporary, &other] {
+                std::fs::write(path, b"only the local file metadata is read").unwrap();
+            }
+            for (path, aspect, multiple, screenshot) in [
+                (&ordinary, Some(DVASPECT_CONTENT), false, false),
+                (&temporary, None, false, false),
+                (&temporary, Some(DVASPECT_ICON), false, false),
+                (&temporary, Some(DVASPECT_CONTENT), true, false),
+                (&other, Some(DVASPECT_CONTENT), false, false),
+                (&temporary, Some(DVASPECT_CONTENT), false, true),
+            ] {
+                let mut paths = vec![path.canonicalize().unwrap()];
+                if multiple {
+                    paths.push(ordinary.canonicalize().unwrap());
+                }
+                let formats = super::super::formats();
+                let mut fixed = vec![(15, super::super::files::build_hdrop(&paths))];
+                if aspect.is_some() {
+                    fixed.push((formats.png, crate::dnd::preview::asymmetric_png()));
+                }
+                let (object, _) = super::super::vfile::build(
+                    super::super::vfile::Spec {
+                        cloud: None,
+                        descriptors: super::super::files::descriptors(&[]),
+                        fixed,
+                        contents: Arc::new(NoBytes),
+                        cf_descriptor: formats.file_descriptor,
+                        cf_contents: formats.file_contents,
+                    },
+                    false,
+                );
+                let id = crate::content::tests::fixture().inventory().id;
+                let mut captured = inventory(&object, id).unwrap();
+                if let Some(aspect) = aspect {
+                    captured.items[0].representations[1].aspect = aspect.0;
+                }
+                let original = captured.clone();
+                let files = capture_file_paths(&object, &mut captured, Some(local.path())).unwrap();
+                match files {
+                    ClipboardFiles::Real(files) => {
+                        captured = captured.with_roots(files.roots());
+                        assert_eq!(captured.roots.len(), paths.len());
+                    }
+                    ClipboardFiles::Screenshot => {
+                        assert!(captured.roots.is_empty());
+                        let rep = &captured.items[0].representations[0];
+                        assert_eq!(rep.id, RepresentationId(2));
+                        let source = content::find(&original, rep.id).unwrap();
+                        assert!(
+                            read_representation(&object, source)
+                                .unwrap()
+                                .starts_with(&crate::dnd::preview::asymmetric_png())
+                        );
+                    }
+                    ClipboardFiles::NoPaths => panic!("unexpected loss of file paths"),
+                }
+
+                assert_eq!(captured.items[0].file, (!screenshot).then_some(NodeId(1)));
+                assert_eq!(
+                    captured
+                        .wanted(ClipPlatform::Mac)
+                        .any(|rep| rep.standard == Some(StandardFormat::Png)),
+                    screenshot,
+                );
+                assert_eq!(
+                    captured
+                        .wanted(ClipPlatform::Windows)
+                        .any(|rep| rep.format == NativeFormat::WindowsPredefined(15)),
+                    !screenshot,
+                );
+            }
+        });
+    }
     #[test]
     fn real_drop_snapshot_keeps_surviving_hdrop_anchor_after_skipping_link() {
         sta(|| {
@@ -700,6 +906,16 @@ mod tests {
             );
         });
     }
+    #[test]
+    fn reject_malformed_native_bitmaps_before_gdi_allocation() {
+        // Negative heights are valid for raw DIBs only. Native bitmap bytes
+        // have already been normalized by GetDIBits to positive-height BGRX.
+        for (width, height) in [(1i32, -1i32), (0, 1), (1, 0), (i32::MAX, i32::MAX), (2, 1)] {
+            let bytes = [width.to_le_bytes(), height.to_le_bytes(), [0; 4]].concat();
+            assert!(medium::restore(Medium::Bitmap, &bytes).is_err());
+        }
+    }
+
     #[test]
     fn native_memory_stream_bitmap_and_palette_reconstruct_without_translation() {
         sta(|| {

@@ -9,7 +9,7 @@ use oink_protocol::v1::{
     self, RawMap, RawValue, dto, retained,
     schema::{WireDto, WireValue},
 };
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 #[derive(Clone, Debug)]
 pub struct State {
     wire: dto::GroupState,
@@ -46,11 +46,30 @@ impl State {
         .reconcile_device_order(identity.id())
     }
     pub fn verify(state: dto::GroupState, anchor: Anchor) -> v1::Result<Self> {
+        Self::verify_envelope(&state, anchor)?;
+        let roster = Roster::verify(state.roster()?, anchor)?;
+        Self::verify_contents(state, roster)
+    }
+    // Admission authenticates the statement against the incoming roster before
+    // processing any registers. Keep that order and bind both to the same wire.
+    pub(crate) fn verify_admission(
+        state: dto::GroupState,
+        anchor: Anchor,
+        check: impl FnOnce(&Roster) -> v1::Result<()>,
+    ) -> v1::Result<Self> {
+        let roster = Roster::verify(state.roster()?, anchor)?;
+        check(&roster)?;
+        Self::verify_envelope(&state, anchor)?;
+        Self::verify_contents(state, roster)
+    }
+    fn verify_envelope(state: &dto::GroupState, anchor: Anchor) -> v1::Result<()> {
         if state.group()?.0 != anchor.group.0 {
             return Err(v1::ErrorCode::AuthenticationFailed.into());
         }
         state.encode(v1::limits::CONFIG_STATE)?;
-        let roster = Roster::verify(state.roster()?, anchor)?;
+        Ok(())
+    }
+    fn verify_contents(state: dto::GroupState, roster: Roster) -> v1::Result<Self> {
         let mut layout = false;
         for register in state.registers()?.0 {
             retained::verify_register(&register)?;
@@ -129,11 +148,14 @@ impl State {
     }
     pub fn merge(&self, incoming: &dto::GroupState, peer: DeviceId, local: DeviceId) -> v1::Result<Self> {
         let other = Self::verify(incoming.clone(), self.roster.anchor())?;
-        let roster = self.roster.merge(other.roster.wire())?;
+        self.merge_member(&other, peer, local)
+    }
+    pub(crate) fn merge_member(&self, other: &Self, peer: DeviceId, local: DeviceId) -> v1::Result<Self> {
+        let roster = self.roster.merge_verified(&other.roster)?;
         if !roster.contains(peer) || !roster.contains(local) {
             return Err(v1::ErrorCode::AuthenticationFailed.into());
         }
-        self.merge_verified(incoming, other, roster)
+        self.merge_verified(other, roster, Some(local))
     }
     /// An already admitted peer may deliver a signed removal of itself or this
     /// node. Retain that removal before the runtime revokes application authority.
@@ -142,10 +164,17 @@ impl State {
             return Err(v1::ErrorCode::AuthenticationFailed.into());
         }
         let other = Self::verify(incoming.clone(), self.roster.anchor())?;
-        let roster = self.roster.merge(other.roster.wire())?;
-        self.merge_verified(incoming, other, roster)
+        self.merge_update(&other, peer, local)
     }
-    fn merge_verified(&self, incoming: &dto::GroupState, other: Self, roster: Roster) -> v1::Result<Self> {
+    pub(crate) fn merge_update(&self, other: &Self, peer: DeviceId, local: DeviceId) -> v1::Result<Self> {
+        if !self.roster.contains(peer) || !self.roster.contains(local) {
+            return Err(v1::ErrorCode::AuthenticationFailed.into());
+        }
+        let roster = self.roster.merge_verified(&other.roster)?;
+        let writer = roster.contains(local).then_some(local);
+        self.merge_verified(other, roster, writer)
+    }
+    fn merge_verified(&self, other: &Self, roster: Roster, writer: Option<DeviceId>) -> v1::Result<Self> {
         let mut registers = self
             .wire
             .registers()?
@@ -156,17 +185,104 @@ impl State {
         for incoming in other.wire.registers()?.0 {
             let kind = incoming.kind()?;
             let merged = if let Some(current) = registers.get(&kind) {
-                retained::merge_register(current, &incoming)?
+                reconcile_register(current, &incoming, writer)?
             } else {
                 incoming
             };
             registers.insert(kind, merged);
         }
-        let mut raw = retained::merge_extensions(self.wire.raw(), incoming.raw(), &[1, 2, 3])?;
+        let mut raw = self.wire.raw().clone();
+        for (&key, value) in other.wire.raw().range(4..) {
+            if let Some(previous) = raw.get(&key)
+                && compare_encoded(previous, value)?.is_ge()
+            {
+                continue;
+            }
+            raw.insert(key, value.clone());
+        }
         raw.insert(2, RawValue::Array(registers.values().map(WireValue::write).collect()));
         raw.insert(3, roster.wire().write());
-        Self::verify(dto::GroupState::from_raw(raw)?, self.roster.anchor())
+        // The union was fully verified by Roster::merge_verified and is
+        // exactly the value inserted above. All state-level limits still apply.
+        let state = dto::GroupState::from_raw(raw)?;
+        Self::verify_envelope(&state, self.roster.anchor())?;
+        Self::verify_contents(state, roster)
     }
+
+    /// Opaque unversioned group extensions cannot be overwritten at a legacy
+    /// receiver. Leave its own copies alone without changing the signed roster.
+    pub fn legacy_view(&self, peer_maximums: &BTreeMap<u32, dto::Register>) -> v1::Result<Self> {
+        Ok(Self {
+            wire: legacy_wire(&self.wire, peer_maximums)?,
+            roster: self.roster.clone(),
+        })
+    }
+}
+
+pub fn legacy_wire(
+    state: &dto::GroupState,
+    peer_maximums: &BTreeMap<u32, dto::Register>,
+) -> v1::Result<dto::GroupState> {
+    let mut raw: RawMap = state
+        .raw()
+        .range(..=3)
+        .map(|(&key, value)| (key, value.clone()))
+        .collect();
+    if !peer_maximums.is_empty() {
+        let registers = state
+            .registers()?
+            .0
+            .into_iter()
+            .map(|register| {
+                // There is no greater counter after u64::MAX. The old peer can
+                // still admit and use its own saturated fork on this C0.
+                if let Some(peer) = peer_maximums.get(&register.kind()?)
+                    && retained::version_cmp(&register.version()?, &peer.version()?)?.is_eq()
+                {
+                    return Ok(peer.write());
+                }
+                Ok(register.write())
+            })
+            .collect::<v1::Result<Vec<_>>>()?;
+        raw.insert(2, RawValue::Array(registers));
+    }
+    dto::GroupState::from_raw(raw)
+}
+
+fn compare_encoded(a: &RawValue, b: &RawValue) -> v1::Result<Ordering> {
+    Ok(a.encode(v1::limits::CONFIG_STATE)?
+        .cmp(&b.encode(v1::limits::CONFIG_STATE)?))
+}
+
+/// Both registers have already passed complete snapshot verification. A fork
+/// in an otherwise valid register is independent of the peer's membership.
+fn reconcile_register(
+    current: &dto::Register,
+    incoming: &dto::Register,
+    writer: Option<DeviceId>,
+) -> v1::Result<dto::Register> {
+    let version = current.version()?;
+    if current == incoming || !retained::version_cmp(&version, &incoming.version()?)?.is_eq() {
+        return retained::merge_register(current, incoming);
+    }
+    let digest_order = current.digest()?.0.cmp(&incoming.digest()?.0);
+    let order = if digest_order.is_eq() {
+        compare_encoded(&current.write(), &incoming.write())?
+    } else {
+        digest_order
+    };
+    let winner = if order.is_lt() { incoming } else { current };
+    // An authenticated current member can republish the selected value under
+    // its own identity. Legacy peers already accept greater counters. Peers
+    // repairing in parallel publish the same value and use the existing writer
+    // tie-break for their new revisions.
+    if let Some(writer) = writer
+        && !digest_order.is_eq()
+        && version.counter()? < u64::MAX
+    {
+        return retained::edit_register(winner, &winner.version()?, wire::device(writer), |_| Ok(()));
+    }
+    Ok(winner.clone())
 }
 pub fn validate_layout(layout: &dto::LayoutValue) -> v1::Result<()> {
     let mut devices = std::collections::BTreeSet::new();

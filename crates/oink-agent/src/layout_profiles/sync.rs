@@ -1,12 +1,15 @@
 //! Capability-gated full-catalog Low synchronization. Receiving a catalog never
 //! applies a profile, changes visibility, or invokes a platform writer.
 use super::{
-    model::{Catalog, MAX_BYTES},
+    model::{Catalog, MAX_BYTES, Version},
     store,
     types::*,
     wire,
 };
-use crate::node::{Node, lock};
+use crate::{
+    api::GroupKey,
+    node::{Node, lock},
+};
 use oink_network::link::{InboundLow, LinkId, ModuleEvent, ModulePort};
 use oink_protocol::{
     frame::StreamKind,
@@ -124,6 +127,7 @@ impl Node {
                             native: Vec::new(),
                             disabled: Vec::new(),
                             screen_shared: Vec::new(),
+                            corner_blocks: Vec::new(),
                             topology: Default::default(),
                             active_profile_id: String::new(),
                         });
@@ -133,6 +137,7 @@ impl Node {
                     target_members: &join.target_members,
                     current_members: &current_members,
                     live: &live,
+                    projected_origins: &join.projected_origins,
                 };
                 let next = current.merge_group_with_context(&source, &id, self.id().into(), &context)?;
                 if next != current {
@@ -240,6 +245,18 @@ async fn receive(node: Node, mut incoming: InboundLow) {
         incoming.stream.finish();
     }
 }
+// Compare the same group/version pair that a successful receipt records.
+// Only a pending send needs an owned snapshot after releasing profiles.data.
+pub(super) fn catalog_to_send(
+    catalog: Option<&Catalog>,
+    group: Option<oink_foundation::GroupId>,
+    delivered: Option<&(GroupKey, Version)>,
+) -> Option<Catalog> {
+    catalog
+        .filter(|c| Some(c.group.0) == group && delivered.is_none_or(|(g, v)| *g != c.group || v != &c.version))
+        .cloned()
+}
+
 pub(crate) fn start(node: Node, mut port: ModulePort) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut peers = BTreeMap::<oink_foundation::DeviceId, (LinkId, tokio::task::AbortHandle)>::new();
@@ -267,12 +284,10 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> tokio::task::JoinHandle
                                         let _ = tokio::time::timeout(Duration::from_secs(30),send(&node,link,Message::LayoutProfilesJoin(message),group)).await;
                                     }
                                 }
-                                let catalog=lock(&node.inner.profiles.data).catalog.clone();
-                                if let Some(catalog)=catalog && Some(catalog.group.0)==node.group_id() {
+                                let catalog=catalog_to_send(lock(&node.inner.profiles.data).catalog.as_ref(),node.group_id(),delivered.as_ref());
+                                if let Some(catalog)=catalog {
                                     let version=(catalog.group,catalog.version.clone());
-                                    if delivered.as_ref()!=Some(&version) {
-                                        if tokio::time::timeout(Duration::from_secs(30),deliver(&node,link,catalog)).await.unwrap_or(false){delivered=Some(version);backoff=Duration::from_secs(2);}else{tokio::time::sleep(backoff+Duration::from_millis(u64::from(peer.0[0])*3)).await;backoff=(backoff*2).min(Duration::from_secs(60));continue;}
-                                    }
+                                    if tokio::time::timeout(Duration::from_secs(30),deliver(&node,link,catalog)).await.unwrap_or(false){delivered=Some(version);backoff=Duration::from_secs(2);}else{tokio::time::sleep(backoff+Duration::from_millis(u64::from(peer.0[0])*3)).await;backoff=(backoff*2).min(Duration::from_secs(60));continue;}
                                 }
                                 tokio::select!{_=node.inner.profiles.wake.notified()=>{},_=tokio::time::sleep(Duration::from_secs(2))=>{}}
                             }

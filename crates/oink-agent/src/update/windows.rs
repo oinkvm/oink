@@ -129,15 +129,23 @@ pub(super) fn attach(node: &Node) {
                     if health_report_due(health_reported.as_ref(), &transaction, std::time::Instant::now())
                         && let Ok(status) = node.input_status()
                     {
-                        let ready = oink_update::trust::health_ready(status.helper_priority.is_some())
-                            && status.focus_info.is_some();
+                        // Active RDP and disconnected sessions cannot use physical input.
+                        // Prove this backend answers its own endpoint. Keep the two
+                        // readiness flags expected by released services and workers.
+                        let ipc_proof = oink_winsvc::session::current_update_uses_ipc().then(|| {
+                            crate::ipc::Client::connect(node.data_dir())
+                                .and_then(|client| client.hello_with_timeout(Duration::from_millis(500)))
+                                .is_ok_and(|info| info == crate::ipc::ServiceInfo::current())
+                        });
+                        let (input_ready, routing_ready) =
+                            health_flags(status.helper_priority.is_some(), status.focus_info.is_some(), ipc_proof);
                         let reply = oink_winsvc::update::request(Request::Health {
                             transaction: transaction.clone(),
                             build,
-                            input_ready: oink_update::trust::health_ready(status.helper_priority.is_some()),
-                            routing_ready: status.focus_info.is_some(),
+                            input_ready,
+                            routing_ready,
                         });
-                        if ready && matches!(reply, Ok(Reply::Registered)) {
+                        if input_ready && routing_ready && matches!(reply, Ok(Reply::Registered)) {
                             health_reported = Some((transaction, std::time::Instant::now()));
                         }
                     }
@@ -205,6 +213,11 @@ pub(crate) fn startup_gate() -> Result<(), Error> {
     }
 }
 
+fn health_flags(input_ready: bool, routing_ready: bool, ipc_proof: Option<bool>) -> (bool, bool) {
+    let (input_ready, routing_ready) = ipc_proof.map_or((input_ready, routing_ready), |ready| (ready, ready));
+    (oink_update::trust::health_ready(input_ready), routing_ready)
+}
+
 // Released workers require every session proof to be at most three seconds
 // old. Refresh once a second until commit, so one slow session cannot expire
 // another session's successful proof. The old 50 ms preparation poll generated
@@ -225,6 +238,23 @@ fn polling_delay(health_mode: bool, prepared: bool, phase: Phase) -> Duration {
 #[cfg(test)]
 mod health_poll_tests {
     use super::*;
+    #[test]
+    fn active_rdp_and_disconnected_sessions_require_a_matching_backend_hello() {
+        let ready = oink_update::trust::health_ready(true);
+        assert_eq!(health_flags(false, false, Some(true)), (ready, true));
+        assert_eq!(health_flags(true, true, Some(false)), (false, false));
+        assert_eq!(health_flags(false, false, Some(false)), (false, false));
+    }
+
+    #[test]
+    fn local_session_still_requires_both_interactive_signals() {
+        let ready = oink_update::trust::health_ready(true);
+        assert_eq!(health_flags(false, false, None), (false, false));
+        assert_eq!(health_flags(false, true, None), (false, true));
+        assert_eq!(health_flags(true, false, None), (ready, false));
+        assert_eq!(health_flags(true, true, None), (ready, true));
+    }
+
     #[test]
     fn a_delayed_second_session_does_not_expire_the_first_sessions_proof() {
         let now = std::time::Instant::now();

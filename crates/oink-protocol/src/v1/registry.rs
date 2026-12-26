@@ -76,9 +76,13 @@ pub const BASELINE: &[&str] = &[
     "oink.clipboard/1",
     "oink.low/1",
 ];
+/// Optional behavior on the existing C0 messages. Absence uses the shipped
+/// roster-only request and leaves legacy opaque group extensions alone.
+pub const REGISTER_FORK_REPAIR: &str = "oink.config.fork-repair/1";
 pub const CAPABILITIES: &[&str] = &[
     "oink.core/1",
     "oink.group/1",
+    REGISTER_FORK_REPAIR,
     "oink.input/1",
     "oink.clipboard/1",
     "oink.low/1",
@@ -130,6 +134,7 @@ pub const CAPABILITIES: &[&str] = &[
     "oink.cloud-file-links/1",
     "oink.input.lock-remote-windows/1",
     "oink.auto-unlock.sync/1",
+    "oink.sync-lock/1",
 ];
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stream {

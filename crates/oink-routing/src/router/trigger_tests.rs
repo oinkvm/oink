@@ -2,9 +2,9 @@
 use super::*;
 use crate::display_layout::TopologyLayout;
 use oink_display::layout::{Layout, OwnerLayoutPreferences, ScreenPlacement, SizeSource, SpeedMode};
-const A: DeviceId = DeviceId([1; 32]);
-const B: DeviceId = DeviceId([2; 32]);
-const SOURCE: DeviceId = DeviceId([3; 32]);
+pub(super) const A: DeviceId = DeviceId([1; 32]);
+pub(super) const B: DeviceId = DeviceId([2; 32]);
+pub(super) const SOURCE: DeviceId = DeviceId([3; 32]);
 fn placement(device: DeviceId, rect: Rect) -> ScreenPlacement {
     ScreenPlacement {
         id: oink_display::layout::ScreenId::new(device, "screen"),
@@ -20,7 +20,7 @@ fn placement(device: DeviceId, rect: Rect) -> ScreenPlacement {
         screen_visibility_known: false,
     }
 }
-fn owners(mode: SpeedMode) -> std::collections::BTreeMap<DeviceId, OwnerLayoutPreferences> {
+pub(super) fn owners(mode: SpeedMode) -> std::collections::BTreeMap<DeviceId, OwnerLayoutPreferences> {
     [(A, 2.), (B, 3.)]
         .into_iter()
         .map(|(id, device_gain)| {
@@ -35,7 +35,7 @@ fn owners(mode: SpeedMode) -> std::collections::BTreeMap<DeviceId, OwnerLayoutPr
         })
         .collect()
 }
-fn setup(reverse: bool, gap: bool, mode: SpeedMode) -> (Router, Layout) {
+pub(super) fn setup(reverse: bool, gap: bool, mode: SpeedMode) -> (Router, Layout) {
     let mut l = Layout {
         screens: vec![
             placement(A, Rect::new(0., 0., 200., 200.)),
@@ -128,6 +128,23 @@ fn zones_cross_both_directions_with_local_or_remote_input_and_scaling() {
             );
             near(p.y, if reverse { 1000. } else { 0. });
         }
+    }
+}
+#[test]
+fn crossing_resistance_delays_a_zone_but_keeps_its_landing_point() {
+    for gap in [false, true] {
+        let (mut r, mut l) = setup(false, gap, SpeedMode::Physical);
+        l.settings.crossing_resistance = oink_display::layout::CrossingResistance::Medium;
+        r.set_layout(Arc::new(TopologyLayout::from_layout(&l, &owners(SpeedMode::Physical))));
+        let mut pushes = 0;
+        while r.focus().holder == A {
+            pushes += 1;
+            assert!(pushes < 200, "gap={gap}");
+            r.remote_motion(SOURCE, 0.2 / 686., 0., pushes * 10_000);
+            assert!(pushes > 1 || !r.pointer_in_gap(), "gap={gap}");
+        }
+        assert!(pushes > 5, "gap={gap}: {pushes}");
+        near(landing(&mut r).y, 0.);
     }
 }
 #[test]
@@ -493,6 +510,7 @@ fn mouse_local_receiver_hides_in_gap_and_reveals_without_stealing_the_travelling
     use oink_foundation::input::InputMode;
     for reveal in [false, true] {
         let (mut r, l) = setup(false, true, SpeedMode::Physical);
+        r.reclaim_focus(None); // A shared pointer driven by the remote mouse.
         let mut settings = r.config().settings.clone();
         settings.mouse_mode = InputMode::Local;
         r.set_settings(settings);
@@ -844,6 +862,24 @@ fn with_remote_gains(r: &mut Router, layout: &Layout, a: f64, b: f64) {
         );
     }
     r.layout = Arc::new(TopologyLayout::from_layout(layout, &preferences));
+}
+
+#[test]
+fn interior_motion_matches_the_full_gap_path_with_travel_disabled() {
+    for gap in [false, true] {
+        let (mut r, _) = setup(false, gap, SpeedMode::Physical);
+        let mut cursor = Point::new(500., 500.);
+        r.set_cursor(cursor);
+        r.drain_outputs();
+        for now in 1..=1000 {
+            cursor.x += 0.25;
+            assert_eq!(r.local_motion(0.25, 0., Some(cursor), now), Disposition::Pass);
+            assert_eq!(r.local_pointer(), Some(cursor));
+            assert!(!r.pointer_in_gap());
+            assert_eq!(r.focus().holder, A);
+        }
+        assert!(!r.drain_outputs().iter().any(|o| matches!(o, Output::Inject(_))));
+    }
 }
 
 #[test]

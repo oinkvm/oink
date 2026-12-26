@@ -138,3 +138,8 @@ it('explains untrusted maintenance storage as installer repair rather than a run
   expect(detail).toContain('Oink');
   expect(detail).not.toBe(backendFailureDetail('oink_update_in_progress'));
 });
+
+it('uses the startup repair instructions for unsafe storage',()=>{
+  setLanguage("zh-Hans");
+  expect(backendFailureDetail('oink_update_storage_unsafe')).toContain('配对和设置');
+});

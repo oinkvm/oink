@@ -11,6 +11,10 @@
 
 static atomic_flag busy = ATOMIC_FLAG_INIT;
 static _Atomic int active = 0;
+// Name of the exception that is ending the process, read by the SIGABRT handler.
+// Not thread-local: the first use of a thread-local allocates.
+static char uncaught[37];
+void oink_report_uncaught(const char *name) { strlcpy(uncaught,name,sizeof(uncaught)); }
 static int capsule_fd = -1;
 static unsigned char template[128];
 static const int signals[] = { SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP };
@@ -25,6 +29,7 @@ static void fault(int signal) {
             for (int i=0;i<128;i++) record[i]=template[i];
             record[17]=(signal==SIGILL || signal==SIGTRAP)?2:1;
             put32(record+20,(uint32_t)signal);
+            if (signal==SIGABRT) for (int i=0;i<36;i++) record[84+i]=(unsigned char)uncaught[i];
             struct timespec now;
             if (clock_gettime(CLOCK_REALTIME,&now)==0) {
                 put64(record+32,(uint64_t)now.tv_sec);

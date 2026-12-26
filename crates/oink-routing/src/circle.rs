@@ -18,6 +18,8 @@
 //!   未满时路程已超过 `2π × max_radius`。
 //!
 //! 「画得够快」只看角速度（运动方向的转动速度），与屏幕尺寸、指针速度设置无关。
+//!
+//! 设置为「总是」时不识别圈，由 [`CircleDetector::any_motion`] 在移动满一步时触发；停止规则相同。
 
 use std::collections::VecDeque;
 use std::f64::consts::{PI, TAU};
@@ -193,28 +195,42 @@ impl CircleDetector {
         self.engaged
     }
 
-    /// 一次位移（视平面 plane，屏幕坐标方向：x 向右、y 向下）。返回是否处于触发状态。
-    pub fn motion(&mut self, dx: f64, dy: f64, now: u64) -> bool {
+    /// 记下一次位移。未触发且累计满一个重采样步长时返回累计路程；触发后只刷新最近一次位移的时间。
+    fn advance(&mut self, dx: f64, dy: f64, now: u64) -> Option<f64> {
         if !(dx.is_finite() && dy.is_finite()) {
-            return self.engaged;
+            return None;
         }
         if self.last_motion.is_some_and(|t| now > t + self.gap_us()) {
             self.clear(RunEnd::Pause);
         }
         if dx == 0.0 && dy == 0.0 {
-            return self.engaged;
+            return None;
         }
         self.last_motion = Some(now);
         // 显示已锁存：速度、方向、形状与重采样步长都不再参与保持判定。
         if self.engaged {
-            return true;
+            return None;
         }
         self.acc.0 += dx;
         self.acc.1 += dy;
         let len = self.acc.0.hypot(self.acc.1);
-        if len < self.p.step.max(1e-6 / 686.0) {
-            return self.engaged;
+        (len >= self.p.step.max(1e-6 / 686.0)).then_some(len)
+    }
+
+    /// 「总是」档的一次位移：不识别圈，移动满一个重采样步长就触发，停顿后按同一规则结束。
+    /// 步长门槛滤掉静止时传感器偶尔跳一格的位移，否则指针会在没人动时闪一下。
+    pub fn any_motion(&mut self, dx: f64, dy: f64, now: u64) -> bool {
+        if self.advance(dx, dy, now).is_some() {
+            self.engaged = true;
         }
+        self.engaged
+    }
+
+    /// 一次位移（视平面 plane，屏幕坐标方向：x 向右、y 向下）。返回是否处于触发状态。
+    pub fn motion(&mut self, dx: f64, dy: f64, now: u64) -> bool {
+        let Some(len) = self.advance(dx, dy, now) else {
+            return self.engaged;
+        };
         let heading = self.acc.1.atan2(self.acc.0);
         self.acc = (0.0, 0.0);
         let Some(prev) = self.last_heading.replace(heading) else {
@@ -438,6 +454,38 @@ mod tests {
         assert!(!d.tick(last + 121_000));
         assert_eq!(d.turns(), 0.0);
         assert_eq!(d.deadline(), None);
+    }
+
+    #[test]
+    fn any_motion_engages_on_an_ordinary_move_and_ends_after_the_same_pause() {
+        let mut d = CircleDetector::default();
+        // 慢速直线，每步 0.1/686：累计满 0.8/686 才触发，不需要转弯。
+        let mut engaged_at = None;
+        for i in 1..=20u64 {
+            if d.any_motion(0.1 / 686.0, 0.0, i * 8_000) && engaged_at.is_none() {
+                engaged_at = Some(i);
+            }
+        }
+        assert!(matches!(engaged_at, Some(8 | 9)), "{engaged_at:?}");
+        assert_eq!(d.turns(), 0.0);
+        assert_eq!(d.deadline(), Some(160_000 + 120_001));
+        assert!(d.tick(280_000));
+        assert!(!d.tick(280_001));
+        assert_eq!(d.last_end(), Some(RunEnd::Pause));
+        // 静止后没有待检查的时间：不留定时器。
+        assert_eq!(d.deadline(), None);
+        assert!(d.any_motion(1.0 / 686.0, 0.0, 400_000));
+    }
+
+    #[test]
+    fn any_motion_ignores_a_resting_sensor() {
+        let mut d = CircleDetector::default();
+        for i in 1..=50u64 {
+            assert!(!d.any_motion(0.2 / 686.0, 0.0, i * 200_000));
+            assert_eq!(d.deadline(), None);
+        }
+        assert!(!d.any_motion(0.0, 0.0, 10_100_000));
+        assert!(!d.any_motion(f64::NAN, 1.0, 10_100_000));
     }
 
     #[test]

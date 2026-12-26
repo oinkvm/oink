@@ -19,6 +19,7 @@ mod privacy;
 mod protocol_violations;
 #[cfg(all(test, debug_assertions))]
 mod size_only_tests;
+mod storage;
 mod store;
 #[cfg(all(test, debug_assertions))]
 mod tests;
@@ -26,6 +27,7 @@ mod trace;
 mod volume;
 mod wire_values;
 pub use privacy::{Anonymizer, Event, Origin, SafeInput, StateKind};
+pub use storage::RecorderIssue;
 pub use store::{BundleInfo, ClockSample, DiscardCounts, Reason, RecorderStatus, Snapshot};
 pub(crate) use trace::{DiagnosticsLayer, bundle_only_target};
 
@@ -143,6 +145,8 @@ struct Inner {
     queue: arc_swap::ArcSwap<ArrayQueue<Row>>,
     enabled: AtomicBool,
     configured_enabled: AtomicBool,
+    // A failed open or ring write cannot safely resume without a new store.
+    unavailable: std::sync::OnceLock<RecorderIssue>,
     suspended: AtomicBool,
     stopped: AtomicBool,
     dropped: AtomicU64,
@@ -268,7 +272,13 @@ impl Recorder {
         #[cfg(all(test, debug_assertions))] register_process_trace: bool,
     ) -> anyhow::Result<Self> {
         let anon = Anonymizer::for_membership(me, group);
-        let mut store = store::Store::open_with_clock(dir, anon.device(me), enabled, clock.clone())?;
+        let mut store = store::Store::new(dir, anon.device(me), enabled, clock.clone());
+        let failure = store.initialize().err();
+        let available = failure.is_none();
+        if !available {
+            // Do not advertise or consume an interrupted recovery on a failed open.
+            store.previous_instance = None;
+        }
         let recovery_source = store.clone();
         // Every live segment needs its producer's identity, even if this peer
         // never invokes the local export API. Keep the recovery source unchanged
@@ -294,7 +304,8 @@ impl Recorder {
                 press_sequence: AtomicU64::new(0),
                 press_generation: AtomicU64::new(0),
                 queue: arc_swap::ArcSwap::from_pointee(ArrayQueue::new(QUEUE)),
-                enabled: AtomicBool::new(enabled),
+                enabled: AtomicBool::new(enabled && available),
+                unavailable: std::sync::OnceLock::new(),
                 configured_enabled: AtomicBool::new(enabled),
                 suspended: AtomicBool::new(suspended),
                 stopped: AtomicBool::new(false),
@@ -308,7 +319,7 @@ impl Recorder {
                 worker_notified: AtomicBool::new(false),
                 collection: collection.map(std::sync::OnceLock::from).unwrap_or_default(),
                 recovery_wake: tokio::sync::Notify::new(),
-                recovering: AtomicBool::new(true),
+                recovering: AtomicBool::new(available),
                 status_changed: tokio::sync::watch::channel((0, 0)).0,
                 recovery_failed: Mutex::new(None),
                 recovery_completion: (Mutex::new(()), Condvar::new()),
@@ -322,6 +333,10 @@ impl Recorder {
                 anon: arc_swap::ArcSwap::from_pointee(anon),
             }),
         };
+        if let Some(error) = failure {
+            this.fail_storage(&error);
+            return Ok(this);
+        }
         let weak = Arc::downgrade(&this.inner);
         let worker = std::thread::Builder::new()
             .name("oink-diagnostics".into())
@@ -347,6 +362,21 @@ impl Recorder {
         this.keyboard_snapshot();
         Ok(this)
     }
+    fn fail_storage(&self, error: &anyhow::Error) {
+        self.inner.enabled.store(false, Ordering::SeqCst);
+        self.inner.unavailable.get_or_init(|| RecorderIssue::report(error));
+        self.inner.errors.fetch_add(1, Ordering::Relaxed);
+        self.inner.queue.store(Arc::new(ArrayQueue::new(QUEUE)));
+        self.notify_status();
+    }
+
+    pub(crate) fn ensure_available(&self) -> anyhow::Result<()> {
+        if let Some(issue) = self.inner.unavailable.get() {
+            anyhow::bail!(issue.clone());
+        }
+        Ok(())
+    }
+
     fn recover(&self, source: store::Store) {
         let result = (|| -> anyhow::Result<()> {
             let snapshot = source.recover(
@@ -358,6 +388,7 @@ impl Recorder {
                 },
                 |class| lock(&self.inner.store).record_discard(class),
             )?;
+            self.ensure_available()?;
             if self.inner.enabled.load(Ordering::Acquire) && snapshot.previous_instance.is_some() {
                 if let Some(context) = self.inner.collection.get() {
                     context
@@ -377,8 +408,13 @@ impl Recorder {
         if let Err(error) = result
             && !source.cancelled.load(Ordering::Acquire)
         {
-            self.inner.errors.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!("diagnostic recovery failed");
+            if error.is::<RecorderIssue>() {
+                let _store = lock(&self.inner.store);
+                self.fail_storage(&error);
+            } else {
+                self.inner.errors.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!("diagnostic recovery failed");
+            }
             *lock(&self.inner.recovery_failed) = Some(format!("{error:#}"));
         }
         let _completion = lock(&self.inner.recovery_completion.0);
@@ -387,6 +423,7 @@ impl Recorder {
         self.inner.recovery_completion.1.notify_all();
     }
     pub(crate) fn ensure_recovered(&self) -> anyhow::Result<()> {
+        self.ensure_available()?;
         anyhow::ensure!(
             !self.inner.recovering.load(Ordering::Acquire),
             "diagnostics recovering; retry saving after recovery completes (diagnostics status)"
@@ -414,6 +451,7 @@ impl Recorder {
     // to retry after startup. Wait before taking the single-flight save lock:
     // recovery itself uses it for the crash archive.
     fn wait_automatic_recovery(&self) -> anyhow::Result<()> {
+        self.ensure_available()?;
         let cancelled = lock(&self.inner.store).cancelled.clone();
         let mut completion = lock(&self.inner.recovery_completion.0);
         while self.inner.recovering.load(Ordering::Acquire) {
@@ -517,14 +555,16 @@ impl Recorder {
         *lock(&self.inner.recovery_failed) = None;
         s.previous_instance = None;
         self.inner.queue.store(Arc::new(ArrayQueue::new(QUEUE)));
-        s.set_enabled(false)?;
-        s.device = anon.device(me);
-        s.snapshot = environment;
-        s.write_domain()?;
+        if self.inner.unavailable.get().is_none()
+            && let Err(error) = s.change_domain(anon.device(me), environment, was_enabled)
+        {
+            self.fail_storage(&error);
+        }
         self.inner.anon.store(Arc::new(anon));
-        s.set_enabled(was_enabled)?;
         *lock(&self.inner.group) = group;
-        self.inner.enabled.store(was_enabled, Ordering::SeqCst);
+        self.inner
+            .enabled
+            .store(was_enabled && self.inner.unavailable.get().is_none(), Ordering::SeqCst);
         self.keyboard_snapshot();
         Ok(())
     }
@@ -546,14 +586,12 @@ impl Recorder {
         // Recovery continues: pause preserves the incident, disable erases it.
         let pending = self.inner.queue.swap(Arc::new(ArrayQueue::new(QUEUE)));
         let rows = (0..QUEUE).filter_map(|_| pending.pop()).collect::<Vec<_>>();
-        if !rows.is_empty()
-            && let Err(error) = store.append(rows, self.inner.dropped.load(Ordering::Relaxed))
-        {
-            self.inner.errors.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(%error, "diagnostic suspension flush failed");
+        if !rows.is_empty() && self.inner.unavailable.get().is_none() {
+            let _ = self.append(&mut store, rows);
         }
     }
     pub fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        self.ensure_available()?;
         let was_configured = self.inner.configured_enabled.swap(enabled, Ordering::AcqRel);
         let was_enabled = self.inner.enabled.load(Ordering::Acquire);
         if enabled && was_enabled {
@@ -567,12 +605,15 @@ impl Recorder {
         *lock(&self.inner.recovery_failed) = None;
         s.previous_instance = None;
         self.inner.queue.store(Arc::new(ArrayQueue::new(QUEUE)));
+        self.ensure_available()?;
         let applied = s.set_enabled(enabled);
+        let had_issue = s.control_issue.is_some();
+        s.control_issue = applied.as_ref().err().map(RecorderIssue::report);
         if applied.is_ok() {
             self.inner.enabled.store(enabled, Ordering::SeqCst);
         }
         drop(s);
-        if applied.is_err() || was_configured != enabled || was_enabled != enabled {
+        if had_issue || applied.is_err() || was_configured != enabled || was_enabled != enabled {
             self.notify_status();
         }
         if applied.is_ok() {
@@ -783,14 +824,23 @@ impl Recorder {
         lock(&self.inner.store).saved.subscribe()
     }
     pub fn folder(&self) -> anyhow::Result<String> {
-        lock(&self.inner.store).folder()
+        let store = lock(&self.inner.store);
+        self.ensure_available()?;
+        if let Some(issue) = &store.control_issue {
+            anyhow::bail!(issue.clone());
+        }
+        store.folder()
     }
     #[cfg(all(test, debug_assertions))]
     pub fn list(&self) -> anyhow::Result<Vec<BundleInfo>> {
+        self.ensure_available()?;
         lock(&self.inner.store).list()
     }
     pub fn status(&self) -> RecorderStatus {
         let mut s = lock(&self.inner.store).status();
+        if let Some(issue) = self.inner.unavailable.get() {
+            s.unavailable = Some(Box::new(issue.clone()));
+        }
         s.configured_enabled = self.inner.configured_enabled.load(Ordering::Acquire);
         s.suspended = self.inner.suspended.load(Ordering::Acquire);
         s.enabled =
@@ -816,12 +866,18 @@ impl Recorder {
             if !self.inner.suspended.load(Ordering::Acquire) || !self.inner.queue.load().is_empty() {
                 let _ = self.drain(&mut s);
             }
-            if incomplete && s.previous_instance.is_some() {
+            if self.inner.unavailable.get().is_some() {
+                return;
+            }
+            let result = if incomplete && s.previous_instance.is_some() {
                 // Preserve an unfinished earlier crash across a normal stop during
                 // recovery. Original recover-* directories remain durable too.
-                let _ = s.preserve_recovery_marker();
+                s.preserve_recovery_marker()
             } else {
-                let _ = s.clean_shutdown();
+                s.clean_shutdown()
+            };
+            if let Err(error) = result {
+                self.fail_storage(&error);
             }
         }
     }
@@ -844,7 +900,20 @@ impl Recorder {
                 },
             });
         }
+        self.append(s, rows)
+    }
+    fn append(&self, s: &mut store::Store, rows: Vec<Row>) -> anyhow::Result<()> {
+        self.ensure_available()?;
         s.append(rows, self.inner.dropped.load(Ordering::Relaxed))
+            .inspect_err(|error| {
+                if error.is::<RecorderIssue>() {
+                    s.cancelled.store(true, Ordering::Release);
+                    self.inner.recovery_wake.notify_one();
+                    self.fail_storage(error);
+                } else {
+                    self.inner.errors.fetch_add(1, Ordering::Relaxed);
+                }
+            })
     }
 }
 fn worker(weak: Weak<Inner>) {
@@ -871,11 +940,9 @@ fn worker(weak: Weak<Inner>) {
         let r = Recorder { inner };
         if r.inner.enabled.load(Ordering::Acquire) {
             let mut s = lock(&r.inner.store);
-            if r.inner.enabled.load(Ordering::Acquire)
-                && !r.inner.queue.load().is_empty()
-                && r.drain(&mut s).and_then(|_| s.prune()).is_err()
-            {
-                r.inner.errors.fetch_add(1, Ordering::Relaxed);
+            if r.inner.enabled.load(Ordering::Acquire) && !r.inner.queue.load().is_empty() {
+                // Insertion prunes the ring and reports storage errors.
+                let _ = r.drain(&mut s);
             }
             // Recorder bytes/counters are aggregated here, never by a UI poll or
             // a global state timer. Control transitions notify independently.
@@ -926,6 +993,7 @@ fn runtime_environment(node: &crate::node::Node, anon: &Anonymizer) -> Snapshot 
                 settings.routing.return_pointer_on_display_sleep,
             ),
             ("cursor_trail".into(), settings.routing.cursor_trail),
+            ("cursor_trail_always".into(), settings.routing.cursor_trail_always),
         ]
         .into(),
         routing_numbers: [
@@ -943,6 +1011,10 @@ fn runtime_environment(node: &crate::node::Node, anon: &Anonymizer) -> Snapshot 
             (
                 "edge_resistance_corner_fraction",
                 settings.routing.edge_resistance_corner_fraction,
+            ),
+            (
+                "crossing_resistance_distance",
+                node.layout().0.settings.crossing_resistance.distance(),
             ),
         ]
         .into_iter()

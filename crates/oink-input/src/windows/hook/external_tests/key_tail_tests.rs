@@ -6,6 +6,8 @@ use oink_routing::{
     input::InputMsg,
 };
 
+mod receiver_tests;
+
 const ME: DeviceId = DeviceId([1; 32]);
 const PEER: DeviceId = DeviceId([2; 32]);
 const L: KeyCode = KeyCode::keyboard(0x0f);
@@ -76,6 +78,10 @@ fn router(action: &str) -> Router {
 
 fn mouse_lock_escape_router() -> Router {
     let mut r = router("lock_focus");
+    // A newly connected device's mouse stays local until the device joins. Take
+    // the pointer home once, then give it back, so this mouse drives the peer.
+    r.return_pointer_home();
+    focus_remote(&mut r, 9);
     let mut settings = r.config().settings.clone();
     settings.keyboard_mode = oink_foundation::input::InputMode::Local;
     r.set_settings(settings);
@@ -184,13 +190,16 @@ fn local_key_up_after_remote_hotkey_ends_press_before_first_returned_down() {
                 // chord, including a release which needs deferred dispatch.
                 f.forward.store(false, Ordering::Relaxed);
                 if reentrant != 0 {
-                    // The nested UP must pass without borrowing the router;
+                    // Matched injected UPs retain the swallowed disposition;
                     // its observed edge still has to end the original press.
                     with_state(|s| s.execute(Transition::Local(None), Via::InHook));
                     if reentrant == 1 {
                         STATE.with(|slot| {
                             let _borrow = slot.borrow_mut();
-                            assert_eq!(deliver(0x4c, 0x26, false, injected, false), LRESULT(0));
+                            assert_eq!(
+                                deliver(0x4c, 0x26, false, injected, false),
+                                LRESULT(isize::from(injected))
+                            );
                         });
                     } else {
                         crate::capture_loop::install(Box::new(ReentrantOwner(injected)), Arc::new(|| {}));
@@ -262,7 +271,7 @@ impl crate::capture_loop::CaptureLoop for ReentrantOwner {
         panic!("fixture handler owns input")
     }
     fn poll(&mut self, _: Instant) -> Option<Instant> {
-        assert_eq!(deliver(0x4c, 0x26, false, self.0, false), LRESULT(0));
+        assert_eq!(deliver(0x4c, 0x26, false, self.0, false), LRESULT(isize::from(self.0)));
         None
     }
     fn stopped(&self) -> bool {
@@ -424,8 +433,8 @@ fn modifier_trace_distinguishes_filtered_and_deferred_releases_without_changing_
     let _reset = Reset;
     deliver(0x5b, 0x5b, true, false, true);
     assert!(with_state(|s| s.keys.contains_key(&KeyCode::LEFT_GUI.0)).unwrap());
-    // External-local UP is observed, but must not release the physical hold.
-    deliver(0x5b, 0x5b, true, true, false);
+    // An unmatched right Win UP cannot retire left Win.
+    deliver(0x5c, 0x5c, true, true, false);
     assert!(with_state(|s| s.keys.contains_key(&KeyCode::LEFT_GUI.0)).unwrap());
     // A real UP while the owner is borrowed is deferred, not lost.
     STATE.with(|state| {
@@ -583,7 +592,7 @@ fn boundary_reconcile_excludes_swallow_external_and_downstream_rejection() {
         })
     });
     deliver(0x5b, 0x5b, true, false, true);
-    // External-local UP affects system state but is not a physical release.
+    // A queued replacement must already exclude async reconciliation.
     // It must invalidate even when the native state is borrowed.
     with_state(|_| {
         deliver(0x5b, 0x5b, true, true, false);
@@ -687,6 +696,23 @@ fn boundary_reconcile_treats_neutral_synthetic_modifier_as_both_sides() {
     assert_eq!(modifier_reconcile::with_sample_for_test(0x61, Some(0)), 0);
 }
 
+fn win_edges(out: &[Output]) -> Vec<bool> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Send {
+                to: PEER,
+                msg:
+                    Packet::Input(InputMsg::Key {
+                        code: KeyCode::LEFT_GUI,
+                        pressed,
+                    }),
+                ..
+            } => Some(*pressed),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+}
+
 #[test]
 fn passed_win_missing_up_before_crossing_uses_boundary_state_without_releasing_a_real_hold() {
     // A local Win DOWN can reach us while an IME consumes the rest of its
@@ -732,22 +758,6 @@ fn passed_win_missing_up_before_crossing_uses_boundary_state_without_releasing_a
         r.lock().unwrap().drain_outputs();
         focus_remote(&mut r.lock().unwrap(), 8);
         let out = r.lock().unwrap().drain_outputs();
-        let win_edges = |out: &[Output]| {
-            out.iter()
-                .filter_map(|o| match o {
-                    Output::Send {
-                        to: PEER,
-                        msg:
-                            Packet::Input(InputMsg::Key {
-                                code: KeyCode::LEFT_GUI,
-                                pressed,
-                            }),
-                        ..
-                    } => Some(*pressed),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
         let retained = system_down != Some(0);
         assert_eq!(win_edges(&out), if retained { vec![true] } else { vec![] });
         assert_eq!(physical_keys().contains(&KeyCode::LEFT_GUI), retained);
@@ -799,7 +809,6 @@ fn local_release_fixture() -> (Fixture, Arc<Mutex<Router>>) {
     // press. The observed failure involved an external UP, not an async sample.
     r.set_modifier_release_probe(Arc::new(|mask| modifier_reconcile::with_sample_for_test(mask, None)));
     let r = Arc::new(Mutex::new(r));
-    crate::capture_loop::install(Box::new(LocalReleaseOwner(r.clone())), Arc::new(|| {}));
     let owner = r.clone();
     with_state(|s| {
         s.mode = CaptureMode::Local;
@@ -808,58 +817,261 @@ fn local_release_fixture() -> (Fixture, Arc<Mutex<Router>>) {
     (fixture, r)
 }
 
-struct LocalReleaseOwner(Arc<Mutex<Router>>);
-impl crate::capture_loop::CaptureLoop for LocalReleaseOwner {
-    fn forward_injected_input(&self) -> bool {
-        false
-    }
-    fn set_wake(&mut self, _: crate::capture_loop::Wake) {}
-    fn event(&mut self, _: &CapturedEvent) -> Disposition {
-        panic!("fixture handler owns input")
-    }
-    fn poll(&mut self, _: Instant) -> Option<Instant> {
-        None
-    }
-    fn stopped(&self) -> bool {
-        false
-    }
-    fn release_local_key(&mut self, event: &CapturedEvent) -> bool {
-        self.0.lock().unwrap().release_local_passed_key(event, 1)
+// B-30 supersedes the old "never release remote or crossed" expectation.
+// The preference admits DOWNs. A matching UP always closes that same press.
+#[test]
+fn replacement_up_releases_remote_and_crossed_presses_once_with_either_policy() {
+    for forward in [false, true] {
+        for crossed in [false, true] {
+            for (vk, scan, ext, code) in [
+                (0x5b, 0x5b, true, KeyCode::LEFT_GUI),
+                (0x5c, 0x5c, true, KeyCode::RIGHT_GUI),
+                (0xa2, 0x1d, false, KeyCode::LEFT_CTRL),
+                (0xa3, 0x1d, true, KeyCode::RIGHT_CTRL),
+            ] {
+                let f = Fixture::new();
+                f.forward.store(forward, Ordering::Relaxed);
+                let mut router = router("unused");
+                if crossed {
+                    router.return_pointer_home();
+                }
+                let r = Arc::new(Mutex::new(router));
+                let owner = r.clone();
+                with_state(|s| s.handler = Arc::new(move |e| owner.lock().unwrap().on_local_event(e, 1)));
+                let disposition = LRESULT(isize::from(!crossed));
+                assert_eq!(deliver(vk, scan, ext, false, true), disposition);
+                if crossed {
+                    focus_remote(&mut r.lock().unwrap(), 20);
+                }
+                let edges = |out: &[Output]| {
+                    out.iter()
+                        .filter_map(|o| match o {
+                            Output::Send {
+                                to: PEER,
+                                msg: Packet::Input(InputMsg::Key { code: key, pressed }),
+                                ..
+                            } if *key == code => Some(*pressed),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(edges(&r.lock().unwrap().drain_outputs()), [true]);
+                assert_eq!(deliver(vk, scan, ext, true, false), disposition);
+                assert!(!physical_keys().contains(&code));
+                assert_eq!(with_state(|s| s.keys.contains_key(&code.0)), Some(false));
+                assert!(r.lock().unwrap().heartbeat_messages(PEER).iter().all(|m| !matches!(m,
+                    Packet::Input(InputMsg::HeldSync { keys, .. }) if keys.contains(&code)
+                )));
+                assert_eq!(deliver(vk, scan, ext, false, false), LRESULT(1));
+                let out = r.lock().unwrap().drain_outputs();
+                assert_eq!(edges(&out), [false]);
+                assert!(!out.iter().any(|o| matches!(o, Output::Inject(_))));
+            }
+        }
     }
 }
 
 #[test]
-fn replacement_up_never_releases_remote_or_crossed_physical_presses() {
-    for crossed in [false, true] {
-        let _f = Fixture::new();
-        let mut r = router("unused");
-        if crossed {
-            r.return_pointer_home();
+fn replacement_up_pairs_sides_excludes_own_tags_and_defers_a_swallowed_press() {
+    for forward in [false, true] {
+        let f = Fixture::new();
+        f.forward.store(forward, Ordering::Relaxed);
+        assert_eq!(deliver(0xa3, 0x1d, true, true, false), LRESULT(0));
+        assert!(f.events.lock().unwrap().is_empty());
+        deliver(0xa2, 0x1d, false, false, true);
+        deliver(0xa3, 0x1d, true, false, true);
+        for tag in [INJECT_TAG, TRANSITION_TAG] {
+            let info = KBDLLHOOKSTRUCT {
+                vkCode: 0xa3,
+                scanCode: 0x1d,
+                flags: KBDLLHOOKSTRUCT_FLAGS(LLKHF_EXTENDED.0 | LLKHF_INJECTED.0 | 0x80),
+                dwExtraInfo: tag,
+                ..Default::default()
+            };
+            assert_eq!(
+                keyboard_proc_with_next(
+                    0,
+                    WPARAM(WM_SYSKEYUP as usize),
+                    LPARAM((&info as *const KBDLLHOOKSTRUCT) as isize),
+                    || LRESULT(0)
+                ),
+                LRESULT(0)
+            );
         }
-        let r = Arc::new(Mutex::new(r));
-        crate::capture_loop::install(Box::new(LocalReleaseOwner(r.clone())), Arc::new(|| {}));
-        let owner = r.clone();
-        with_state(|s| s.handler = Arc::new(move |e| owner.lock().unwrap().on_local_event(e, 1)));
-        assert_eq!(deliver(0x5b, 0x5b, true, false, true), LRESULT(isize::from(!crossed)));
-        if crossed {
-            focus_remote(&mut r.lock().unwrap(), 20);
-        }
-        r.lock().unwrap().drain_outputs();
-        deliver(0x5b, 0x5b, true, true, false);
-        assert!(r.lock().unwrap().drain_outputs().is_empty());
-        assert_eq!(with_state(|s| s.keys.contains_key(&KeyCode::LEFT_GUI.0)), Some(true));
-        assert!(physical_keys().contains(&KeyCode::LEFT_GUI));
-        deliver(0x5b, 0x5b, true, false, false);
-        assert!(r.lock().unwrap().drain_outputs().iter().any(|o| matches!(
-            o,
-            Output::Send {
-                msg: Packet::Input(InputMsg::Key {
-                    code: KeyCode::LEFT_GUI,
-                    pressed: false
-                }),
-                ..
+        assert_eq!(physical_keys().len(), 2);
+        STATE.with(|slot| {
+            let _borrow = slot.borrow_mut();
+            // Missing E0 on a sided VK must still select right Ctrl.
+            assert_eq!(deliver(0xa3, 0x1d, false, true, false), LRESULT(1));
+            assert_eq!(deliver(0xa3, 0x1d, true, false, false), LRESULT(1));
+        });
+        assert_eq!(f.events.lock().unwrap().len(), 2);
+        key_releases::drain();
+        assert_eq!(physical_keys(), [KeyCode::LEFT_CTRL]);
+        assert_eq!(deliver(0xa2, 0x1d, false, true, false), LRESULT(1));
+        assert!(physical_keys().is_empty());
+        let events = f.events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[2].event,
+            InputEvent::Key {
+                code: KeyCode::RIGHT_CTRL,
+                pressed: false
             }
-        )));
+        );
+        assert_eq!(
+            events[3].event,
+            InputEvent::Key {
+                code: KeyCode::LEFT_CTRL,
+                pressed: false
+            }
+        );
+    }
+}
+
+#[test]
+fn passed_ctrl_replacement_does_not_lift_another_sources_injected_ctrl() {
+    struct OtherSource;
+    impl crate::capture_loop::CaptureLoop for OtherSource {
+        fn set_wake(&mut self, _: crate::capture_loop::Wake) {}
+        fn event(&mut self, _: &CapturedEvent) -> Disposition {
+            unreachable!()
+        }
+        fn poll(&mut self, _: Instant) -> Option<Instant> {
+            crate::capture_loop::observe_injected_key(KeyCode::LEFT_CTRL, true);
+            assert_eq!(deliver(0xa2, 0x1d, false, true, false), LRESULT(1));
+            assert_eq!(deliver(0xa3, 0x1d, true, true, false), LRESULT(0));
+            None
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+    }
+    let (_f, r) = local_release_fixture();
+    assert_eq!(deliver(0xa2, 0x1d, false, false, true), LRESULT(0));
+    assert_eq!(deliver(0xa3, 0x1d, true, false, true), LRESULT(0));
+    crate::capture_loop::install(Box::new(OtherSource), Arc::new(|| {}));
+    crate::capture_loop::poll(Instant::now());
+    key_releases::drain();
+    assert!(crate::capture_loop::injected_key_held(KeyCode::LEFT_CTRL));
+    assert!(physical_keys().is_empty());
+    assert!(r.lock().unwrap().keyboard_pointer_modifiers().is_empty());
+    assert!(
+        !r.lock()
+            .unwrap()
+            .drain_outputs()
+            .iter()
+            .any(|o| matches!(o, Output::Inject(_)))
+    );
+}
+
+#[test]
+fn lower_integrity_syskey_up_closes_only_the_matching_side_and_external_chord() {
+    let f = Fixture::new();
+    assert_eq!(deliver(0x11, 0x1d, true, true, true), LRESULT(0));
+    f.forward.store(true, Ordering::Relaxed);
+    assert_eq!(deliver(0xa3, 0x1d, true, false, true), LRESULT(1));
+    let info = KBDLLHOOKSTRUCT {
+        vkCode: 0xa3,
+        scanCode: 0x1d,
+        flags: KBDLLHOOKSTRUCT_FLAGS(LLKHF_EXTENDED.0 | LLKHF_LOWER_IL_INJECTED.0 | 0x80),
+        ..Default::default()
+    };
+    // A local-only external DOWN and a remote hardware DOWN coexist.
+    assert_eq!(
+        keyboard_proc_with_next(
+            0,
+            WPARAM(WM_SYSKEYUP as usize),
+            LPARAM((&info as *const KBDLLHOOKSTRUCT) as isize),
+            || LRESULT(0)
+        ),
+        LRESULT(0)
+    );
+    assert!(physical_keys().is_empty());
+    assert_eq!(f.events.lock().unwrap().len(), 2);
+    assert_eq!(deliver(0x41, 0x1e, false, true, true), LRESULT(1));
+    assert_eq!(deliver(0x41, 0x1e, false, true, false), LRESULT(1));
+}
+
+#[test]
+fn late_physical_up_cannot_close_a_new_forwarded_down() {
+    let f = Fixture::new();
+    deliver(0x5b, 0x5b, true, false, true);
+    deliver(0x5b, 0x5b, true, true, false);
+    f.forward.store(true, Ordering::Relaxed);
+    deliver(0x5b, 0x5b, true, true, true);
+    assert_eq!(deliver(0x5b, 0x5b, true, false, false), LRESULT(1));
+    assert_eq!(f.events.lock().unwrap().len(), 3);
+    assert_eq!(deliver(0x5b, 0x5b, true, true, false), LRESULT(1));
+    assert_eq!(f.events.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn local_remap_releases_only_the_injected_output_with_either_policy() {
+    use oink_foundation::input::InjectEvent;
+    use oink_foundation::input_transform::{InputTransform, KeyMapping, KeyPreset, KeyboardMapping};
+    for forward in [false, true] {
+        let (f, r) = local_release_fixture();
+        f.forward.store(forward, Ordering::Relaxed);
+        let mut transform = InputTransform::initial("windows");
+        transform.windows.keyboard = KeyboardMapping {
+            preset: KeyPreset::Custom,
+            table: vec![KeyMapping {
+                from: KeyCode::LEFT_GUI,
+                to: KeyCode::LEFT_CTRL,
+            }],
+            ..Default::default()
+        };
+        r.lock().unwrap().set_local_input_transform(transform);
+        r.lock().unwrap().drain_outputs();
+        assert_eq!(deliver(0x5b, 0x5b, true, false, true), LRESULT(1));
+        assert_eq!(deliver(0x5b, 0x5b, true, true, false), LRESULT(1));
+        assert_eq!(deliver(0x5b, 0x5b, true, false, false), LRESULT(1));
+        let keys: Vec<_> = r
+            .lock()
+            .unwrap()
+            .drain_outputs()
+            .into_iter()
+            .filter_map(|o| match o {
+                Output::Inject(InjectEvent::Key { code, pressed }) => Some((code, pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, [(KeyCode::LEFT_CTRL, true), (KeyCode::LEFT_CTRL, false)]);
+        assert!(physical_keys().is_empty());
+    }
+}
+
+#[test]
+fn downstream_reentry_cannot_retire_a_new_physical_press() {
+    for forward in [false, true] {
+        let (f, r) = local_release_fixture();
+        f.forward.store(forward, Ordering::Relaxed);
+        deliver(0x5b, 0x5b, true, false, true);
+        let info = KBDLLHOOKSTRUCT {
+            vkCode: 0x5b,
+            scanCode: 0x5b,
+            flags: KBDLLHOOKSTRUCT_FLAGS(LLKHF_EXTENDED.0 | LLKHF_INJECTED.0 | 0x80),
+            ..Default::default()
+        };
+        assert_eq!(
+            keyboard_proc_with_next(
+                0,
+                WPARAM(WM_KEYUP as usize),
+                LPARAM((&info as *const KBDLLHOOKSTRUCT) as isize),
+                || {
+                    assert_eq!(deliver(0x5b, 0x5b, true, false, false), LRESULT(0));
+                    assert_eq!(deliver(0x5b, 0x5b, true, false, true), LRESULT(0));
+                    LRESULT(0)
+                }
+            ),
+            LRESULT(0)
+        );
+        assert_eq!(physical_keys(), [KeyCode::LEFT_GUI]);
+        focus_remote(&mut r.lock().unwrap(), 20);
+        assert_eq!(win_edges(&r.lock().unwrap().drain_outputs()), [true]);
+        assert_eq!(deliver(0x5b, 0x5b, true, false, false), LRESULT(0));
+        assert_eq!(win_edges(&r.lock().unwrap().drain_outputs()), [false]);
     }
 }
 
@@ -872,7 +1084,7 @@ fn local_replacement_release_waits_for_borrowed_state_and_preserves_a_later_pres
         assert_eq!(deliver(0x5b, 0x5b, true, true, false), LRESULT(0));
     });
     // The safe turn closes the old identity before the next physical DOWN.
-    local_releases::drain();
+    key_releases::drain();
     assert!(!physical_keys().contains(&KeyCode::LEFT_GUI));
     assert_eq!(with_state(|s| s.keys.contains_key(&KeyCode::LEFT_GUI.0)), Some(false));
     deliver(0x5b, 0x5b, true, false, true);
@@ -894,59 +1106,45 @@ fn local_replacement_release_waits_for_borrowed_state_and_preserves_a_later_pres
 
 #[test]
 fn local_replacement_release_rejected_downstream_cannot_close_the_press() {
-    let (_fixture, r) = local_release_fixture();
-    deliver(0x5b, 0x5b, true, false, true);
-    let info = KBDLLHOOKSTRUCT {
-        vkCode: 0x5b,
-        scanCode: 0x5b,
-        flags: KBDLLHOOKSTRUCT_FLAGS(LLKHF_EXTENDED.0 | LLKHF_INJECTED.0 | 0x80),
-        ..Default::default()
-    };
-    assert_eq!(
-        keyboard_proc_with_next(
-            0,
-            WPARAM(WM_KEYUP as usize),
-            LPARAM((&info as *const KBDLLHOOKSTRUCT) as isize),
-            || LRESULT(1)
-        ),
-        LRESULT(1)
-    );
-    local_releases::drain();
-    assert!(physical_keys().contains(&KeyCode::LEFT_GUI));
-    focus_remote(&mut r.lock().unwrap(), 20);
-    assert!(r.lock().unwrap().drain_outputs().iter().any(|o| matches!(
-        o,
-        Output::Send {
-            msg: Packet::Input(InputMsg::Key {
-                code: KeyCode::LEFT_GUI,
-                pressed: true
-            }),
-            ..
-        }
-    )));
+    for forward in [false, true] {
+        let (fixture, r) = local_release_fixture();
+        fixture.forward.store(forward, Ordering::Relaxed);
+        deliver(0x5b, 0x5b, true, false, true);
+        let info = KBDLLHOOKSTRUCT {
+            vkCode: 0x5b,
+            scanCode: 0x5b,
+            flags: KBDLLHOOKSTRUCT_FLAGS(LLKHF_EXTENDED.0 | LLKHF_INJECTED.0 | 0x80),
+            ..Default::default()
+        };
+        assert_eq!(
+            keyboard_proc_with_next(
+                0,
+                WPARAM(WM_KEYUP as usize),
+                LPARAM((&info as *const KBDLLHOOKSTRUCT) as isize),
+                || LRESULT(1)
+            ),
+            LRESULT(1)
+        );
+        key_releases::drain();
+        assert!(physical_keys().contains(&KeyCode::LEFT_GUI));
+        focus_remote(&mut r.lock().unwrap(), 20);
+        assert!(r.lock().unwrap().drain_outputs().iter().any(|o| matches!(
+            o,
+            Output::Send {
+                msg: Packet::Input(InputMsg::Key {
+                    code: KeyCode::LEFT_GUI,
+                    pressed: true
+                }),
+                ..
+            }
+        )));
+    }
 }
 
 #[test]
 fn forwarded_replacement_up_closes_the_local_native_physical_snapshot() {
-    let (_fixture, r) = local_release_fixture();
-    // Keep this owner's router callback but select normal external routing.
-    struct ForwardOwner;
-    impl crate::capture_loop::CaptureLoop for ForwardOwner {
-        fn set_wake(&mut self, _: crate::capture_loop::Wake) {}
-        fn event(&mut self, _: &CapturedEvent) -> Disposition {
-            unreachable!()
-        }
-        fn poll(&mut self, _: Instant) -> Option<Instant> {
-            None
-        }
-        fn stopped(&self) -> bool {
-            false
-        }
-        fn forward_injected_input(&self) -> bool {
-            true
-        }
-    }
-    crate::capture_loop::install(Box::new(ForwardOwner), Arc::new(|| {}));
+    let (fixture, r) = local_release_fixture();
+    fixture.forward.store(true, Ordering::Relaxed);
     assert_eq!(deliver(0x5b, 0x5b, true, false, true), LRESULT(0));
     assert_eq!(deliver(0x5b, 0x5b, true, true, false), LRESULT(0));
     assert!(!physical_keys().contains(&KeyCode::LEFT_GUI));
@@ -961,4 +1159,69 @@ fn forwarded_replacement_up_closes_the_local_native_physical_snapshot() {
             ..
         }
     )));
+}
+
+#[test]
+fn num_lock_passes_both_edges_while_remote_and_keypad_releases_the_original_vk() {
+    let _fixture = Fixture::new();
+    let r = Arc::new(Mutex::new(router("unused")));
+    let owner = r.clone();
+    with_state(|s| {
+        s.handler = Arc::new(move |event| owner.lock().unwrap().on_local_event(event, 1));
+    });
+    for (down, up, usage) in [(0x26, 0x68, 0x52), (0x68, 0x26, 0x60)] {
+        assert_eq!(deliver(down, 0x48, false, false, true), LRESULT(1));
+        assert_eq!(deliver(0x90, 0x45, true, false, true), LRESULT(0));
+        assert_eq!(deliver(0x90, 0x45, true, false, false), LRESULT(0));
+        assert_eq!(deliver(up, 0x48, false, false, true), LRESULT(1));
+        assert_eq!(deliver(up, 0x48, false, false, false), LRESULT(1));
+        assert!(physical_keys().is_empty());
+        let sent: Vec<_> = r
+            .lock()
+            .unwrap()
+            .drain_outputs()
+            .into_iter()
+            .filter_map(|o| match o {
+                Output::Send {
+                    to: PEER,
+                    msg: Packet::Input(input),
+                    ..
+                } => Some(input),
+                _ => None,
+            })
+            .collect();
+        let code = KeyCode::keyboard(usage);
+        assert_eq!(
+            sent,
+            [
+                InputMsg::Key { code, pressed: true },
+                InputMsg::KeyRepeat { code, n: 1 },
+                InputMsg::Key { code, pressed: false },
+            ]
+        );
+    }
+}
+
+#[test]
+fn external_keypad_vk_change_does_not_pin_the_forwarding_policy() {
+    let fixture = Fixture::new();
+    // An external End from the keypad starts locally. Its release as
+    // VK_NUMPAD1 must end that chord so the next key follows the new policy.
+    assert_eq!(deliver(0x23, 0x4f, false, true, true), LRESULT(0));
+    fixture.forward.store(true, Ordering::Relaxed);
+    assert_eq!(deliver(0x61, 0x4f, false, true, false), LRESULT(0));
+    for pressed in [true, false] {
+        assert_eq!(deliver(0x90, 0x45, false, true, pressed), LRESULT(1));
+    }
+    let events = fixture.events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    for (event, pressed) in events.iter().zip([true, false]) {
+        assert_eq!(
+            event.event,
+            InputEvent::Key {
+                code: KeyCode::keyboard(0x53),
+                pressed
+            }
+        );
+    }
 }

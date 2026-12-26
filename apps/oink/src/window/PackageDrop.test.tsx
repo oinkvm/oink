@@ -40,7 +40,7 @@ it('filters single package names for the receiving platform during drag-over and
   expect(packageDragAllowed(['/Oink.msi'],'mac')).toBe(false);
   expect(packageDragAllowed(['/Oink.dmg'],'win')).toBe(false);
 });
-it.each(['zh-Hans','en','ja','ko'] as const)('shows platform-specific copy in %s',language=>{
+it.each(['zh-Hans','zh-Hant','en','ja','ko','pt-BR'] as const)('shows platform-specific copy in %s',language=>{
   setLanguage(language);const view=render(<PackageDropArea platform="mac"/>);
   expect(screen.getByRole('region').textContent).toContain('.dmg');
   view.rerender(<PackageDropArea platform="win"/>);

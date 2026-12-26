@@ -53,6 +53,7 @@ fn reconnect_claim_survives_stale_layout_republication_on_another_member() {
         restarted.set_cursor(Point::new(500., 300.));
         attach(resident.driver.adapter.router_mut(), &mut observer);
 
+        resident.driver.adapter.return_pointer_home();
         // While the third member is offline, the two resident members share a pointer.
         let old_scope = FocusScope {
             members: vec![
@@ -79,7 +80,7 @@ fn reconnect_claim_survives_stale_layout_republication_on_another_member() {
         resident.driver.adapter.router_mut().drain_outputs();
 
         // The restarted member reaches one resident first and learns the historical
-        // claim. Its first local motion then legitimately selects its own cursor.
+        // claim. Only an explicit recall after the movement can select its cursor.
         attach(resident.driver.adapter.router_mut(), &mut restarted);
         let mut historical = old_claim;
         if let ControlMsg::FocusState { session, .. } = &mut historical {
@@ -97,6 +98,9 @@ fn reconnect_claim_survives_stale_layout_republication_on_another_member() {
             },
             2,
         );
+        assert_eq!(restarted.focus_claim(), (100, observer_id));
+        assert!(restarted.fresh_join_pending());
+        restarted.return_pointer_home();
         assert_eq!(restarted.focus_claim(), (101, peer()));
         deliver(&mut restarted, resident.driver.adapter.router_mut());
         assert_eq!(resident.driver.adapter.router().focus().holder, peer());

@@ -1,5 +1,5 @@
-//! Endpoint publication belongs to the listener's lifetime. Retry only this
-//! idempotent document, retaining the same native address and authentication token.
+//! Windows backend publication is required for startup. UI and non-Windows
+//! listeners can keep their original address and token while republishing.
 use std::{
     io,
     sync::{Mutex, mpsc},
@@ -13,6 +13,16 @@ pub(super) struct Publication {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 impl Publication {
+    // The Windows launcher observes the backend process exit. A live,
+    // unreachable listener cannot report a failed handoff to it.
+    #[cfg(any(windows, test))]
+    pub(super) fn required(publish: impl FnOnce() -> io::Result<()>) -> io::Result<Self> {
+        publish()?;
+        Ok(Self {
+            cancel: None,
+            worker: Mutex::new(None),
+        })
+    }
     pub(super) fn start(mut publish: impl FnMut() -> io::Result<()> + Send + 'static) -> io::Result<Self> {
         match publish() {
             Ok(()) => Ok(Self {
@@ -86,6 +96,18 @@ mod tests {
         },
         time::Duration,
     };
+
+    #[test]
+    fn required_publication_reports_the_original_failure_once() {
+        let mut calls = 0;
+        let error = Publication::required(|| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn shutdown_drains_in_flight_write_before_endpoint_removal() {

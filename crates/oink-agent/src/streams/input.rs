@@ -785,6 +785,7 @@ impl StreamModule for InputStreams {
         if let Ok((displays, transform, os)) = project() {
             self.input.send(InputCommand::PeerFacts {
                 boot,
+                paused: facts.pause().ok().flatten().is_some_and(|p| p.paused() == Ok(true)),
                 os,
                 displays,
                 transform,
@@ -1090,6 +1091,7 @@ mod os_tests {
                     unit: oink_routing::input::ScrollAmount::Reference,
                     phase: oink_foundation::input::ScrollPhase::Began,
                     wheel_steps: None,
+                    inverted: None,
                 }),
             );
             let outputs = input.drain_outputs();

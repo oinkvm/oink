@@ -51,7 +51,7 @@ use crate::{EventHandler, InputError};
 
 /// 推迟到回调之外执行的操作。
 const PENDING_APPLY_MODE: u8 = 1;
-/// Remote 模式下有移动事件：核对隐藏的光标是否还在冻结的位置（只检测、记日志）。
+/// 独立截获模式下的远程移动：核对隐藏的光标是否还在冻结的位置（只检测、记日志）。
 const PENDING_FREEZE_CHECK: u8 = 2;
 /// tap 刚被重新启用：核对按键与按钮的物理状态。
 const PENDING_RECONCILE: u8 = 4;
@@ -1038,7 +1038,7 @@ impl FreezeWatch {
 /// Remote 模式：核对隐藏的光标是否还在冻结的位置。**只检测、记日志，不改变行为**（不重新解耦、不放回）：
 /// 冻结点为什么会漂还没查清，事后纠正会掩盖原因。每次发现光标离开了
 /// 上一次核对时的位置就记一条警告（限频），带冻结点、上一次与这一次的位置、模式、我们记录的关联状态与
-/// 冻结了多久。在截获线程上调用。
+/// 冻结了多久。由观察线程调用；独立工具在截获线程的回调外调用。
 fn check_frozen(s: &Shared, watch: &mut FreezeWatch) {
     let _g = s.cursor_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut hidden = s.hidden.lock().unwrap_or_else(|e| e.into_inner());
@@ -1088,6 +1088,7 @@ fn run(
         run_owned(s, ready, owner);
         return;
     }
+    // Standalone capture has neither a loop owner nor an observation worker.
     if !s.capture_permitted() {
         let _ = ready.send(Err(InputError::NotStarted));
         return;
@@ -1136,41 +1137,9 @@ fn run(
         crate::button_diagnostics::Layer::SessionTap,
         CGEvent::tap_is_enabled(&port),
     );
-    let pacing = if let Some(owner) = owner {
-        match super::loop_timer::Timer::new(rl.clone()) {
-            Ok(timer) => {
-                crate::capture_loop::install(owner, timer.wake());
-                Some(timer)
-            }
-            Err(error) => {
-                CGEvent::tap_enable(&port, false);
-                CFMachPort::invalidate(&port);
-                s.port.store(std::ptr::null_mut(), Ordering::Release);
-                s.run_loop.store(std::ptr::null_mut(), Ordering::Release);
-                let _ = ready.send(Err(error));
-                return;
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(timer) = &pacing {
-        CONTACTS.with(|slot| {
-            let capture = super::contacts::Capture::start(&s.remote, timer.wake());
-            tracing::info!(
-                available = capture.is_some(),
-                "built-in contact capture; unavailable uses recognized gestures"
-            );
-            *slot.borrow_mut() = capture;
-        });
-    }
     let _ = ready.send(Ok(()));
     tracing::debug!("事件 tap 已启动");
 
-    if let Some(observations) = &s.observations {
-        observations.set_port(Some(port.clone()));
-    }
-    let mut observed = observations::Reader::default();
     let mut last_health = Instant::now();
     let mut last_diagnostics = Instant::now();
     let mut session_state = super::session::snapshot();
@@ -1184,40 +1153,11 @@ fn run(
         if !s.capture_permitted() {
             break;
         }
-        if let Some(timer) = &pacing {
-            timer.begin_turn();
-            observed.poll(s);
-            drain_contacts(s);
-            let (due, stopped) = crate::capture_loop::poll(Instant::now());
-            {
-                let _guard = s.cursor_lock.lock().unwrap_or_else(|e| e.into_inner());
-                cursor::source_disabled(!stopped && s.capture_permitted() && crate::capture_loop::mouse_disabled());
-            }
-            if stopped {
-                break;
-            }
-            let contact_due = CONTACTS.with(|slot| slot.borrow().as_ref().and_then(super::contacts::Capture::deadline));
-            timer.arm(match (due, contact_due) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            });
-        }
         let held = PRESSED.with(|p| !p.borrow().is_empty());
-        let timeout = if pacing.is_some() {
-            1e20
-        } else if held {
-            HELD_CHECK_SECS
-        } else {
-            0.25
-        };
+        let timeout = if held { HELD_CHECK_SECS } else { 0.25 };
         CFRunLoop::run_in_mode(default, timeout, false);
-        if pacing.is_some() {
-            continue;
-        }
-        if pacing.is_none() {
-            release_lost_ups(s, &mut lost_ups);
-        }
-        if pacing.is_none() && last_visibility.elapsed() >= Duration::from_millis(250) {
+        release_lost_ups(s, &mut lost_ups);
+        if last_visibility.elapsed() >= Duration::from_millis(250) {
             last_visibility = Instant::now();
             let current_session = super::session::snapshot();
             let session_changed = current_session != session_state;
@@ -1256,8 +1196,7 @@ fn run(
             apply_owner_move(s);
         }
         // 冻结的光标：有移动事件时（限频）核对，没有事件时（被控的 Mac）也每 0.25 s 核对一次（只记日志）。
-        if pacing.is_none()
-            && s.remote.load(Ordering::Acquire)
+        if s.remote.load(Ordering::Acquire)
             && (pending & PENDING_FREEZE_CHECK != 0 || last_freeze_check.elapsed() >= Duration::from_millis(250))
         {
             last_freeze_check = Instant::now();
@@ -1278,7 +1217,7 @@ fn run(
         if s.keyboard_remote.load(Ordering::Acquire) && (pending & PENDING_CAPS_GUARD != 0 || s.caps_guard.active()) {
             s.caps_guard.enforce();
         }
-        if pacing.is_none() && last_health.elapsed() >= Duration::from_secs(5) {
+        if last_health.elapsed() >= Duration::from_secs(5) {
             last_health = Instant::now();
             super::physical_motion::report();
             super::keyboard_diagnostics::report(
@@ -1318,16 +1257,6 @@ fn run(
         }
     }
 
-    if let Some(observations) = &s.observations {
-        s.stop.store(true, Ordering::Release);
-        observations.wake();
-        observations.set_port(None);
-    }
-    if pacing.is_some() {
-        CONTACTS.with(|slot| slot.borrow_mut().take());
-        crate::capture_loop::clear();
-    }
-    drop(pacing);
     super::idle_pulse::remove(&rl);
     if let Some(observer) = hid_observer {
         button_evidence::remove(&rl, observer);
@@ -2195,7 +2124,10 @@ unsafe extern "C-unwind" fn callback(
         e.cursor = None;
     }
 
-    if remote && is_motion(ty) {
+    // Only the standalone loop consumes this flag. In run_owned the observer
+    // checks every 250 ms independently. A pending flag would stop the run
+    // loop on each callback until the observer next drained it.
+    if s.observations.is_none() && remote && is_motion(ty) {
         // 解耦后光标应冻结不动。事件位置不能说明这一点（它按位移累加、会卡住，见 `crate::warp_delta`）：
         // 限频安排截获线程读取光标位置核对（回调里不能调用 WindowServer）。
         let now = now_event_ns();
@@ -2230,6 +2162,7 @@ unsafe extern "C-unwind" fn callback(
                             ScrollPhase::Cancelled
                         },
                         wheel_steps: None,
+                        inverted: None,
                     },
                 },
             );
@@ -2237,12 +2170,14 @@ unsafe extern "C-unwind" fn callback(
     }
     if remote && is_motion(ty) {
         let raw = CapturedEvent {
-            physical: CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUnixProcessID) == 0,
+            physical,
             event: InputEvent::RawPointerDelta {
                 dx: CGEvent::double_value_field(Some(ev), CGEventField::EventUnacceleratedPointerMovementX),
                 dy: CGEvent::double_value_field(Some(ev), CGEventField::EventUnacceleratedPointerMovementY),
             },
-            source: pointer_source(ev),
+            // Both reports describe the same CGEvent. Preserve raw motion even
+            // when translation failed and there is no source to reuse.
+            source: t.event.as_ref().map_or_else(|| pointer_source(ev), |e| e.source),
             time_us: now_us(),
             cursor: None,
         };
@@ -2638,8 +2573,10 @@ fn drain_contacts(s: &Shared) {
 }
 
 fn pointer_source(ev: &CGEvent) -> SourceKind {
+    #[cfg(all(test, debug_assertions))]
+    tests::SOURCE_LOOKUPS.with(|count| count.set(count.get() + 1));
     match device::sender_id(ev) {
-        Some(id) => match device::describe(id).kind {
+        Some(id) => match device::source_kind(id) {
             SourceKind::Keyboard => SourceKind::Unknown,
             k => k,
         },
@@ -2826,6 +2763,10 @@ fn translate(ty: CGEventType, ev: &CGEvent) -> Translated {
                     unit,
                     phase,
                     wheel_steps,
+                    // Quartz 137 is the scroll inversion bit (AppKit
+                    // isDirectionInvertedFromDevice on 26.6.2 and 27.2.1).
+                    // Keep the v1 deltas intact for older peers and Windows.
+                    inverted: (continuous && phase != ScrollPhase::None).then(|| int(CGEventField(137)) != 0),
                 },
                 source,
                 cursor,
@@ -3308,6 +3249,63 @@ mod tests {
         }
     }
 
+    fn capture_unposted_motion(shared: &Shared, ty: CGEventType) {
+        let event = CGEvent::new(None).unwrap();
+        CGEvent::set_type(Some(&event), ty);
+        // SAFETY: the isolated context and unposted event outlive this synchronous
+        // callback. No native tap is installed and the proxy is unused.
+        let result = unsafe {
+            callback(
+                std::ptr::null_mut(),
+                ty,
+                CFRetained::as_ptr(&event),
+                (shared as *const Shared).cast_mut().cast(),
+            )
+        };
+        assert!(result.is_null());
+    }
+
+    #[test]
+    fn only_standalone_motion_requests_a_freeze_check() {
+        let mut owned = fake_shared(Arc::new(|_| Disposition::Swallow));
+        owned.observations = Some(observations::State::new());
+        let standalone = fake_shared(Arc::new(|_| Disposition::Swallow));
+        capture_unposted_motion(&standalone, CGEventType::MouseMoved);
+        assert_eq!(standalone.pending.load(Ordering::Acquire), PENDING_FREEZE_CHECK);
+
+        capture_unposted_motion(&owned, CGEventType::MouseMoved);
+        assert_eq!(owned.pending.load(Ordering::Acquire), 0);
+        assert_eq!(owned.freeze_check_ns.load(Ordering::Acquire), 0);
+    }
+
+    thread_local! {
+        pub(super) static SOURCE_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn remote_raw_and_translated_motion_share_one_source_lookup() {
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let seen = reports.clone();
+        let mut shared = fake_shared(Arc::new(move |event| {
+            let raw = matches!(event.event, InputEvent::RawPointerDelta { .. });
+            seen.lock().unwrap().push((raw, event.source, event.physical));
+            Disposition::Swallow
+        }));
+        shared.observations = Some(observations::State::new());
+        for ty in [CGEventType::MouseMoved, CGEventType::LeftMouseDragged] {
+            SOURCE_LOOKUPS.set(0);
+            capture_unposted_motion(&shared, ty);
+            assert_eq!(SOURCE_LOOKUPS.get(), 1);
+            let mut reports = reports.lock().unwrap();
+            let (_, source, physical) = reports[0];
+            assert_eq!(
+                reports.as_slice(),
+                &[(true, source, physical), (false, source, physical)]
+            );
+            reports.clear();
+        }
+    }
+
     #[test]
     fn idle_pulses_bypass_business_handler_and_preserve_captured_modifier_ledger() {
         let shared = fake_shared(Arc::new(|_| panic!("idle pulse entered remote routing")));
@@ -3612,6 +3610,7 @@ mod tests {
                         unit: ScrollUnit::Pixel,
                         phase: ScrollPhase::None,
                         wheel_steps: None,
+                        inverted: None,
                     }
                 } else {
                     InputEvent::Scroll {
@@ -3620,7 +3619,32 @@ mod tests {
                         unit: ScrollUnit::Line,
                         phase: ScrollPhase::None,
                         wheel_steps: Some(Point::new(-2., 1.)),
+                        inverted: None,
                     }
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn phased_pixel_capture_keeps_cg_deltas_and_explicit_direction() {
+        for bit in [false, true] {
+            let ev =
+                CGEvent::new_scroll_wheel_event2(None, objc2_core_graphics::CGScrollEventUnit::Pixel, 2, 7, -13, 0)
+                    .unwrap();
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::ScrollWheelEventIsContinuous, 1);
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::ScrollWheelEventScrollPhase, 1);
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField(137), i64::from(bit));
+            let captured = translate(CGEventType::ScrollWheel, &ev).event.unwrap();
+            assert_eq!(
+                captured.event,
+                InputEvent::Scroll {
+                    dx: -13.,
+                    dy: 7.,
+                    unit: ScrollUnit::Pixel,
+                    phase: ScrollPhase::Began,
+                    wheel_steps: None,
+                    inverted: Some(bit),
                 }
             );
         }
@@ -3655,7 +3679,8 @@ mod tests {
                 dy: 4.5,
                 unit: ScrollUnit::Line,
                 phase: ScrollPhase::None,
-                wheel_steps: Some(steps)
+                wheel_steps: Some(steps),
+                inverted: None,
             }
         );
         // Public AppKit accessor supplies the direction applied to the raw data.

@@ -137,6 +137,17 @@ fn key(r: &mut Router, code: KeyCode, now: u64) {
         now,
     );
 }
+// Router emits the action. The agent dispatches ReturnPointerHome on the
+// input owner. A modifier alone must never make this test pass.
+fn dispatch_recall(r: &mut Router, previous: DeviceId) {
+    assert_eq!(r.holder, previous);
+    let recalls = r.out.iter().filter(
+        |output| matches!(output, Output::Status(StatusEvent::Hotkey { action }) if action == "return_pointer_home"),
+    );
+    assert_eq!(recalls.count(), 1);
+    r.return_pointer_home();
+}
+
 #[test]
 fn clip_keeps_emergency_and_recall_hotkeys_available() {
     let mut r = target(false);
@@ -166,6 +177,7 @@ fn clip_keeps_emergency_and_recall_hotkeys_available() {
     {
         key(&mut source, code, i as u64 + 1);
     }
+    dispatch_recall(&mut source, A);
     assert_eq!(source.holder, B);
 }
 
@@ -210,7 +222,8 @@ fn clip_target_accepts_source_recall_and_long_escape() {
     a.peers.get_mut(&B).unwrap().focus_ready = true;
     b.peers.get_mut(&A).unwrap().focus_ready = true;
     b.reclaim_focus(None);
-    a.become_source(b.epoch, B);
+    a.input_message(B, b.input_opening(true)[2].clone(), 0);
+    assert!(a.fresh_join_pending());
     b.set_system_cursor_clip(Some(clip()));
     b.drain_outputs();
     a.drain_outputs();
@@ -224,6 +237,8 @@ fn clip_target_accepts_source_recall_and_long_escape() {
     {
         key(&mut a, code, i as u64 + 1);
     }
+    dispatch_recall(&mut a, B);
+    assert!(!a.fresh_join_pending());
     for output in a.drain_outputs() {
         if let Output::Send { to: B, msg, .. } = output {
             b.input_message(A, msg, 10);

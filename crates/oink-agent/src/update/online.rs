@@ -4,7 +4,7 @@
 //! staging (Developer ID + notarization) and install path as a dropped one.
 use super::*;
 use oink_update::{
-    catalog::{self, Check, Expected, Kind, OsVersion, Outcome, Plan, Platform, Release, Selection},
+    catalog::{self, Expected, Kind, OsVersion, Outcome, Plan, Platform, Release, Selection},
     feed::{Channel, Severity, Trust, Watermark},
     fetch,
 };
@@ -22,6 +22,7 @@ pub(super) struct Online {
     release: Option<Release>,
     /// Each check or download runs in a generation; a superseded result is dropped.
     pub(super) generation: u64,
+    pub(super) automatic_check: bool,
     abort: Option<Arc<AtomicBool>>,
     /// Next automatic check. `None` while the feed is not configured.
     due: Option<Instant>,
@@ -157,6 +158,7 @@ impl Controller {
         }
         self.online.due = Some(at + if success { AFTER_SUCCESS } else { AFTER_FAILURE });
         self.publish_schedule();
+        self.wake_scheduler();
         true
     }
     /// `None` joins a download that is already running or finished.
@@ -251,6 +253,8 @@ impl Controller {
     pub(super) fn supersede(&mut self) {
         self.stop_download();
         self.online.release = None;
+        self.publish_schedule();
+        self.wake_scheduler();
         self.status.candidate = None;
         self.status.failed_build = None;
         if matches!(
@@ -264,9 +268,12 @@ impl Controller {
     pub(super) fn schedule_now(&mut self) {
         if self.online.due.is_some() {
             self.online.due = Some(Instant::now());
-            if let Some(wake) = &self.online.wake {
-                let _ = wake.try_send(());
-            }
+            self.wake_scheduler();
+        }
+    }
+    fn wake_scheduler(&self) {
+        if let Some(wake) = &self.online.wake {
+            let _ = wake.try_send(());
         }
     }
     pub(super) fn publish_schedule(&mut self) {
@@ -274,9 +281,18 @@ impl Controller {
             .automatic_wait(Instant::now())
             .map(|wait| now().saturating_add(wait.as_secs() as i64));
     }
+    pub(super) fn holds_manual_offer(&self) -> bool {
+        self.online
+            .release
+            .as_ref()
+            .is_some_and(|r| catalog::manual_check_only(r.minimum_updater_schema))
+    }
     /// Time until the next automatic check; `None` when there is none.
     fn automatic_wait(&self, now: Instant) -> Option<Duration> {
-        let due = self.online.due.filter(|_| self.status.checks_enabled)?;
+        let due = self
+            .online
+            .due
+            .filter(|_| self.status.checks_enabled && !self.holds_manual_offer())?;
         Some(due.saturating_duration_since(now))
     }
 }
@@ -330,7 +346,11 @@ fn schedule(weak: Weak<crate::node::Inner>, wake: mpsc::Receiver<()>) {
 }
 fn automatic(node: &Node) {
     let mut state = lock(&node.inner.update);
-    let Ok(Some(generation)) = state.begin_check() else {
+    // Recheck under the lock in case a manual offer arrived after the timer fired.
+    if state.automatic_wait(Instant::now()) != Some(Duration::ZERO) {
+        return;
+    }
+    let Ok(Some(generation)) = state.begin_check(Check::Automatic) else {
         // A check, download, install or dropped package owns the dialog now.
         state.online.due = Some(Instant::now() + AFTER_SUCCESS);
         state.publish_schedule();

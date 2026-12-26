@@ -143,6 +143,8 @@ fn retire(requested: u8, system_down: Option<u8>) -> u8 {
             if released & (1 << index) != 0 {
                 let code = KeyCode::keyboard(0xe0 + index);
                 st.keys.remove(&code.0);
+                st.key_outputs.remove(&code.0);
+                local_releases::forget(code);
                 external::retire_physical_modifier(VKS[index as usize] as usize);
                 st.continuity.observe(&InputEvent::Key { code, pressed: false });
             }

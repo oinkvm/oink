@@ -21,12 +21,186 @@ IDENTITY = {**json.loads((ROOT / 'packaging/identity.json').read_text()), 'versi
 BUILDER_SPEC = importlib.util.spec_from_file_location('windows_packager', ROOT / 'packaging/windows/build.py')
 B = importlib.util.module_from_spec(BUILDER_SPEC)
 BUILDER_SPEC.loader.exec_module(B)
-from identity import encode_build
+from identity import artifact_stem, encode_build
 BUILD = encode_build('0.1.0', 1)
 MSI_VERSION = B.windows_product_version(BUILD)
 
 
 class MsiContent(unittest.TestCase):
+    def test_broken_service_repair_is_owned_stopped_and_admitted(self):
+        source = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text()
+        action = source.split('UINT __stdcall CheckMaintenanceLock(', 1)[1].split('UINT __stdcall RetireManualRecovery', 1)[0]
+        self.assertLess(action.index('recovery::live_guard'), action.index('repair_broken_service('))
+        repair = source.split('static int repair_broken_service(', 1)[1].split('extern "C"', 1)[0]
+        for guard in ('SERVICE_STOPPED', 'SERVICE_WIN32_OWN_PROCESS', 'verified_service_owner(', 'QueryServiceConfigW'):
+            self.assertLess(repair.index(guard), repair.index('DeleteService('))
+        self.assertIn('ERROR_SERVICE_MARKED_FOR_DELETE', repair)
+        self.assertIn('ERROR_SERVICE_DOES_NOT_EXIST', repair)
+        self.assertNotIn('RegDelete', repair)
+        self.assertIn('service_owner::registered', source.split('static bool verified_service_owner(', 1)[1].split('static int repair_broken_service(', 1)[0])
+        self.assertIn('MsiGetProductInfoExW', (ROOT/'packaging/windows/ServiceOwnership.h').read_text(encoding='utf-8'))
+
+    def test_running_broken_service_offers_restart_only_after_ownership_checks(self):
+        source = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        repair = source.split('static int repair_broken_service(', 1)[1].split('extern "C"', 1)[0]
+        before, running, after = repair.partition('if (status.dwCurrentState == SERVICE_RUNNING) return 50;')
+        self.assertTrue(running)
+        for guard in ('!QueryServiceStatus(', '!= SERVICE_WIN32_OWN_PROCESS',
+                      '!verified_service_owner(previous)', '!service_owner::display_matches('):
+            self.assertIn(guard, before)
+            self.assertIn('return 49;', before.split(guard, 1)[1])
+        self.assertNotIn('ControlService(', repair)
+        self.assertNotIn('SERVICE_STOP', before)
+        self.assertLess(after.index('if (status.dwCurrentState != SERVICE_STOPPED) return 49;'),
+                        after.index('DeleteService('))
+
+    def test_five_messages_preserve_numbered_log_and_offer_user_download(self):
+        messages = (ROOT / 'packaging/windows/SetupErrors.h').read_text(encoding='utf-8')
+        for phrase in ('无法读取安装包，请将安装包复制到本机后重试',
+                       '有其它安装程序在运行，请关闭另一个安装程序或重启计算机后重试',
+                       '安装失败，请重启计算机后重试。如仍出现此提示，请下载清理工具运行后重试。',
+                       '“{path}”的权限过于宽松，可能导致恶意程序借助 Oink 获得管理员权限。确认安装吗？',
+                       '“{path}”已被重定向到其他位置，Oink 无法安装。请先取消重定向。'):
+            self.assertIn(phrase, messages)
+        self.assertEqual(messages.count('{path}'), 12)
+        ca = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        self.assertIn('Oink setup refusal ', ca)
+        self.assertIn('setup::reason(code)', ca)
+        self.assertIn('if (number == 2)', ca)
+        dialogs = ET.parse(ROOT / 'packaging/windows/Dialogs.wxs')
+        link = dialogs.find(".//{*}Publish[@Value='OpenCleanup']")
+        self.assertEqual(link.get('Event'), 'DoAction')
+        self.assertIsNotNone(dialogs.find(".//{*}Control[@Text='$(var.CleanupUrl)']"))
+        self.assertEqual(B.CLEANUP_URL, 'https://oink.hachiwii.com/cleanup')
+        opener = (ROOT / 'packaging/windows/CleanupLink.h').read_text(encoding='utf-8')
+        self.assertIn('TokenElevation', opener)
+        self.assertIn('GetShellWindow()', opener)
+        self.assertNotIn('ShellExecuteW(', opener)
+
+    def test_parent_question_precedes_quit_and_only_waives_parent_permissions(self):
+        package = ET.parse(ROOT / 'packaging/windows/Package.wxs')
+        gate = package.find(".//{*}Custom[@Action='CheckInstallPath']")
+        self.assertEqual(gate.get('Before'), 'PrepareUserSessions')
+        self.assertIn('&Product <> 2', gate.get('Condition'))
+        ca = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        self.assertIn('MB_YESNO | MB_DEFBUTTON2', ca)
+        self.assertIn('ERROR_INSTALL_USEREXIT', ca)
+        self.assertIn('admission::worker_shape', ca)
+        recovery = (ROOT / 'packaging/windows/Recovery.h').read_text(encoding='utf-8')
+        self.assertIn('PROTECTED_DACL_SECURITY_INFORMATION', recovery)
+        self.assertIn('pinned.check_parent(parent, approved, question', recovery)
+        self.assertIn('if (ok && tree.widened) ok = discard_contents', recovery)
+        policies = (ROOT / 'packaging/windows/RecoveryTree.h').read_text(encoding='utf-8')
+        for component in ('InstallRoot', 'MaintenanceRoot'):
+            acl = package.find(f".//{{*}}Component[@Id='{component}']/{{*}}CreateFolder/{{*}}PermissionEx")
+            self.assertIn(acl.get('Sddl'), policies)
+        self.assertIn('ensure_directory(root(), product_acl)', recovery)
+        self.assertIn('set_acl(handle, acl)', recovery)
+
+    def test_loose_parent_preflight_rejects_only_legacy_nested_check_before_question(self):
+        ca = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        gate = ca.split('UINT __stdcall CheckInstallPath(', 1)[1].split('static void process_diagnostic', 1)[0]
+        loose = gate.index('if (!question.empty())')
+        prompt = gate.index('setup_message(install, 3')
+        self.assertIn('WIX_UPGRADE_DETECTED', gate)
+        self.assertIn('INSTALLPROPERTY_VERSIONSTRING', gate[loose:prompt])
+        self.assertIn('legacy_parent_check(', gate[loose:prompt])
+        self.assertIn('return fail(install, 26)', gate[loose:prompt])
+        policy = (ROOT / 'packaging/windows/RecoveryPolicy.h').read_text(encoding='utf-8')
+        self.assertIn(f'L"{B.windows_product_version(307005)}"', policy)
+
+    def test_service_does_not_depend_on_program_files_acl(self):
+        platform = ROOT / 'crates/oink-winsvc/src/platform'
+        security = (platform / 'security.rs').read_text(encoding='utf-8')
+        gate = (platform / 'startup_gate.rs').read_text(encoding='utf-8')
+        self.assertNotIn('acl_safe(dir.parent()', security)
+        self.assertNotIn('directory.ancestors().take(3)', gate)
+        self.assertIn('FILE_ATTRIBUTE_REPARSE_POINT', security)
+        self.assertIn('acl_safe_handle', gate)
+
+    def test_plain_same_msi_schedules_service_install_but_not_removal_or_fresh_install(self):
+        wxs = ET.parse(ROOT / 'packaging/windows/Package.wxs')
+        action = wxs.find(".//{*}SetProperty[@Id='REINSTALL']")
+        self.assertIsNotNone(action)
+        self.assertEqual(action.get('Before'), 'CostInitialize')
+        self.assertEqual(action.get('Value'), 'ALL')
+        for condition in ('Installed', 'NOT REMOVE', 'NOT REINSTALL', 'NOT UPGRADINGPRODUCTCODE'):
+            self.assertIn(condition, action.get('Condition'))
+
+    def test_update_and_rollback_use_the_release_msi_as_the_persistent_source(self):
+        worker = (ROOT / 'crates/oink-winsvc/src/platform/update/worker.rs').read_text().split('#[cfg(test)]\nmod tests')[0]
+        template = artifact_stem('{version}', 'windows', 'x64') + '.msi'
+        self.assertIn(f'format!("{template}")', worker)
+        install = worker.split('fn install(&self, rollback: bool)', 1)[1].split('fn commit_receipt', 1)[0]
+        for role in ('previous', 'candidate'):
+            self.assertIn(f'cached_msi(&self.plan.{role})?', install)
+        self.assertNotIn('repair-source', install)
+        self.assertNotIn('join("candidate.msi")', install)
+        self.assertIn('MsiSourceListSetInfoW(', worker)
+
+    @unittest.skipUnless((ROOT / 'tools/windows-release-gate').is_dir(), 'the test lab is not part of the public source')
+    def test_lab_tracks_the_transaction_log_across_installer_source_layouts(self):
+        watcher = (ROOT / 'tools/windows-release-gate/watch.ps1').read_text()
+        self.assertTrue(r'$m\transactions\$tx\install.log' in watcher)
+        self.assertNotIn('$tx*candidate.msi', watcher)
+
+    def test_standalone_uninstall_keeps_product_metadata_until_commit_cleanup(self):
+        wxs = ET.parse(ROOT / 'packaging/windows/Package.wxs')
+        ns = {'w': 'http://wixtoolset.org/schemas/v4/wxs'}
+        actions = wxs.find('.//w:InstallExecuteSequence', ns)
+        self.assertEqual(actions.find('w:RemoveRegistryValues', ns).get('Condition'), f'NOT ({C.USER_CLEANUP})')
+
+    def test_standalone_uninstall_records_intent_before_stopping_oink(self):
+        wxs = ET.parse(ROOT / 'packaging/windows/Package.wxs')
+        ns = {'w': 'http://wixtoolset.org/schemas/v4/wxs'}
+        actions = {row.get('Action'): row.attrib for row in wxs.findall('.//w:InstallExecuteSequence/w:Custom', ns)}
+        self.assertEqual(actions.get('RecordUninstallIntent', {}).get('After'), 'ForgetUninstallIntent')
+        self.assertIn('PrepareRemovalRecovery', actions)
+        self.assertEqual(actions['ForgetRemovalRecovery']['After'], 'RecordUninstallIntent')
+        self.assertEqual(actions['PrepareRemovalRecovery']['After'], 'ForgetRemovalRecovery')
+        self.assertEqual(actions['QuiesceUninstall']['After'], 'PrepareRemovalRecovery')
+        self.assertEqual(actions['FinishRemovalRecovery']['After'], 'CheckMicrophoneRestart')
+
+    def test_uninstall_recovery_resolves_the_cache_before_native_product_unregister(self):
+        source = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        bind, deferred = source.split('UINT __stdcall BindRemovalRecovery', 1)[1].split(
+            'UINT __stdcall PrepareRemovalRecovery', 1)
+        prepare = deferred.split('UINT __stdcall FinishRemovalRecovery', 1)[0]
+        self.assertIn('INSTALLPROPERTY_PACKAGECODE', bind)
+        self.assertIn('INSTALLPROPERTY_LOCALPACKAGE', bind)
+        self.assertIn('MsiGetActiveDatabase(install)', bind)
+        self.assertIn('property(install, L"PackageCode")', bind)
+        self.assertIn('installer_hash::sha256', bind)
+        self.assertIn('nonce + L"|" + source + L"|" + maintenance::wide(hash)', bind)
+        self.assertIn('manual_recovery::stage', prepare)
+        self.assertNotIn('MsiGetProductInfoExW', prepare)
+        stage = (ROOT / 'packaging/windows/ManualRecoveryStage.h').read_text(encoding='utf-8')
+        self.assertIn('source_hash != hash', stage)
+        self.assertNotIn('recovery_msi::identity', stage)
+
+    def test_uninstall_intent_uses_the_windows_registry_product_code_shape(self):
+        source = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        action = source.split('UINT __stdcall UninstallIntent(MSIHANDLE install)', 1)[1].split(
+            'UINT __stdcall QuiesceUninstall', 1)[0]
+        self.assertIn('constexpr wchar_t product[] = L"{" ID_PRODUCT_CODE L"}";', action)
+        self.assertIn('wchar_t current[std::size(product)]', action)
+
+    def test_update_authorizes_the_installed_cache_from_the_system_actions(self):
+        source = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        bind = source.split('static int bind_package', 1)[1].split('UINT __stdcall CheckInstallPath', 1)[0]
+        first = source.split('UINT __stdcall CheckMaintenanceLock', 1)[1].split('UINT __stdcall RetireManualRecovery', 1)[0]
+        second = source.split('UINT __stdcall CheckProtectedState', 1)[1].split('static void cleanup_log', 1)[0]
+        self.assertIn('INSTALLPROPERTY_LOCALPACKAGE', bind)
+        self.assertNotIn('maintenance::sha256(cached)', bind)
+        self.assertIn('previous_cache_hash(install, parts)', first)
+        self.assertIn('previous_cache_hash(install, parts)', second)
+        cache = source.split('static std::string previous_cache_hash', 1)[1].split('UINT __stdcall CheckMaintenanceLock', 1)[0]
+        self.assertIn('GetSystemWindowsDirectoryW', cache)
+        self.assertIn('uninstall_reboot::pin_program_files(parent, parents, same_volume_approved)', cache)
+        self.assertIn('_wcsnicmp(path.c_str(), directory.c_str(), 3)', cache)
+        self.assertIn('manual_recovery::owned_file(path, file.handle)', cache)
+        self.assertIn('installer_hash::sha256(file.handle)', cache)
+
     def test_numeric_upgrade_order_is_independent_of_beta_display_versions(self):
         builds = [1, 2, 3, 65535, 65536, 16777215, 16777216, 2147483647]
         versions = [tuple(map(int, B.windows_product_version(build).split('.'))) for build in builds]
@@ -69,28 +243,85 @@ class MsiContent(unittest.TestCase):
                           Name='Oink - Bulk transfer (TCP)', Description='Oink - Bulk transfer (TCP)')
         acl = {'MsiLockPermissionsEx': [
             ['root-acl', 'INSTALLFOLDER', 'CreateFolder', 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)', ''],
-            ['maintenance-acl', 'MAINTENANCEFOLDER', 'CreateFolder', 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)', '']],
+            ['maintenance-acl', 'MAINTENANCEFOLDER', 'CreateFolder', 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)', ''],
+            ['service-acl', 'InputServiceInstall', 'ServiceInstall',
+             'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)', '']],
             'CreateFolder': [['INSTALLFOLDER', 'InstallRoot'], ['MAINTENANCEFOLDER', 'MaintenanceRoot']]}
         arp_key = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\[ProductCode]'
         upgrade = '{' + IDENTITY['windows']['upgrade_code'] + '}'
         acl.update({
             'Property': [['ProductVersion', MSI_VERSION]],
             'Registry': [['ArpDisplayVersion', '2', arp_key, 'DisplayVersion', '0.1.0', 'InstallRoot']],
+            'RemoveRegistry': [['RemoveUninstallIntentOnInstall', '2', IDENTITY['windows']['registry_key'],
+                                'UninstallProductCode', 'InstallRoot']],
             'Component': [['InstallRoot', '', 'INSTALLFOLDER', '260', '', 'InstallRootKey'],
                           ['MaintenanceRoot', '', 'MAINTENANCEFOLDER', '256', '', '']],
             'CustomAction': [['CleanupMaintenance', '3649', 'InstallerCA', 'CleanupMaintenance'],
-                             ['CleanupUserData', '3649', 'InstallerCA', 'CleanupUserData']],
+                             ['CleanupUserData', '3649', 'InstallerCA', 'CleanupUserData'],
+                             ['CleanupInstalledFiles', '3649', 'InstallerCA', 'CleanupInstalledFiles'],
+                             ['RemoveLoginEntry', '3649', 'InstallerCA', 'RemoveLoginEntry'],
+                             ['CleanupUninstallService', '3649', 'InstallerCA', 'CleanupUninstallService'],
+                             ['CleanupFirewall', '3649', 'InstallerCA', 'CleanupFirewall'],
+                             ['ForgetUninstallIntent', '3393', 'InstallerCA', 'UninstallIntent'],
+                             ['RecordUninstallIntent', '3137', 'InstallerCA', 'UninstallIntent'],
+                             ['BindRemovalRecovery', '65', 'InstallerCA', 'BindRemovalRecovery'],
+                             ['ForgetRemovalRecovery', '3393', 'InstallerCA', 'RetireManualRecovery'],
+                             ['PrepareRemovalRecovery', '3137', 'InstallerCA', 'PrepareRemovalRecovery'],
+                             ['FinishRemovalRecovery', '65', 'InstallerCA', 'FinishRemovalRecovery'],
+                             ['CheckMaintenanceLock', '3073', 'InstallerCA', 'CheckMaintenanceLock'],
+                             ['RestoreUpdateState', '3393', 'InstallerCA', 'RestoreUpdateState'],
+                             ['FinishUpdateState', '3649', 'InstallerCA', 'RestoreUpdateState'],
+                             ['ForgetManualRecovery', '3393', 'InstallerCA', 'RetireManualRecovery'],
+                             ['FinishManualRecovery', '3649', 'InstallerCA', 'RetireManualRecovery'],
+                             ['RollbackMsiSwitchSignal', '3393', 'InstallerCA', 'ReleaseMsiSwitchSignal'],
+                             ['BeginMsiSwitchSignal', '3073', 'InstallerCA', 'BeginMsiSwitchSignal'],
+                             ['CheckReplacedProcesses', '3073', 'InstallerCA', 'CheckReplacedProcesses'],
+                             ['FlushUpgradePayload', '3073', 'InstallerCA', 'FlushUpgradePayload'],
+                             ['ReleaseMsiSwitchSignal', '3649', 'InstallerCA', 'ReleaseMsiSwitchSignal'],
+                             ['RepairServiceRegistration', '3073', 'InstallerCA', 'RepairServiceRegistration'],
+                             ['ConfigureServiceRecovery', '3073', 'InstallerCA', 'ConfigureServiceRecovery']],
             'InstallExecuteSequence': [[action, '', str(sequence)] for action, sequence in [
-                ('InstallInitialize', 1500), ('RemoveRegistryValues', 2600), ('RegisterProduct', 6100),
-                ('WriteRegistryValues', 6101), ('InstallExecute', 6500),
-                ('RemoveExistingProducts', 6501), ('InstallFinalize', 6600), ('StartServices', 6502),
-                ('CheckMaintenanceLock', 1502), ('CheckProtectedState', 1901), ('StopServices', 1900), ('CheckQuiescence', 1902),
-                ('CostFinalize', 1000), ('InstallValidate', 1400), ('SetARPINSTALLLOCATION', 1001), ('DeleteServices', 2000), ('RemoveFiles', 3500)]],
+                ('InstallInitialize', 1500), ('RemoveRegistryValues', 2600), ('InstallExecute', 6500),
+                ('RemoveExistingProducts', 6501), ('RegisterUser', 6502), ('RegisterProduct', 6503),
+                ('WriteRegistryValues', 6504), ('PublishFeatures', 6505), ('PublishProduct', 6506),
+                ('InstallFinalize', 6600), ('ConfigureServiceRecovery', 6507), ('StartServices', 6508),
+                ('ReleaseMsiSwitchSignal', 6520), ('FinishManualRecovery', 6521),
+                ('ClassifyRemoval', 1401), ('BindRemovalRecovery', 1402), ('FinishRemovalRecovery', 6602), ('CheckInstallPath', 1398),
+                ('ForgetManualRecovery', 1501), ('CheckMaintenanceLock', 1502), ('ProcessComponents', 1600), ('StopServices', 1900),
+                ('RestoreUpdateState', 1901), ('CheckProtectedState', 1902), ('FinishUpdateState', 1903),
+                ('RollbackMsiSwitchSignal', 1904), ('BeginMsiSwitchSignal', 1905), ('CheckQuiescence', 1906), ('QuiesceUninstall', 1912), ('ForgetRemovalRecovery', 1910), ('PrepareRemovalRecovery', 1911),
+                ('ForgetUninstallIntent', 1907), ('RecordUninstallIntent', 1909),
+                ('CostFinalize', 1000), ('InstallValidate', 1400), ('SetARPINSTALLLOCATION', 1001), ('DeleteServices', 2000),
+                ('RemoveFiles', 3500), ('RemoveFolders', 3600), ('InstallFiles', 4000),
+                ('CheckReplacedProcesses', 4001), ('FlushUpgradePayload', 4002), ('RepairServiceRegistration', 5799), ('InstallServices', 5800)]],
             'Upgrade': [[upgrade, '', MSI_VERSION, '', '1', '', 'WIX_UPGRADE_DETECTED'],
                         [upgrade, MSI_VERSION, '', '', '2', '', 'WIX_DOWNGRADE_DETECTED']],
         })
-        acl['InstallExecuteSequence'].append(['CleanupMaintenance', 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE', '6599'])
-        acl['InstallExecuteSequence'].append(['CleanupUserData', 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE', '6598'])
+        conditions = {'CheckInstallPath': 'NOT UPGRADINGPRODUCTCODE AND NOT REMOVE~="ALL" AND &Product <> 2', 'CheckMaintenanceLock': 'NOT REMOVE~="ALL"',
+                      'RestoreUpdateState': 'NOT REMOVE~="ALL"', 'FinishUpdateState': 'NOT REMOVE~="ALL"',
+                      'CheckProtectedState': 'NOT REMOVE~="ALL"', 'CheckQuiescence': 'NOT REMOVE~="ALL" AND $InputService = 3',
+                      'QuiesceUninstall': C.FINAL_UNINSTALL, 'ClassifyRemoval': C.FULL_UNINSTALL, 'RepairServiceRegistration': 'NOT REMOVE~="ALL" AND $InputService = 3',
+                      'ConfigureServiceRecovery': 'NOT REMOVE~="ALL" AND $InputService = 3',
+                      'RemoveRegistryValues': f'NOT ({C.USER_CLEANUP})',
+                      'ForgetUninstallIntent': C.USER_CLEANUP, 'RecordUninstallIntent': C.USER_CLEANUP,
+                      **dict.fromkeys(('BindRemovalRecovery', 'ForgetRemovalRecovery',
+                                       'PrepareRemovalRecovery', 'FinishRemovalRecovery'), C.USER_CLEANUP),
+                      **{action: 'WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL" AND $InputService = 3' for action in
+                         ('ForgetManualRecovery', 'FinishManualRecovery', 'RollbackMsiSwitchSignal', 'BeginMsiSwitchSignal',
+                          'CheckReplacedProcesses', 'FlushUpgradePayload', 'ReleaseMsiSwitchSignal')},
+                      **{action: f'NOT ({C.FULL_UNINSTALL})' for action in ('StopServices', 'DeleteServices', 'RemoveFiles', 'RemoveFolders')}}
+        for row in acl['InstallExecuteSequence']:
+            row[1] = conditions.get(row[0], row[1])
+        acl['InstallExecuteSequence'].extend([
+            ['CleanupMaintenance', C.USER_CLEANUP, '6599'],
+            ['CleanupInstalledFiles', C.FINAL_UNINSTALL, '6598'],
+            ['CleanupUserData', C.USER_CLEANUP, '6597'],
+            ['RemoveLoginEntry', C.USER_CLEANUP, '6596'],
+            ['CleanupUninstallService', C.FINAL_UNINSTALL, '6593'],
+            ['CleanupFirewall', C.FINAL_UNINSTALL, '6592'],
+            ['Wix5SchedFirewallExceptionsInstall_X64', 'VersionNT >= 600 AND NOT OinkFirewallCurrent', '4003'],
+            ['Wix5SchedFirewallExceptionsUninstall_X64', f'VersionNT >= 600 AND NOT ({C.FULL_UNINSTALL})', '3499'],
+        ])
         acl['Property'] += [['ARPPRODUCTICON', 'OinkIcon.ico'], ['OinkLaunch', '1'],
                             ['SecureCustomProperties', 'OINK_DESKTOP_SHORTCUT;OINK_START_AT_LOGIN'],
                             ['ALLUSERS', '1'], ['MSIRESTARTMANAGERCONTROL', 'Disable']]
@@ -125,7 +356,7 @@ class MsiContent(unittest.TestCase):
         acl['ControlCondition'] = [['OinkExitDlg', 'LaunchChoice', 'Show',
                                     'UILevel = 5 AND NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED'],
                                    ['OinkExitDlg', 'RestartNote', 'Show',
-                                    'UILevel = 5 AND NOT REMOVE AND (Installed OR WIX_UPGRADE_DETECTED)']]
+                                    'UILevel = 5 AND NOT REMOVE AND WixUI_InstallMode <> "Remove" AND (Installed OR WIX_UPGRADE_DETECTED)']]
         acl['ControlEvent'] = [['OinkExitDlg', 'Finish', 'DoAction', 'FinishInstall',
                                'UILevel = 5 AND NOT Installed AND NOT REMOVE AND (OinkLaunch = "1" OR OINK_START_AT_LOGIN = "1")', '1']]
         acl['Control'] += [['OinkFinishWarningDlg', 'Description', 'Text', '20', '49', '330', '58', '3', '',
@@ -145,8 +376,8 @@ class MsiContent(unittest.TestCase):
                                 ['DefaultLoginChoice', '51', 'OinkLogin', '1'],
                                 ['SetEnablePrelogin', '51', 'EnablePrelogin', '[UserSID]'],
                                 ['EnablePrelogin', '3137', 'InstallerCA', 'EnablePrelogin']]
-        acl['InstallExecuteSequence'] += [['SetEnablePrelogin', 'OINK_START_AT_LOGIN = "1" AND NOT REMOVE', '6503'],
-                                          ['EnablePrelogin', 'OINK_START_AT_LOGIN = "1" AND NOT REMOVE', '6504']]
+        acl['InstallExecuteSequence'] += [['SetEnablePrelogin', 'OINK_START_AT_LOGIN = "1" AND NOT REMOVE', '6511'],
+                                          ['EnablePrelogin', 'OINK_START_AT_LOGIN = "1" AND NOT REMOVE', '6512']]
         acl['InstallUISequence'] = [['DefaultDesktopChoice',
                                     'UILevel = 5 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT OINK_DESKTOP_SHORTCUT', '997'],
                                    ['AppSearch', '', '400'], ['ShowDesktopChoice', '', '998'],
@@ -155,12 +386,11 @@ class MsiContent(unittest.TestCase):
                                    ['ProgressDlg', '', '1299'], ['ExecuteAction', '', '1300']]
         acl['InstallUISequence'].append(['DefaultLoginChoice',
                                         'UILevel = 5 AND NOT Installed AND (NOT WIX_UPGRADE_DETECTED OR OINK_SAVED_LOGIN)', '998'])
-        acl['CustomAction'].append(['PrepareUserSessions', '1', 'InstallerCA', 'PrepareUserSessions'])
-        acl['InstallExecuteSequence'] += [['PrepareUserSessions', 'NOT UPGRADINGPRODUCTCODE', '1399'],
-                                          ['CheckInstallPath', '', '1499']]
+        acl['CustomAction'].append(['PrepareUserSessions', '65', 'InstallerCA', 'PrepareUserSessions'])
+        acl['InstallExecuteSequence'] += [['PrepareUserSessions', 'NOT UPGRADINGPRODUCTCODE AND ($InputService = 3 OR &Product = 2 OR REMOVE~="ALL")', '1399']]
         acl['CustomAction'] += [['RelaunchUserSessions', '3649', 'InstallerCA', 'RelaunchUserSessions'],
                                 ['NoUpgradeLaunch', '51', 'OinkLaunch', '0']]
-        acl['InstallExecuteSequence'].append(['RelaunchUserSessions', 'NOT REMOVE', '6505'])
+        acl['InstallExecuteSequence'].append(['RelaunchUserSessions', 'NOT REMOVE', '6522'])
         acl['InstallUISequence'] += [['FindRelatedProducts', '', '25'], ['NoUpgradeLaunch', 'WIX_UPGRADE_DETECTED', '26']]
         ET.SubElement(xml, 'Launch', Condition='Installed OR WEBVIEW2RUNTIME')
         return xml, extracted, acl
@@ -219,7 +449,7 @@ class MsiContent(unittest.TestCase):
                                          ('InstallExecuteSequence', 2, '6601')]:
                 changed = copy.deepcopy(tables)
                 next(row for row in changed[table] if row[0] == 'CleanupUserData')[column] = value
-                with self.subTest(table=table), self.assertRaisesRegex(RuntimeError, 'committed standalone uninstall'):
+                with self.subTest(table=table), self.assertRaisesRegex(RuntimeError, 'ordered before maintenance cleanup'):
                     C.verify_data_cleanup(changed)
 
     def test_post_uninstall_cleanup_cannot_rollback_product_removal(self):
@@ -229,6 +459,52 @@ class MsiContent(unittest.TestCase):
         for name in ('CleanupUserData', 'CleanupMaintenance'):
             with self.subTest(action=name):
                 self.assertEqual(actions[name].get('Return'), 'ignore')
+
+    def test_manual_upgrade_recovery_outlives_file_replacement_but_retires_on_commit(self):
+        nodes = list(ET.parse(ROOT / 'packaging/windows/Package.wxs').getroot().iter())
+        actions = {node.get('Id'): node for node in nodes
+                   if node.tag.rsplit('}', 1)[-1] == 'CustomAction'}
+        sequence = {node.get('Action'): node for node in nodes
+                    if node.tag.rsplit('}', 1)[-1] == 'Custom'}
+        for name, mode in [('ForgetManualRecovery', 'rollback'), ('FinishManualRecovery', 'commit')]:
+            with self.subTest(action=name):
+                self.assertIn(name, actions)
+                self.assertEqual(actions[name].get('Execute'), mode)
+                self.assertEqual(actions[name].get('Impersonate'), 'no')
+                self.assertEqual(actions[name].get('Return'), 'ignore')
+                self.assertIn('WIX_UPGRADE_DETECTED', sequence[name].get('Condition'))
+        self.assertEqual(sequence['ForgetManualRecovery'].get('After'), 'InstallInitialize')
+        self.assertEqual(sequence['CheckMaintenanceLock'].get('After'), 'ForgetManualRecovery')
+        self.assertEqual(sequence['RestoreUpdateState'].get('After'), 'StopServices')
+        self.assertEqual(sequence['CheckProtectedState'].get('After'), 'RestoreUpdateState')
+        self.assertEqual(sequence['FinishManualRecovery'].get('After'), 'ReleaseMsiSwitchSignal')
+        self.assertEqual(actions['CheckMicrophoneRestart'].get('Return'), 'ignore')
+
+    def test_same_product_maintenance_does_not_require_a_major_upgrade_nonce(self):
+        source = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        action = source.split('UINT __stdcall CheckMaintenanceLock(MSIHANDLE install)', 1)[1].split(
+            'UINT __stdcall RetireManualRecovery', 1)[0]
+        self.assertLess(action.index('parts[6].empty()'), action.index('manual_recovery::stage('))
+        self.assertLess(action.index('recovery::live_guard('), action.index('manual_recovery::stage('))
+
+    def test_major_upgrade_flushes_payload_then_retires_old_before_publishing_new(self):
+        root = ET.parse(ROOT / 'packaging/windows/Package.wxs').getroot()
+        execute = root.find('.//{*}InstallExecuteSequence')
+        standard = {node.tag.rsplit('}', 1)[-1]: node for node in execute if not node.get('Action')}
+        custom = {node.get('Action'): node for node in execute if node.get('Action')}
+        definition = root.find('.//{*}CustomAction[@Id="FlushUpgradePayload"]')
+        self.assertIsNotNone(definition)
+        self.assertEqual((definition.get('Execute'), definition.get('Impersonate'), definition.get('Return')),
+                         ('deferred', 'no', 'check'))
+        self.assertEqual(custom['FlushUpgradePayload'].get('After'), 'CheckReplacedProcesses')
+        self.assertEqual(custom['FlushUpgradePayload'].get('Condition'), custom['CheckReplacedProcesses'].get('Condition'))
+
+        # WiX's afterInstallExecute major upgrade links REP at 6501. The
+        # native table verifier also checks the exact resulting action order.
+        order = [6501, *(int(standard[name].get('Sequence')) for name in
+                         ('RegisterUser', 'RegisterProduct', 'WriteRegistryValues', 'PublishFeatures', 'PublishProduct')),
+                 int(custom['ConfigureServiceRecovery'].get('Sequence')), int(standard['StartServices'].get('Sequence'))]
+        self.assertEqual(order, sorted(set(order)))
 
     def test_license_cannot_be_empty_hidden_or_painted_over(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -278,6 +554,14 @@ class MsiContent(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 C.verify_user_session_ui(changed)
 
+    def test_restart_note_excludes_remove_in_the_client_even_when_remove_property_is_absent(self):
+        dialogs = ET.parse(ROOT / 'packaging/windows/Dialogs.wxs')
+        note = dialogs.find(".//{*}Dialog[@Id='OinkExitDlg']/{*}Control[@Id='RestartNote']")
+        self.assertEqual(note.get('Hidden'), 'yes')
+        self.assertEqual(note.get('ShowCondition'),
+                         'UILevel = 5 AND NOT REMOVE AND WixUI_InstallMode <> "Remove" AND (Installed OR WIX_UPGRADE_DETECTED)')
+        self.assertEqual(note.get('Text'), 'If Oink was running before Setup, it starts again automatically.')
+
     def test_standalone_upgrade_relaunches_without_a_finish_click(self):
         with tempfile.TemporaryDirectory() as temp:
             _, _, tables = self.fixture(Path(temp))
@@ -291,6 +575,7 @@ class MsiContent(unittest.TestCase):
                     ('CustomAction', 'NoUpgradeLaunch', 3, '1'),
                     ('InstallUISequence', 'NoUpgradeLaunch', 1, ''),
                     ('InstallUISequence', 'NoUpgradeLaunch', 2, '1301'),
+                    ('ControlCondition', 'OinkExitDlg', 3, 'UILevel = 5 AND NOT REMOVE AND (Installed OR WIX_UPGRADE_DETECTED)'),
                     ('ControlCondition', 'OinkExitDlg', 3, 'UILevel = 5 AND NOT REMOVE')]:
                 changed = copy.deepcopy(tables)
                 row = next(row for row in changed[table] if row[0] == name and
@@ -406,7 +691,7 @@ class MsiContent(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 C.verify_msi(manifest, extracted, IDENTITY, changed)
 
-    def test_service_restart_and_unconditional_maintenance_guards(self):
+    def test_service_restart_and_install_only_maintenance_guards(self):
         with tempfile.TemporaryDirectory() as temp:
             xml, extracted, tables = self.fixture(Path(temp))
             manifest = Path(temp) / 'decompiled.wxs'
@@ -415,7 +700,10 @@ class MsiContent(unittest.TestCase):
             for action, field, value in [
                     ('StartServices', 2, '5900'), # Old MSI must see the broker stopped.
                     ('CheckMaintenanceLock', 1, 'NOT Installed'),
+                    ('CheckMaintenanceLock', 2, '1601'), # Component registration before the first SYSTEM action.
                     ('CheckMaintenanceLock', 2, '1901'),
+                    ('RestoreUpdateState', 2, '1903'),  # Must roll back before the old broker starts.
+                    ('FinishUpdateState', 1, 'NOT Installed'),
                     ('CheckProtectedState', 1, 'NOT Installed'),
                     ('CheckQuiescence', 1, 'NOT REMOVE'),
                     ('CheckProtectedState', 2, '1502'),
@@ -433,6 +721,8 @@ class MsiContent(unittest.TestCase):
             manifest = root / 'decompiled.wxs'
             ET.ElementTree(xml).write(manifest)
             C.verify_msi(manifest, extracted, IDENTITY, tables)
+            registry_write = next(i for i, row in enumerate(tables['InstallExecuteSequence'])
+                                  if row[0] == 'WriteRegistryValues')
             for table, row, field, value in [
                     ('Property', 0, 1, '0.1.0'),
                     ('Registry', 0, 1, '1'),
@@ -440,9 +730,9 @@ class MsiContent(unittest.TestCase):
                     ('Registry', 0, 4, '0.0.1'),
                     ('Registry', 0, 5, 'UnrelatedComponent'),
                     ('Component', 0, 3, '4'),
-                    ('InstallExecuteSequence', 3, 1, 'NOT Installed'),
-                    ('InstallExecuteSequence', 3, 2, '5000'),
-                    ('InstallExecuteSequence', 3, 2, '6700'),
+                    ('InstallExecuteSequence', registry_write, 1, 'NOT Installed'),
+                    ('InstallExecuteSequence', registry_write, 2, '5000'),
+                    ('InstallExecuteSequence', registry_write, 2, '6700'),
                     ('Upgrade', 0, 2, B.windows_product_version(BUILD + 1)),
                     ('Upgrade', 0, 4, '513'),
                     ('Upgrade', 1, 4, '0')]:
@@ -476,6 +766,22 @@ class MsiContent(unittest.TestCase):
             tables['Registry'][0][4] = '0.1.0'
             with self.assertRaisesRegex(RuntimeError, 'human release version'):
                 C.verify_msi(manifest, extracted, IDENTITY, tables)
+
+    def test_existing_firewall_pair_is_not_enrolled_in_wix_install_rollback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            xml, extracted, tables = self.fixture(Path(temp))
+            manifest = Path(temp) / 'decompiled.wxs'
+            ET.ElementTree(xml).write(manifest)
+            row = next(row for row in tables['InstallExecuteSequence'] if row[0] == 'Wix5SchedFirewallExceptionsInstall_X64')
+            row[1] = 'VersionNT >= 600'
+            with self.assertRaisesRegex(RuntimeError, 'firewall'):
+                C.verify_msi(manifest, extracted, IDENTITY, tables)
+        package = ET.parse(ROOT/'packaging/windows/Package.wxs')
+        install = package.find(".//{*}Custom[@Action='override Wix5SchedFirewallExceptionsInstall_X64']")
+        self.assertEqual(install.get('Condition'), 'VersionNT >= 600 AND NOT OinkFirewallCurrent')
+        source = (ROOT/'packaging/windows/InstallerCA.cpp').read_text(encoding='utf-8')
+        self.assertIn('MsiSetPropertyW(install, L"OinkFirewallCurrent"', source)
+        self.assertIn('firewall_current(expected', source)
 
     def test_payload_service_acl_prerequisite_and_firewall_contract(self):
         with tempfile.TemporaryDirectory() as temp:

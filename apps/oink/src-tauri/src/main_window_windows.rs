@@ -10,13 +10,16 @@ use windows::{
                 DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
                 DWMWCP_DONOTROUND, DwmSetWindowAttribute,
             },
-            Gdi::HBRUSH,
+            Gdi::{GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
-            Shell::{DefSubclassProc, SetWindowSubclass},
+            Shell::{
+                ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DefSubclassProc,
+                SHAppBarMessage, SetWindowSubclass,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -147,6 +150,118 @@ unsafe fn position_overlay(parent: HWND, overlay: HWND) {
     }
 }
 
+fn maximized_rect(monitor: RECT, mut work: RECT, is_auto_hide: impl Fn(u32) -> bool) -> RECT {
+    // An auto-hide appbar may leave rcWork flush with its edge. Reserve one
+    // physical pixel there for the reveal target and so Explorer's full-screen
+    // heuristic sees a client smaller than the monitor. Keep any space the OS
+    // already reserved. Both monitor rectangles are in screen pixels at PMv2.
+    if work.left == monitor.left && is_auto_hide(ABE_LEFT) {
+        work.left += 1;
+    }
+    if work.top == monitor.top && is_auto_hide(ABE_TOP) {
+        work.top += 1;
+    }
+    if work.right == monitor.right && is_auto_hide(ABE_RIGHT) {
+        work.right -= 1;
+    }
+    if work.bottom == monitor.bottom && is_auto_hide(ABE_BOTTOM) {
+        work.bottom -= 1;
+    }
+    work
+}
+
+unsafe fn fit_maximized_window(hwnd: HWND, position: &mut WINDOWPOS) {
+    let unchanged = SWP_NOMOVE | SWP_NOSIZE;
+    if position.flags.contains(unchanged) {
+        return;
+    }
+    // SAFETY: this is the live top-level HWND on its owning UI thread.
+    unsafe {
+        // Win32 sets WS_MAXIMIZE before proposing the new position. A native
+        // probe on Windows 11 build 26200 observed IsZoomed here on maximize.
+        if !IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let mut current = RECT::default();
+        if (position.flags & unchanged).0 != 0 && GetWindowRect(hwnd, &mut current).is_err() {
+            return;
+        }
+        let (left, top) = if position.flags.contains(SWP_NOMOVE) {
+            (current.left, current.top)
+        } else {
+            (position.x, position.y)
+        };
+        let (width, height) = if position.flags.contains(SWP_NOSIZE) {
+            (current.right - current.left, current.bottom - current.top)
+        } else {
+            (position.cx, position.cy)
+        };
+        let proposed = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            return;
+        }
+        let rect = maximized_rect(info.rcMonitor, info.rcWork, |edge| {
+            let mut appbar = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                uEdge: edge,
+                rc: info.rcMonitor,
+                ..Default::default()
+            };
+            SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut appbar) != 0
+        });
+        position.x = rect.left;
+        position.y = rect.top;
+        position.cx = rect.right - rect.left;
+        position.cy = rect.bottom - rect.top;
+        position.flags &= !unchanged;
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionAction {
+    Minimize,
+    ToggleMaximize,
+}
+
+#[tauri::command]
+pub fn shell_main_caption(window: WebviewWindow, action: CaptionAction) -> tauri::Result<()> {
+    if window.label() != crate::shell_policy::View::Main.label() {
+        return Ok(());
+    }
+    let hwnd = HWND(window.hwnd()?.0);
+    // The shell reveals Windows HWNDs without activation using ShowWindow.
+    // Tao never records that reveal and its minimize/maximize setters then
+    // follow their cached hidden state. Use the same native system commands as
+    // the taskbar and Snap button for the web caption controls.
+    // SAFETY: post to the requesting window; Win32 dispatches on its UI thread.
+    unsafe {
+        let command = match action {
+            CaptionAction::Minimize => SC_MINIMIZE,
+            CaptionAction::ToggleMaximize => maximize_command(hwnd),
+        };
+        PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0)).map_err(native_error)
+    }
+}
+
+fn maximize_command(hwnd: HWND) -> u32 {
+    // SAFETY: query the maximize state of the requesting live HWND.
+    if unsafe { IsZoomed(hwnd).as_bool() } {
+        SC_RESTORE
+    } else {
+        SC_MAXIMIZE
+    }
+}
+
 unsafe extern "system" fn parent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, data: usize) -> LRESULT {
     // SAFETY: common-controls forwards the owning window's messages and our
     // overlay remains a child until its parent's normal destruction.
@@ -167,10 +282,9 @@ unsafe extern "system" fn parent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let styles = &mut *(lp.0 as *mut STYLESTRUCT);
                 styles.styleNew &= !WS_CAPTION.0;
             }
-            // Tao handles the NCCALCSIZE_PARAMS form, including maximized work
-            // area and auto-hide taskbar insets. Its plain RECT form falls
-            // through to DefWindowProc, which would restore caption insets.
-            WM_NCCALCSIZE if wp.0 == 0 => return LRESULT(0),
+            // Both NCCALCSIZE forms use the whole proposed window rect. The
+            // maximized top-level bounds are set before this calculation.
+            WM_NCCALCSIZE => return LRESULT(0),
             // DWMNCRP_DISABLED does not disable classic Win32 frame painting.
             // WebView2 owns every pixel; there is no native frame to repaint.
             WM_NCPAINT => return LRESULT(0),
@@ -180,6 +294,15 @@ unsafe extern "system" fn parent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             _ => {}
         }
         let result = DefSubclassProc(hwnd, msg, wp, lp);
+        if msg == WM_WINDOWPOSCHANGING {
+            // WS_THICKFRAME makes Windows offer an outer rect that overhangs
+            // the taskbar. Tao only changes the client rect in NCCALCSIZE.
+            // Constrain the outer rect here, after Win32 has resolved the
+            // destination monitor and DPI. GETMINMAXINFO still serves Tao's
+            // track sizes; its maximize defaults are relative to the primary
+            // monitor and can be adjusted again by Windows on secondary displays.
+            fit_maximized_window(hwnd, &mut *(lp.0 as *mut WINDOWPOS));
+        }
         // Tao hit-tests the native frame, including the 24-point web shadow
         // gutter. The HTML targets already start native resize gestures at the
         // visible edge; veto only these extra outer-frame targets. Keep the
@@ -260,11 +383,7 @@ unsafe extern "system" fn snap_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     && y < rect.bottom
                     && let Ok(parent) = GetParent(hwnd)
                 {
-                    let command = if IsZoomed(parent).as_bool() {
-                        SC_RESTORE
-                    } else {
-                        SC_MAXIMIZE
-                    };
+                    let command = maximize_command(parent);
                     let _ = PostMessageW(Some(parent), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0));
                 }
                 return LRESULT(0);
@@ -295,7 +414,7 @@ mod tests {
     struct Forwarded {
         paint: bool,
         activate: Option<isize>,
-        calculate: Option<usize>,
+        calculate: bool,
         hit: Option<i32>,
     }
 
@@ -316,12 +435,7 @@ mod tests {
                     return LRESULT(1);
                 }
                 WM_NCCALCSIZE => {
-                    forwarded.calculate = Some(wp.0);
-                    // Stand in for Tao's structured maximize/work-area sizing.
-                    if wp.0 != 0 {
-                        let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
-                        params.rgrc[0].bottom -= 1;
-                    }
+                    forwarded.calculate = true;
                     return LRESULT(0);
                 }
                 _ => {}
@@ -331,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn frameless_messages_skip_paint_but_preserve_activation_and_work_area_layout() {
+    fn frameless_messages_skip_paint_and_insets_but_preserve_activation() {
         struct HiddenWindow(HWND);
         impl Drop for HiddenWindow {
             fn drop(&mut self) {
@@ -422,7 +536,6 @@ mod tests {
             );
             assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (-1200, 20, -200, 720));
             assert!(!forwarded.paint);
-            assert_eq!(forwarded.calculate, None);
             let mut params = NCCALCSIZE_PARAMS::default();
             params.rgrc[0] = rect;
             SendMessageW(
@@ -431,8 +544,84 @@ mod tests {
                 Some(WPARAM(1)),
                 Some(LPARAM(std::ptr::from_mut(&mut params) as isize)),
             );
-            assert_eq!(forwarded.calculate, Some(1));
-            assert_eq!(params.rgrc[0].bottom, 719);
+            assert!(!forwarded.calculate);
+            assert_eq!(params.rgrc[0], rect);
+        }
+    }
+
+    #[test]
+    fn maximized_bounds_match_the_work_area_with_a_taskbar_on_any_edge() {
+        // A 150% secondary monitor to the left of and above the primary.
+        // GetMonitorInfoW supplies physical pixels, so no DPI scaling is needed.
+        let monitor = RECT {
+            left: -2560,
+            top: -360,
+            right: 0,
+            bottom: 1080,
+        };
+        for work in [
+            RECT { left: -2488, ..monitor },
+            RECT { top: -288, ..monitor },
+            RECT { right: -72, ..monitor },
+            RECT {
+                bottom: 1008,
+                ..monitor
+            },
+        ] {
+            assert_eq!(maximized_rect(monitor, work, |_| false), work);
+        }
+    }
+
+    #[test]
+    fn auto_hide_reserves_one_physical_pixel_on_the_reported_monitor_edge() {
+        for monitor in [
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }, // 100%
+            RECT {
+                left: -3840,
+                top: -1080,
+                right: 0,
+                bottom: 1080,
+            }, // 200%
+        ] {
+            for (edge, inset) in [
+                (
+                    ABE_LEFT,
+                    RECT {
+                        left: monitor.left + 1,
+                        ..monitor
+                    },
+                ),
+                (
+                    ABE_TOP,
+                    RECT {
+                        top: monitor.top + 1,
+                        ..monitor
+                    },
+                ),
+                (
+                    ABE_RIGHT,
+                    RECT {
+                        right: monitor.right - 1,
+                        ..monitor
+                    },
+                ),
+                (
+                    ABE_BOTTOM,
+                    RECT {
+                        bottom: monitor.bottom - 1,
+                        ..monitor
+                    },
+                ),
+            ] {
+                let auto_hide = |candidate| candidate == edge;
+                assert_eq!(maximized_rect(monitor, monitor, auto_hide), inset);
+                assert_eq!(maximized_rect(monitor, inset, auto_hide), inset);
+            }
         }
     }
 }

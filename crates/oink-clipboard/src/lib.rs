@@ -326,6 +326,11 @@ pub trait FileContents: Send + Sync {
     }
     /// 打开清单中第 `index` 个条目（必须是文件）的内容，从头读取。
     fn open(&self, index: usize) -> std::io::Result<Box<dyn std::io::Read + Send>>;
+    /// Open a fresh reader for a seek. Return its actual starting position
+    /// (at or before the requested byte). Sequential providers start at zero.
+    fn open_for_seek(&self, index: usize, _offset: u64) -> std::io::Result<(FileReader, u64)> {
+        self.open(index).map(|reader| (reader, 0))
+    }
     /// 当前文件元数据；实现可以等待源端 FileInfo（仅后台线程调用）。
     /// None 表示该 provider 无动态元数据，使用清单值。
     fn metadata(&self, _index: usize) -> std::io::Result<Option<FileMetadata>> {

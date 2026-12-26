@@ -19,6 +19,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect};
 use tauri::WebviewWindow;
 
+pub(crate) mod touch;
+
 type Observer = Retained<ProtocolObject<dyn NSObjectProtocol>>;
 
 thread_local! {
@@ -30,6 +32,7 @@ struct TitleDrag {
     native: Retained<NSWindow>,
     phase: Cell<DragPhase>,
     generation: Cell<u64>,
+    touch_layout: RefCell<Option<crate::shell::TitleTouchLayout>>,
     observers: RefCell<Vec<Observer>>,
 }
 
@@ -37,10 +40,20 @@ struct TitleDrag {
 enum DragPhase {
     Idle,
     Moving,
+    Touch,
     Restoring(u64),
 }
 
 impl TitleDrag {
+    fn begin(&self, phase: DragPhase) -> u64 {
+        let generation = self.generation.get().wrapping_add(1).max(1);
+        self.generation.set(generation);
+        self.phase.set(phase);
+        self.native
+            .setStyleMask(self.native.styleMask() | NSWindowStyleMask::Resizable);
+        generation
+    }
+
     fn finish(&self) {
         if self.phase.replace(DragPhase::Idle) != DragPhase::Idle {
             self.native
@@ -64,10 +77,7 @@ pub fn start_title_drag(window: &WebviewWindow) -> tauri::Result<()> {
         // WindowManager needs the native capability from before the move
         // starts through its resize commit after release. Clearing it on UP
         // (even on the next main-queue turn) cancelled corner tiles on 26.6.2.
-        drag.phase.set(DragPhase::Moving);
-        drag.generation.set(drag.generation.get().wrapping_add(1));
-        drag.native
-            .setStyleMask(drag.native.styleMask() | NSWindowStyleMask::Resizable);
+        drag.begin(DragPhase::Moving);
         if let Err(error) = window.start_dragging() {
             drag.finish();
             return Err(error);
@@ -159,6 +169,7 @@ pub fn prepare(window: &WebviewWindow) -> tauri::Result<()> {
         native: native.clone(),
         phase: Cell::new(DragPhase::Idle),
         generation: Cell::new(0),
+        touch_layout: RefCell::new(None),
         observers: RefCell::new(Vec::new()),
     });
     let center = NSNotificationCenter::defaultCenter();
@@ -182,7 +193,9 @@ pub fn prepare(window: &WebviewWindow) -> tauri::Result<()> {
             };
             if !resize {
                 owner.finish();
-            } else if owner.phase.get() == DragPhase::Moving && NSEvent::pressedMouseButtons() & 1 == 0 {
+            } else if matches!(owner.phase.get(), DragPhase::Moving | DragPhase::Touch)
+                && NSEvent::pressedMouseButtons() & 1 == 0
+            {
                 let restoring = DragPhase::Restoring(owner.generation.get());
                 owner.phase.set(restoring);
                 let weak = Rc::downgrade(&owner);
@@ -202,6 +215,7 @@ pub fn prepare(window: &WebviewWindow) -> tauri::Result<()> {
         title_drag.observers.borrow_mut().push(observer);
     }
     TITLE_DRAG.with(|slot| *slot.borrow_mut() = Some(title_drag.clone()));
+    touch::install(window)?;
     native.setAcceptsMouseMovedEvents(true);
     let captured = Rc::new(Cell::new(false));
     sync_mouse_region(&native, &captured);
@@ -322,7 +336,9 @@ pub fn prepare(window: &WebviewWindow) -> tauri::Result<()> {
 
 pub fn closed() {
     TITLE_DRAG.with(|slot| {
-        if let Some(drag) = slot.borrow_mut().take() {
+        let drag = slot.borrow_mut().take();
+        if let Some(drag) = drag {
+            drag.finish();
             let center = NSNotificationCenter::defaultCenter();
             for observer in drag.observers.borrow_mut().drain(..) {
                 // SAFETY: token from the current AppKit thread's registration.

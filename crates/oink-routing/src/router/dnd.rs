@@ -15,7 +15,7 @@ use oink_foundation::clipboard::ClipData;
 use oink_foundation::content::ClipId;
 use oink_foundation::content::OfferId;
 use oink_foundation::dnd::DragImage;
-use oink_foundation::input::MouseButton;
+use oink_foundation::input::{InputMode, MouseButton};
 use oink_foundation::{DeviceId, Point};
 
 use super::{Output, Router, Target};
@@ -1310,8 +1310,17 @@ impl Router {
         delta_units: (f64, f64),
         at: Point,
     ) {
-        if self.local_click_reserved()
-            || !self.dnd_enabled()
+        if self.local_click_reserved() {
+            if self.fresh_join && input == self.me() && self.left_only(input) && self.dnd_enabled() {
+                self.local_click_drag_edge(Some(super::local_click::DragEdge {
+                    at: from.clone(),
+                    dst,
+                    delta: delta_units,
+                }));
+            }
+            return;
+        }
+        if !self.dnd_enabled()
             || (self.focus_pinned() && !self.pointer_lock_escape_held())
             || self.system_clip_active()
             || self.paused
@@ -1967,7 +1976,7 @@ impl Router {
         if self.local_click_reserved()
             || id.origin != self.me()
             || !self.dnd_enabled()
-            || (input == self.me() && self.mouse_local())
+            || (input == self.me() && self.cfg.settings.mouse_mode == InputMode::Local)
         {
             return;
         }
@@ -2763,6 +2772,7 @@ mod connection_tests {
                 let upper = Rect::new(1560., -1080., 1920., 1080.);
                 let target = Rect::new(0., 0., 1920., 1080.);
                 let mut layout = crate::SimpleLayout::new();
+                layout.crossing_resistance = oink_display::layout::CrossingResistance::High;
                 for (device, key, bounds, plane) in [
                     (me, "primary", primary, primary),
                     (me, "upper", upper, upper),

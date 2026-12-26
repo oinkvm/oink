@@ -1,10 +1,12 @@
-import type { DeviceKey, Placement, Point, ScreenKey, Size } from './types';
+import type { CrossingResistance, DeviceKey, Placement, Point, ScreenKey, Size } from './types';
 
 /** Opaque tokens/revisions are strings: Rust u64 values must not pass through JS numbers. */
 export type Token = string;
 export type ProfileName = { kind: 'default' } | { kind: 'custom'; value: string };
 export interface Disabled { screen: ScreenKey; disabled: boolean }
 export interface DeviceSharing { device: DeviceKey; shared: boolean }
+/** Devices without an entry have no corner block. */
+export interface DeviceCornerBlock { device: DeviceKey; percent: number }
 export interface NativeState {
   device: DeviceKey;
   token: Token;
@@ -12,6 +14,8 @@ export interface NativeState {
   screens: { screen: ScreenKey; origin: Point; size: Size }[];
 }
 export interface Topology {
+  /** Absent when off. */
+  crossing_resistance?: CrossingResistance;
   gap_travel: boolean;
   overlap_tolerance: number;
   minimum_portal: number;
@@ -23,6 +27,7 @@ export interface ArrangementSnapshot {
   placements: Placement[];
   disabled: Disabled[];
   screen_shared?: DeviceSharing[];
+  corner_blocks?: DeviceCornerBlock[];
   native: NativeState[];
   topology: Topology;
   active_profile_id: string;

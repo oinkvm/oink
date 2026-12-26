@@ -1,5 +1,6 @@
 //! Ordered native HID mouse input for system typing visibility and keyboard/TSM
 //! activation. Native events retain their OS-produced coordinates and identity.
+use std::num::NonZeroI64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -42,6 +43,7 @@ enum Kind {
         count: i32,
         flags: CGEventFlags,
         submitted: Option<u64>,
+        down_number: Option<NonZeroI64>,
     },
     Cg(CGEventType),
 }
@@ -122,7 +124,10 @@ pub(super) struct Receipt<'a> {
 }
 impl Receipt<'_> {
     pub fn wait(self) -> Result<(), InputError> {
-        self.started.map_or(Ok(()), |started| self.motion.wait(started))
+        self.wait_with_down_number().map(|_| ())
+    }
+    pub(super) fn wait_with_down_number(self) -> Result<Option<NonZeroI64>, InputError> {
+        self.started.map_or(Ok(None), |started| self.motion.wait(started))
     }
     /// Held-source transitions require a real delivery observer. An accepted
     /// post without an active tap cannot authorize the next native phase.
@@ -130,6 +135,7 @@ impl Receipt<'_> {
         self.started
             .ok_or_else(|| InputError::Platform("held source event has no delivery observer".into()))
             .and_then(|started| self.motion.wait(started))
+            .map(|_| ())
     }
 }
 
@@ -200,7 +206,7 @@ impl Motion {
         });
         Ok(Some(started))
     }
-    fn wait(&self, started: u64) -> Result<(), InputError> {
+    fn wait(&self, started: u64) -> Result<Option<NonZeroI64>, InputError> {
         let state = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         // Bounds failed OS delivery, not cursor hiding. Never replay a timed-out
         // post via the other API. Cancellation shares this mutex with the predicate.
@@ -213,23 +219,24 @@ impl Motion {
                     .is_some_and(|f| f.started == started && !f.complete && !f.cancelled)
             })
             .unwrap_or_else(|e| e.into_inner());
-        let complete = if state.flight.as_ref().is_some_and(|f| f.started == started) {
-            state.flight.take().is_some_and(|f| f.complete && !f.cancelled)
-        } else {
-            false
-        };
-        if complete {
-            Ok(())
-        } else {
-            Err(InputError::Platform(
+        let Some(flight) = state
+            .flight
+            .take_if(|f| f.started == started)
+            .filter(|f| f.complete && !f.cancelled)
+        else {
+            return Err(InputError::Platform(
                 "input post was not acknowledged by the session tap".into(),
-            ))
-        }
+            ));
+        };
+        Ok(match flight.kind {
+            Kind::HidButton { down_number, .. } => down_number,
+            _ => None,
+        })
     }
     pub fn submit_cg(&self, event: &CGEvent, tap: CGEventTapLocation) -> Result<Receipt<'_>, InputError> {
         let started = self.begin_cg(CGEvent::r#type(Some(event)))?;
         stamp_cg_event(event, started, super::tap::now_event_ns());
-        CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, super::inject::MAGIC);
+        mark_cg_event(event);
         CGEvent::post(tap, Some(event));
         Ok(Receipt {
             motion: self,
@@ -337,6 +344,7 @@ impl Motion {
             count: button.count,
             flags: button.flags,
             submitted: None,
+            down_number: None,
         })?
         else {
             return Ok(None);
@@ -436,9 +444,21 @@ impl Motion {
             );
             return true;
         };
-        let Kind::HidButton { flags, count, .. } = f.kind else {
+        let Kind::HidButton {
+            flags,
+            count,
+            down_number,
+            ..
+        } = &mut f.kind
+        else {
             return true;
         };
+        let (flags, count) = (*flags, *count);
+        // B-19: WindowServer can replace NX eventNum. Return the signed Session
+        // value only on this matched receipt. Zero supplies no usable identity.
+        if ty == CGEventType::LeftMouseDown {
+            *down_number = NonZeroI64::new(field(CGEventField::MouseEventNumber));
+        }
         let raw = CGEvent::flags(Some(event));
         // set_flags(0) preserved activation/Caps/composition in the 14.7.8
         // diagnostic, and nonzero Shift/Control/Option/Command reached the DOM.
@@ -553,9 +573,52 @@ fn stamp_cg_event(event: &CGEvent, acknowledgement: Option<u64>, now: u64) {
     }
 }
 
+/// Wheel events carry the marker only through their CGEventSource. Writing
+/// EventSourceUserData on an event makes CoreGraphics silently ignore every
+/// later write, also on copies. Smooth-scrolling tools (Mos 4.x) copy our wheel
+/// event, fail to put their own marker on the frames, take the frames for new
+/// input and swallow all of them, so nothing scrolls. The source's value is
+/// readable on the event, survives posting to our session tap, and can still be
+/// replaced. Posted wheel events on macOS 26.6.2: 120/120 recognised by a
+/// session tap, 120/120 replaceable by a later one (0/120 when also written here).
+fn mark_cg_event(event: &CGEvent) {
+    if CGEvent::r#type(Some(event)) == CGEventType::ScrollWheel {
+        debug_assert_eq!(
+            CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData),
+            super::inject::MAGIC,
+            "wheel events must be created from the marked source"
+        );
+        return;
+    }
+    CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, super::inject::MAGIC);
+}
+
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+    #[test]
+    fn wheel_marker_is_ours_and_stays_replaceable_by_smooth_scrolling_tools() {
+        const FOREIGN: i64 = 0x4D4F_5353;
+        let source = objc2_core_graphics::CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();
+        objc2_core_graphics::CGEventSource::set_user_data(Some(&source), super::super::inject::MAGIC);
+        let tag = |event: &CGEvent| CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData);
+        for unit in [
+            objc2_core_graphics::CGScrollEventUnit::Line,
+            objc2_core_graphics::CGScrollEventUnit::Pixel,
+        ] {
+            let wheel = CGEvent::new_scroll_wheel_event2(Some(&source), unit, 2, 1, 0, 0).unwrap();
+            mark_cg_event(&wheel);
+            assert_eq!(tag(&wheel), super::super::inject::MAGIC);
+            let frame = CGEvent::new_copy(Some(&wheel)).unwrap();
+            CGEvent::set_integer_value_field(Some(&frame), CGEventField::EventSourceUserData, FOREIGN);
+            assert_eq!(tag(&frame), FOREIGN);
+        }
+        // Other events keep the explicit marker, whatever source they came from.
+        let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+        mark_cg_event(&key);
+        assert_eq!(tag(&key), super::super::inject::MAGIC);
+    }
+
     #[test]
     fn keyboard_timestamps_share_submission_clock_without_ordinary_key_ack() {
         let source = objc2_core_graphics::CGEventSource::new(CGEventSourceStateID::Private).unwrap();
@@ -683,6 +746,7 @@ mod tests {
                 count: 1,
                 flags: CGEventFlags(0),
                 submitted: Some(110),
+                down_number: None,
             },
             complete: false,
             cancelled: false,
@@ -701,10 +765,12 @@ mod tests {
             (CGEventField::EventSourceStateID, 1),
             (CGEventField::EventSourceUnixProcessID, i64::from(std::process::id())),
             (CGEventField::MouseEventClickState, 2),
+            (CGEventField::MouseEventNumber, 0),
         ] {
             CGEvent::set_integer_value_field(Some(&event), field, value);
         }
         assert!(motion.finish_button(generation, CGEventType::LeftMouseDown, &event));
+        assert_eq!(motion.wait(100).unwrap(), None);
         assert_eq!(
             CGEvent::integer_value_field(Some(&event), CGEventField::MouseEventClickState),
             1
@@ -736,6 +802,7 @@ mod tests {
                             count,
                             flags: button.flags,
                             submitted: Some(110),
+                            down_number: None,
                         },
                         complete: false,
                         cancelled: false,
@@ -774,7 +841,12 @@ mod tests {
                     // A duplicate/late own event cannot take metadata from an
                     // already acknowledged flight, even of the same button.
                     CGEvent::set_integer_value_field(Some(&event), CGEventField::MouseEventClickState, 65);
+                    CGEvent::set_integer_value_field(Some(&event), CGEventField::MouseEventNumber, 777);
                     assert!(motion.finish_button(generation, button.event_type(), &event));
+                    assert_eq!(
+                        motion.wait(100).unwrap().map(NonZeroI64::get),
+                        (number == 0 && pressed).then_some(-32459)
+                    );
                     assert_eq!(
                         CGEvent::integer_value_field(Some(&event), CGEventField::MouseEventClickState),
                         65
@@ -905,6 +977,7 @@ mod tests {
                 count: 3,
                 flags: CGEventFlags(0),
                 submitted: None,
+                down_number: None,
             },
             complete: false,
             cancelled: false,

@@ -51,6 +51,7 @@ export function renderLayout(
       groupSize: layout.geometry.screens.filter(peer => peer.key.device === screen.key.device).length,
       wallpaper: index,
       image: wallpapers[id],
+      cornerBlock: screen.corner_block ?? 0,
       labelWidth: resolution.w,
       labelHeight: resolution.h,
       minimumWidth: screen.size.w * RENDER_SCALE * Math.min(1, 640 / native.w),

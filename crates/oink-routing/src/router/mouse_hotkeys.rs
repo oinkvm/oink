@@ -68,23 +68,24 @@ impl Router {
         if self.fully_paused {
             return None;
         }
-        let escape = self
+        // A hold binding ignores modifiers, but must not shadow an exact chord.
+        let action = self
             .hotkeys
-            .bindings()
-            .iter()
-            .any(|b| b.action == "lock_escape" && b.chord.key == code);
-        let action = if escape {
-            "lock_escape"
-        } else {
-            self.hotkeys.matching(code, held)?
-        }
-        .to_owned();
+            .matching(code, held)
+            .or_else(|| {
+                self.hotkeys
+                    .bindings()
+                    .iter()
+                    .find(|b| b.action == "lock_escape" && b.chord.key == code)
+                    .map(|b| b.action.as_str())
+            })?
+            .to_owned();
         if action == "lock_remote_windows" && self.windows_lock_target().is_none() {
             return None;
         }
         self.consumed_mouse_shortcuts.insert(button);
         tracing::info!(%action, "mouse hotkey pressed");
-        if escape {
+        if action == "lock_escape" {
             self.lock_escape_keys.insert(code);
             self.publish_lock_escape();
         } else if action == "pause_all" || action == "toggle_sharing" {

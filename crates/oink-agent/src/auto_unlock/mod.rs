@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::Zeroize;
+pub mod lock;
 pub mod sync;
 pub mod typing;
 
@@ -144,7 +145,13 @@ pub(crate) fn remote_input(source: DeviceId, age_ms: u32) {
     #[cfg(not(windows))]
     let _ = (source, age_ms);
 }
-pub(crate) fn attempt(node: &crate::node::Node, epoch: u64, source: DeviceId, initial_input_age_ms: Option<u32>) {
+pub(crate) fn attempt(
+    node: &crate::node::Node,
+    epoch: u64,
+    source: DeviceId,
+    initial_input_age_ms: Option<u32>,
+    valid: &std::sync::atomic::AtomicBool,
+) {
     if node.profile() != crate::node::Profile::User {
         return;
     }
@@ -157,7 +164,10 @@ pub(crate) fn attempt(node: &crate::node::Node, epoch: u64, source: DeviceId, in
         record_flow_diagnostic(9, epoch, 1);
         return;
     };
-    if platform_status() != Ok(true) || backend.session_locked() != Some(true) {
+    if !valid.load(std::sync::atomic::Ordering::Acquire)
+        || platform_status() != Ok(true)
+        || backend.session_locked() != Some(true)
+    {
         record_flow_diagnostic(9, epoch, 2);
         return;
     }
@@ -338,7 +348,12 @@ pub(crate) fn local_unlock_edge(node: &crate::node::Node) {
 /// prechecks that need no waiting come first, so a device that is unlocked,
 /// paused or not set up is never woken. Every skip is silent; only the reasons
 /// listed in `sync::SyncSkip` are recorded.
-pub(crate) fn sync_attempt(node: &crate::node::Node, source: DeviceId, epoch: u64) {
+pub(crate) fn sync_attempt(
+    node: &crate::node::Node,
+    source: DeviceId,
+    epoch: u64,
+    valid: &std::sync::atomic::AtomicBool,
+) {
     use sync::{SourceAnswer, SyncSkip};
     sync::record_diagnostic(3, epoch, 0);
     if node.profile() != crate::node::Profile::User {
@@ -352,7 +367,8 @@ pub(crate) fn sync_attempt(node: &crate::node::Node, source: DeviceId, epoch: u6
     };
     let dir = node.data_dir();
     let backend = node.input_backend().clone();
-    let precheck = if !node.input_status().is_ok_and(|s| !s.paused) {
+    let precheck = if !valid.load(std::sync::atomic::Ordering::Acquire) || !node.input_status().is_ok_and(|s| !s.paused)
+    {
         3
     } else if platform_status() != Ok(true) {
         4
@@ -386,6 +402,9 @@ pub(crate) fn sync_attempt(node: &crate::node::Node, source: DeviceId, epoch: u6
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => SourceAnswer::Cancelled,
     };
     sync::record_diagnostic(6, epoch, answer.diagnostic_code());
+    if !valid.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let skip = match (woke, answer) {
         (_, SourceAnswer::Cancelled) => return,
         (Err(()), _) => SyncSkip::DisplayWake,

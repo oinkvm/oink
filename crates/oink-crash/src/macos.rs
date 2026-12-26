@@ -164,6 +164,9 @@ pub fn extract_with_objc(
         return None;
     }
     let class = match raw.pointer("/exception/type").and_then(Value::as_str) {
+        // Rust's own handler turns an overflow of a Rust thread into an abort;
+        // the system's worker threads reach this report as they are.
+        Some("EXC_BAD_ACCESS") if hit_stack_guard(&raw) => ExceptionClass::StackOverflow,
         Some("EXC_BAD_ACCESS") => ExceptionClass::BadAccess,
         Some("EXC_BAD_INSTRUCTION") => ExceptionClass::BadInstruction,
         Some("EXC_ARITHMETIC") => ExceptionClass::Arithmetic,
@@ -174,6 +177,7 @@ pub fn extract_with_objc(
         _ => ExceptionClass::Unknown,
     };
     let mut crash = SafeCrash::empty(lifetime.build, lifetime.component, CrashKind::NativeException, class);
+    crash.thread = thread_name(&raw);
     for (slot, frame) in crash
         .frames
         .iter_mut()
@@ -204,23 +208,26 @@ struct ThrowFrame {
     offset: u64,
 }
 fn attach_objc(crash: &mut SafeCrash, raw: &Value, lifetime: Lifetime, manifest: &Manifest, at: u64, bytes: &[u8]) {
-    // A throw alone is never a fatal candidate. Require the SIGABRT marker
-    // recorded with an escaping exception, plus an attributable OS fatal report
-    // on the same thread/process and within the immediate fatal time window.
+    // A throw alone is never a fatal candidate. It needs an attributable OS
+    // fatal report on the same thread/process within the immediate fatal time
+    // window, and proof that the exception was not caught: the OS report's own
+    // throw stack, or the SIGABRT marker for an exception that died in Rust.
+    // By SIGABRT an ordinary uncaught NSException has already been counted as
+    // caught by the C++ runtime, so the marker misses it (macOS 26).
     if crash.exception_class != ExceptionClass::Abort
         || raw.pointer("/exception/signal").and_then(Value::as_str) != Some("SIGABRT")
         || bytes.len() > 128 * 1024
     {
         return;
     }
-    let Some(thread) = raw
-        .get("faultingThread")
-        .and_then(Value::as_u64)
-        .and_then(|i| raw.get("threads")?.as_array()?.get(i as usize))
-        .and_then(|thread| thread.get("id")?.as_u64())
-    else {
+    let Some(images) = raw.get("usedImages").and_then(Value::as_array) else {
         return;
     };
+    let uncaught = raw
+        .get("lastExceptionBacktrace")
+        .and_then(Value::as_array)
+        .filter(|trace| !trace.is_empty());
+    let thread = faulting_thread(raw).and_then(|thread| thread.get("id")?.as_u64());
     let latest = bytes
         .split(|b| *b == b'\n')
         .filter(|line| line.len() <= 16384)
@@ -228,98 +235,152 @@ fn attach_objc(crash: &mut SafeCrash, raw: &Value, lifetime: Lifetime, manifest:
         .filter(|record| {
             record.schema == 1
                 && record.pid == lifetime.pid
-                && record.thread == thread
+                && Some(record.thread) == thread
                 && record.unix_seconds >= lifetime.armed_at
                 && record.unix_seconds <= at
                 && at - record.unix_seconds <= 5
                 && record.frames.len() <= 64
         })
         .max_by_key(|record| record.sequence);
-    let Some(record) = latest.filter(|record| record.fatal == 1) else {
-        return;
+    let record = latest.filter(|record| record.fatal == 1 || uncaught.is_some());
+    let (name, frames) = match (uncaught, record) {
+        // The File Provider extension keeps no records, so its exceptions have a
+        // stack but no name.
+        (Some(trace), record) => (
+            record.map_or(ExceptionName::identify("other"), |record| record.name),
+            project_throw(images, trace, manifest, lifetime.image),
+        ),
+        (None, Some(record)) => (
+            record.name,
+            project_record(images, record.frames, manifest, lifetime.image),
+        ),
+        (None, None) => return,
     };
     let mut thrown = ObjcException {
-        name: record.name,
+        name,
         frames: [[None; 32]; 2],
     };
-    let frames = record.frames.into_iter().skip(1).filter_map(|frame| {
-        if frame.uuid.len() != 32 || !frame.uuid.is_ascii() {
-            return None;
-        }
-        let mut id = [0; 16];
-        for (i, byte) in id.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&frame.uuid[i * 2..i * 2 + 2], 16).ok()?;
-        }
-        let image = manifest.image(id, lifetime.image)?;
-        let arch = raw
-            .get("usedImages")?
-            .as_array()?
-            .iter()
-            .find(|i| i.get("uuid").and_then(Value::as_str).and_then(debug_id) == Some(id))?
-            .get("arch")?
-            .as_str()?;
-        let offset = match arch {
-            "arm64" | "arm64e" => (frame.offset & !3).checked_sub(4)?,
-            "x86_64" | "x86_64h" => frame.offset.checked_sub(1)?,
-            _ => return None,
-        };
-        (offset < image.text_size).then_some(Frame::Native {
-            image: image.slot,
+    for (slot, frame) in thrown.frames.iter_mut().flatten().zip(frames) {
+        *slot = Some(frame);
+    }
+    crash.objc_exception = Some(thrown);
+}
+fn project_record(images: &[Value], frames: Vec<ThrowFrame>, manifest: &Manifest, preferred: ImageSlot) -> Vec<Frame> {
+    frames
+        .into_iter()
+        .skip(1)
+        .filter_map(|frame| {
+            if frame.uuid.len() != 32 || !frame.uuid.is_ascii() {
+                return None;
+            }
+            let mut id = [0; 16];
+            for (i, byte) in id.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&frame.uuid[i * 2..i * 2 + 2], 16).ok()?;
+            }
+            let image = images
+                .iter()
+                .find(|i| i.get("uuid").and_then(Value::as_str).and_then(debug_id) == Some(id))?;
+            project_location(image, call_site(image, frame.offset)?, manifest, preferred)
+        })
+        .collect()
+}
+/// The throw itself is `objc_exception_throw` in libobjc; the frames in front of
+/// it are the runtime's hook and ours.
+fn project_throw(images: &[Value], trace: &[Value], manifest: &Manifest, preferred: ImageSlot) -> Vec<Frame> {
+    let start = trace
+        .iter()
+        .position(|frame| {
+            frame_image(frame, images)
+                .and_then(|image| image.get("name"))
+                .and_then(Value::as_str)
+                == Some("libobjc.A.dylib")
+        })
+        .unwrap_or(0);
+    trace[start..]
+        .iter()
+        .filter_map(|frame| {
+            let image = frame_image(frame, images)?;
+            let offset = call_site(image, frame.get("imageOffset")?.as_u64()?)?;
+            project_location(image, offset, manifest, preferred)
+        })
+        .take(64)
+        .collect()
+}
+fn faulting_thread(raw: &Value) -> Option<&Value> {
+    let index = raw.get("faultingThread")?.as_u64()?;
+    raw.get("threads")?.as_array()?.get(usize::try_from(index).ok()?)
+}
+/// The crashed thread's name in an `.ips` report.
+pub fn thread_name(raw: &Value) -> Option<ThreadName> {
+    let thread = faulting_thread(raw)?;
+    if thread.get("queue").and_then(Value::as_str) == Some("com.apple.main-thread") {
+        return Some(ThreadName::identify("main"));
+    }
+    Some(ThreadName::identify(thread.get("name")?.as_str()?))
+}
+/// macOS marks the memory region of the faulting address with an arrow.
+fn hit_stack_guard(raw: &Value) -> bool {
+    raw.get("vmRegionInfo").and_then(Value::as_str).is_some_and(|regions| {
+        regions
+            .lines()
+            .filter_map(|line| line.strip_prefix("--->"))
+            .any(|region| region.trim_start().starts_with("STACK GUARD"))
+    })
+}
+fn frame_image<'a>(frame: &Value, images: &'a [Value]) -> Option<&'a Value> {
+    images.get(usize::try_from(frame.get("imageIndex")?.as_u64()?).ok()?)
+}
+/// Every frame but the faulting one holds a return address. Apply Sentry
+/// symbolic's architecture rule BEFORE dropping any frame, or the first
+/// retained caller becomes a false PC. Unknown architectures are never guessed.
+fn call_site(image: &Value, offset: u64) -> Option<u64> {
+    match image.get("arch")?.as_str()? {
+        "arm64" | "arm64e" => (offset & !3).checked_sub(4),
+        "x86_64" | "x86_64h" => offset.checked_sub(1),
+        _ => None,
+    }
+}
+fn project_location(image: &Value, offset: u64, manifest: &Manifest, preferred: ImageSlot) -> Option<Frame> {
+    if let Some(id) = image.get("uuid").and_then(Value::as_str).and_then(debug_id)
+        && let Some(shipped) = manifest.image(id, preferred)
+    {
+        return (offset < shipped.text_size).then_some(Frame::Native {
+            image: shipped.slot,
             offset,
             debug_id: id,
             debug_age: 0,
             code_id: None,
-            image_size: image.text_size,
-        })
-    });
-    for (slot, frame) in thrown.frames.iter_mut().flatten().zip(frames) {
-        *slot = Some(frame);
+            image_size: shipped.text_size,
+        });
     }
-    // A sanitized name is still useful when no original caller belongs to a
-    // shipped image. Never include system UUIDs, symbols or memory addresses.
-    crash.objc_exception = Some(thrown);
+    let name = image
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| path.starts_with("/System/") || path.starts_with("/usr/lib/"))
+        .and_then(|path| path.rsplit('/').next())
+        .unwrap_or("other");
+    Some(Frame::system(SystemModule::identify(name), offset))
 }
-/// Shared numeric projection for attributable upload and local diagnostic views.
+/// Shared projection for attributable upload and local diagnostic views.
 pub fn project_frames(raw: &Value, manifest: &Manifest, preferred: ImageSlot) -> Option<Vec<Frame>> {
     let images = raw.get("usedImages")?.as_array()?;
     if images.len() > 4096 {
         return None;
     }
-    let thread = raw
-        .get("faultingThread")
-        .and_then(Value::as_u64)
-        .and_then(|i| raw.get("threads")?.as_array()?.get(i as usize))?;
-    let frames = thread.get("frames")?.as_array()?;
+    let frames = faulting_thread(raw)?.get("frames")?.as_array()?;
     Some(
         frames
             .iter()
             .enumerate()
-            .filter_map(|(position, f)| {
-                let index = f.get("imageIndex")?.as_u64()? as usize;
-                let image = images.get(index)?;
-                let offset = f.get("imageOffset")?.as_u64()?;
-                // .ips frame zero is the context PC; subsequent frames are return
-                // PCs. Apply Sentry symbolic's architecture rule BEFORE dropping
-                // system frames, or the first retained caller becomes a false PC.
+            .filter_map(|(position, frame)| {
+                let image = frame_image(frame, images)?;
+                let offset = frame.get("imageOffset")?.as_u64()?;
                 let offset = if position == 0 {
                     offset
                 } else {
-                    match image.get("arch")?.as_str()? {
-                        "arm64" | "arm64e" => (offset & !3).checked_sub(4)?,
-                        "x86_64" | "x86_64h" => offset.checked_sub(1)?,
-                        _ => return None, // Never guess a return-PC adjustment.
-                    }
+                    call_site(image, offset)?
                 };
-                let id = debug_id(image.get("uuid")?.as_str()?)?;
-                let shipped = manifest.image(id, preferred)?;
-                (offset < shipped.text_size).then_some(Frame::Native {
-                    image: shipped.slot,
-                    offset,
-                    debug_id: id,
-                    debug_age: 0,
-                    code_id: None,
-                    image_size: shipped.text_size,
-                })
+                project_location(image, offset, manifest, preferred)
             })
             .take(64)
             .collect(),
@@ -407,15 +468,16 @@ mod tests {
         };
         for (arch, expected) in [("arm64", 20), ("x86_64", 23)] {
             let raw = serde_json::json!({"usedImages":[
-                {"uuid":"02020202-0202-0202-0202-020202020202", "arch":arch},
+                {"uuid":"02020202-0202-0202-0202-020202020202", "arch":arch, "path":"/usr/lib/libobjc.A.dylib"},
                 {"uuid":"01010101-0101-0101-0101-010101010101", "arch":arch}],
                 "faultingThread":0,"threads":[{"frames":[
                     {"imageIndex":0,"imageOffset":24},
                     {"imageIndex":1,"imageOffset":24},
                     {"imageIndex":1,"imageOffset":4096}]}]});
             let frames = project_frames(&raw, &manifest, ImageSlot::Agent).unwrap();
-            assert!(matches!(frames[0], Frame::Native{offset,..} if offset == expected));
-            assert_eq!(frames.len(), 2, "normalize before checking image extent too");
+            assert_eq!(frames[0], Frame::system(SystemModule::identify("libobjc.A.dylib"), 24));
+            assert!(matches!(frames[1], Frame::Native{offset,..} if offset == expected));
+            assert_eq!(frames.len(), 3, "normalize before checking image extent too");
             let mut context = raw;
             context["threads"][0]["frames"] = serde_json::json!([{ "imageIndex":1, "imageOffset":24 }]);
             assert!(matches!(
@@ -423,6 +485,13 @@ mod tests {
                 Frame::Native { offset: 24, .. }
             ));
         }
+    }
+    #[test]
+    fn a_worker_thread_overflow_is_not_an_ordinary_bad_access() {
+        let mut raw = serde_json::json!({"vmRegionInfo":"0x16ca4bff8 is in 0x169248000-0x16ca4c000\n      REGION TYPE\n      MALLOC metadata  12e600000-12e604000\n--->  STACK GUARD  169248000-16ca4c000\n      Stack  16ca4c000-16d248000"});
+        assert!(hit_stack_guard(&raw));
+        raw["vmRegionInfo"] = "0x0 is not in any region\n--->  \n      STACK GUARD  169248000-16ca4c000".into();
+        assert!(!hit_stack_guard(&raw));
     }
     #[test]
     fn executable_identity_comes_from_the_image_and_rejects_ambiguous_commands() {
@@ -482,9 +551,14 @@ mod tests {
             policy_version: 3,
             generation: 1,
         };
-        let raw=br#"{"pid":42,"procLaunch":"2026-10-15T00:00:00Z","captureTime":"2026-10-15T00:01:00Z","procPath":"poison-path","exception":{"type":"EXC_BAD_ACCESS","reason":"poison-content"},"usedImages":[{"uuid":"01010101-0101-0101-0101-010101010101","path":"poison-image"},{"uuid":"02020202-0202-0202-0202-020202020202"}],"faultingThread":0,"threads":[{"name":"poison-name","frames":[{"imageIndex":0,"imageOffset":24,"symbol":"poison-symbol"},{"imageIndex":1,"imageOffset":2}]}]}"#;
+        let raw=br#"{"pid":42,"procLaunch":"2026-10-15T00:00:00Z","captureTime":"2026-10-15T00:01:00Z","procPath":"poison-path","exception":{"type":"EXC_BAD_ACCESS","reason":"poison-content"},"usedImages":[{"uuid":"01010101-0101-0101-0101-010101010101","path":"poison-image"},{"uuid":"02020202-0202-0202-0202-020202020202","arch":"arm64","path":"/poison/AppKit"}],"faultingThread":0,"threads":[{"name":"poison-name","frames":[{"imageIndex":0,"imageOffset":24,"symbol":"poison-symbol"},{"imageIndex":1,"imageOffset":40}]}]}"#;
         let (crash, _) = extract(raw, lifetime, consent, &manifest, launched + 120).unwrap();
-        assert_eq!(crash.frames().count(), 1);
+        assert_eq!(crash.frames().count(), 2);
+        assert_eq!(
+            crash.frames().nth(1),
+            Some(&Frame::system(SystemModule::identify("other"), 0))
+        );
+        assert_eq!(crash.thread.as_ref().map(ThreadName::as_str), Some("other"));
         assert!(!serde_json::to_string(&crash).unwrap().contains("poison"));
         for bad in [
             Lifetime { schema: 2, ..lifetime },
@@ -559,6 +633,21 @@ mod native_tests {
         let (crash, _) = crate::capsule::recover(&path, consent, &manifest, OsVersionClass::Unknown, now()).unwrap();
         assert_eq!(crash.component, Component::FileProvider);
         assert_eq!(crash.exception_code, Some(libc::SIGABRT as u32));
+        assert!(crash.objc_exception.is_none());
+        assert!(
+            !std::process::Command::new(&executable)
+                .arg(&path)
+                .arg("named")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (crash, _) = crate::capsule::recover(&path, consent, &manifest, OsVersionClass::Unknown, now()).unwrap();
+        assert_eq!(
+            crash.objc_exception.as_ref().map(|thrown| thrown.name.as_str()),
+            Some("NSInvalidUnarchiveOperationException")
+        );
+        assert!(Report::SafeCrash(crash).validate().is_ok());
         assert!(
             !std::process::Command::new(&executable)
                 .arg(&path)

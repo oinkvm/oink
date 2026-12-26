@@ -495,7 +495,7 @@ impl Delivery {
 pub(super) unsafe extern "system" fn fetch(info: *const CF_CALLBACK_INFO, _: *const CF_CALLBACK_PARAMETERS) {
     // SAFETY: cfapi supplies a live callback record and our registered weak context.
     let info = unsafe { &*info };
-    // SAFETY: the boxed weak context stays allocated until disconnect drains callbacks.
+    // SAFETY: this is the leaked Weak context, valid for the process lifetime.
     let Some(service) = (unsafe { &*info.CallbackContext.cast::<Weak<Service>>() }).upgrade() else {
         return;
     };
@@ -548,7 +548,7 @@ pub(super) unsafe extern "system" fn fetch(info: *const CF_CALLBACK_INFO, _: *co
         Some(request.clone()),
     );
     let id = service.next.fetch_add(1, Ordering::Relaxed);
-    service.requests.lock().unwrap().insert(id, request.clone());
+    service.track_request(id, request.clone(), Instant::now());
     if service
         .jobs
         .send(Work {
@@ -562,7 +562,7 @@ pub(super) unsafe extern "system" fn fetch(info: *const CF_CALLBACK_INFO, _: *co
         })
         .is_err()
     {
-        service.requests.lock().unwrap().remove(&id);
+        service.untrack_request(id);
         reject();
     }
 }
@@ -599,6 +599,6 @@ impl Work {
                     "cloud directory population failed");
             }
         }
-        self.service.requests.lock().unwrap().remove(&self.id);
+        self.service.untrack_request(self.id);
     }
 }

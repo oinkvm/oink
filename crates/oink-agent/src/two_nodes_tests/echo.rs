@@ -250,6 +250,68 @@ fn received_offers_are_always_written() {
     });
 }
 
+#[test]
+fn reconnect_does_not_replay_a_replaced_local_offer() {
+    crate::test_watchdog::run(
+        module_path!(),
+        "reconnect_does_not_replay_a_replaced_local_offer",
+        Some(4),
+        async {
+            use std::io::Read;
+
+            let a = start("replay-receiver", 0).await;
+            let b = start("replay-source", 0).await;
+            b.clip.set_unknown_representation_sizes(true);
+            common::pair(&a.node, &b.node).await;
+            b.clip.copy(text("old source"), Sensitivity::Normal);
+            common::until("B's original offer written on A", || {
+                a.clip.items() == text("old source")
+            })
+            .await;
+            a.clip.copy(text("replacement"), Sensitivity::Normal);
+            common::until("B has written and recorded A's newer offer", || {
+                b.clip.items() == text("replacement") && b.node.clipboard_activity().unwrap().len() == 2
+            })
+            .await;
+            a.node.shutdown().await;
+
+            // A has lost its ordering fence. Model a native clipboard that
+            // publishes before reading, so an unusable offer still changes it.
+            let clipboard = Arc::new(FakeClipboard::new());
+            clipboard.set_deferred_native(true);
+            let a = start_in_with_clipboard(a._dir, "replay-receiver", 0, clipboard).await;
+            let a_links = a.node.links().unwrap();
+            let b_links = b.node.links().unwrap();
+            // The fixtures use loopback with discovery disabled.
+            a_links.update_addresses(b.node.id(), vec![b_links.local_addr()]);
+            b_links.update_addresses(a.node.id(), vec![a_links.local_addr()]);
+            common::active(&[&a.node, &b.node]).await;
+            quiet().await;
+            assert_eq!(
+                a.clip.change_count(),
+                0,
+                "B replayed an offer whose source it had dropped"
+            );
+
+            b.clip.copy(text("fresh source"), Sensitivity::Normal);
+            common::until("B's fresh offer published on A", || a.clip.native_spec().is_some()).await;
+            let spec = a.clip.native_spec().unwrap();
+            let rep = spec.inventory.items[0].representations[0].id;
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                spec.contents.open(rep)?.read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            })
+            .await
+            .unwrap()
+            .expect("the current offer has a readable source");
+            assert_eq!(bytes, b"fresh source");
+            a.node.shutdown().await;
+            b.node.shutdown().await;
+        },
+    );
+}
+
 /// Universal Clipboard (macOS) data is promised by the other Apple device: it
 /// is never read to compare, so it is announced even when it repeats the
 /// previous local copy.

@@ -10,10 +10,13 @@ pub enum Layout {
     V4,
 }
 impl Layout {
+    /// No upper build bound: V4 has been stable since RS1 (checked on 26300), and
+    /// `parse` validates every mask, size and offset. A fixed upper bound silently
+    /// disabled mirroring on each newer Windows build.
     pub fn windows(major: u32, build: u32) -> Option<Self> {
         match (major, build) {
             (10, 10240 | 10586) => Some(Self::V3),
-            (10, 14393..=26200) => Some(Self::V4),
+            (10, 14393..) => Some(Self::V4),
             _ => None,
         }
     }
@@ -172,7 +175,10 @@ mod tests {
             assert!(parse(&b, Layout::V4, |_| false).is_err(), "offset {at}");
         }
         assert_eq!(Layout::windows(10, 10586), Some(Layout::V3));
-        assert_eq!(Layout::windows(10, 26100), Some(Layout::V4));
+        for build in [14393, 26100, 26200, 26300, 30000] {
+            assert_eq!(Layout::windows(10, build), Some(Layout::V4), "build {build}");
+        }
+        assert_eq!(Layout::windows(10, 14392), None);
         assert_eq!(Layout::windows(11, 30000), None);
     }
 }

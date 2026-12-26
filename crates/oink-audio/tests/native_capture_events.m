@@ -1,5 +1,6 @@
 // Synthetic bridge unit tests: never creates a device, tap, or IOProc.
 #include "../native/macos.m"
+void oink_audio_devices_wake(void) {}
 #include <assert.h>
 static OinkCapture *make_capture(void) {
     OinkCapture *capture = calloc(1, sizeof(*capture));

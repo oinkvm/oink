@@ -1,6 +1,7 @@
 //! Typed companion DTO conversion; never extends the frozen layout register.
 use super::{model::*, types::*};
 use crate::api::{DeviceKey, GroupKey, Placement, ScreenKey};
+use crate::config_module::layout_wire;
 use oink_display::layout::LayoutSettings;
 use oink_foundation::{Point, Size};
 use oink_protocol::v1::{
@@ -54,6 +55,21 @@ fn version(v: d::ConfigVersion) -> v1::Result<Version> {
 pub fn point(v: Point) -> V {
     map([(1, v.x.write()), (2, v.y.write())])
 }
+pub(super) fn projected_origins(state: &d::GroupState) -> v1::Result<std::collections::BTreeMap<DeviceKey, Point>> {
+    let layout = state
+        .registers()?
+        .0
+        .into_iter()
+        .find(|r| r.kind() == Ok(2))
+        .ok_or(v1::ErrorCode::StateConflict)?;
+    d::LayoutValue::from_raw(layout.value()?)?
+        .devices()?
+        .0
+        .into_iter()
+        .map(|p| Ok((device(p.device()?)?, read_point(p.origin()?)?)))
+        .collect()
+}
+
 fn read_point(v: d::Point) -> v1::Result<Point> {
     Ok(Point::new(v.x()?, v.y()?))
 }
@@ -125,11 +141,16 @@ pub fn read_disabled(v: d::LayoutProfileDisabled) -> v1::Result<Disabled> {
     })
 }
 pub(crate) fn snapshot(v: &ArrangementSnapshot) -> v1::Result<V> {
-    Ok(map([
+    let mut raw = v1::RawMap::from([
         (
             1,
             list(&v.placements, |p| {
-                map([(1, dev(p.device)), (2, point(p.origin)), (3, p.scale.write())])
+                let mut raw = v1::RawMap::from([(1, dev(p.device)), (2, point(p.origin)), (3, p.scale.write())]);
+                let percent = corner_block(v, p.device);
+                if percent > 0 {
+                    raw.insert(4, u32::from(percent).write());
+                }
+                V::Map(raw)
             }),
         ),
         (2, list(&v.disabled, disabled)),
@@ -147,11 +168,22 @@ pub(crate) fn snapshot(v: &ArrangementSnapshot) -> v1::Result<V> {
             5,
             list(&v.screen_shared, |s| map([(1, dev(s.device)), (2, s.shared.write())])),
         ),
-    ]))
+    ]);
+    if let Some(level) = layout_wire::crossing_resistance_number(v.topology.crossing_resistance) {
+        raw.insert(6, level.write());
+    }
+    Ok(V::Map(raw))
 }
 pub(crate) fn read_snapshot(v: d::LayoutProfileSnapshot, active: &str) -> v1::Result<ArrangementSnapshot> {
     let t = v.topology()?;
+    let mut corner_blocks = Vec::new();
+    for p in v.placements()?.0 {
+        if let Some(percent) = p.corner_block()? {
+            corner_blocks.push((device(p.device()?)?, u8::try_from(percent).unwrap_or(u8::MAX)));
+        }
+    }
     let mut s = ArrangementSnapshot {
+        corner_blocks: Vec::new(),
         screen_shared: v
             .screen_shared()?
             .map(|list| {
@@ -193,9 +225,17 @@ pub(crate) fn read_snapshot(v: d::LayoutProfileSnapshot, active: &str) -> v1::Re
             portal_snap: t.portal_snap()?,
             walls: t.walls()?,
             endpoint_reach: t.endpoint_reach()?,
+            crossing_resistance: v
+                .crossing_resistance()?
+                .and_then(|value| u32::read(&value).ok())
+                .map(layout_wire::crossing_resistance)
+                .unwrap_or_default(),
         },
         active_profile_id: active.into(),
     };
+    for (device, percent) in corner_blocks {
+        set_corner_block(&mut s, device, percent);
+    }
     canonicalize(&mut s);
     Ok(s)
 }

@@ -76,6 +76,8 @@ export class ControlActions {
         }
       }
       this.snapshot();
+      // A pushed card may already have settled this receipt and started the next write.
+      if((result.outcome==='applied'||result.outcome==='no_change')&&lane.flight!==flight)break;
       void this.deps.refresh().then(()=>this.snapshot(),()=>{
         // A supplementary query cannot invalidate an owner success receipt.
         // Live subscribed facts can still settle it under the original deadline.

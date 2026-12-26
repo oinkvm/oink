@@ -186,12 +186,12 @@ fn ds_store_upgrade_discards_build_52_journal_once_and_immediately_serves_new_so
     let path = temp.path().join("grants");
     let grants = store(&path);
     let old_token = grants.issue(WINDOWS, &source, &[NodeId(1)]).unwrap();
-    let old_snapshot = grants.0.state.lock().unwrap().journal.grants[0].snapshots[0].path(&grants.0.path);
+    let old_snapshot = grants.0.state.lock().unwrap().session.grants[0].snapshots[0].path(&grants.0.path);
     assert!(old_snapshot.exists());
     // Build 52 has these same schema-1 fields, without the per-peer view flag
     // or the second snapshot digest. This fixture contains real captured paths.
     let journal_path = path.join("source-links-v1.json");
-    let mut build_52 = serde_json::to_value(&grants.0.state.lock().unwrap().journal).unwrap();
+    let mut build_52 = serde_json::json!({"schema": 1, "grants": &grants.0.state.lock().unwrap().session.grants});
     for grant in build_52["grants"].as_array_mut().unwrap() {
         grant.as_object_mut().unwrap().remove("omit_ds_store");
         for snapshot in grant["snapshots"].as_array_mut().unwrap() {

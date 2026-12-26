@@ -1,8 +1,9 @@
-import { LANGUAGES, secondaryName, tr } from '../i18n';
+import { LANGUAGES, formatFixed, secondaryName, tr } from '../i18n';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Accordion, Button, ColorSwatches, DropdownMenu, MenuItem, Group, Icon, Input, Row, Segmented, Select, Switch, toast, useOink } from 'oink-ui';
-import type { MotionMode, ThemeMode } from 'oink-ui';
+import { useVisible } from '../window/useVisible';
+import type { MotionMode, ThemeMode, RowProps } from 'oink-ui';
 import type { Platform } from '../window/DesktopWindow';
 import { ACCENT_SWATCHES, DEFAULT_ACCENT } from './appearance';
 import type { ReceivedFilesCleanup } from '../api/types';
@@ -10,9 +11,12 @@ import { ApiFailure, api as backend, shell } from '../api/client';
 import type { AutoUnlockFailure, AutoUnlockStatus, AutoUnlockSyncSkip } from '../api/client';
 import { agent, useAgent } from '../api/store';
 import { MicrophoneInput } from './MicrophoneInput';
+import { useDeviceName } from './DeviceName';
 import { ScreenPointerGains } from './ScreenPointerGains';
 import { VirtualMicrophoneDescription, VirtualMicrophone, MicrophonePermission } from './VirtualMicrophone';
-import { GainControl } from './GainControl';
+import { CornerBlock } from './CornerBlock';
+import { CrossingResistance } from './CrossingResistance';
+import { DeviceGain } from './DeviceGain';
 import { KeyMapControl } from './KeyMap';
 import { AudioQualityChart } from './AudioQualityChart';
 import { ChartSpanToggle, LatencyChart, spanDescription, useChartSpan } from './LatencyChart';
@@ -25,7 +29,7 @@ import { UpdateChannel, UpdateCheck, UpdatePreferences, manualUpdates } from './
 import { SHORTCUTS, deviceShortcuts, ShortcutRecorder, spokenKeys } from './Shortcuts';
 import type { ShortcutId } from './Shortcuts';
 import type { LogLevel, PermissionId, Prefs, PrefsApi } from './prefs';
-import { searchSections, sectionsFor, text } from './schema';
+import { foldText, searchSections, sectionsFor, text } from './schema';
 import { LayoutProfileFailure } from '../api/layoutProfiles';
 import { profileErrorText } from '../arrange/snapshot';
 import type { ItemMeta, SectionId } from './schema';
@@ -39,7 +43,7 @@ function hl(s: string, q: string): ReactNode {
     const k = q.trim();
     if (!k)
         return s;
-    const i = s.toLowerCase().indexOf(k.toLowerCase());
+    const i = foldText(s).indexOf(foldText(k));
     if (i < 0)
         return s;
     return <>{s.slice(0, i)}<mark className="setp__hit">{s.slice(i, i + k.length)}</mark>{s.slice(i + k.length)}</>;
@@ -63,6 +67,53 @@ function syncUnlockSkipText(kind: AutoUnlockSyncSkip): string {
         case 'source_disconnected': return tr('上次同步解锁未执行：发起的设备已断开');
     }
 }
+function AutoUnlockRow({ open, platform, autoUnlockFixture, name, ...row }: RowProps & {
+    open: boolean;
+    platform: Platform;
+    autoUnlockFixture?: AutoUnlockStatus;
+    name: string;
+}) {
+    const ref = useRef<HTMLElement>(null);
+    const visible = useVisible(ref, open);
+    const [autoUnlock,setAutoUnlock]=useState<AutoUnlockStatus|null>(null);
+    const autoUnlockRevision=useRef(0);
+    useEffect(()=>{
+        if(!visible) return;
+        if (autoUnlockFixture) {
+            setAutoUnlock(autoUnlockFixture);
+            return;
+        }
+        let active=true;
+        const refresh = async () => {
+            const revision = autoUnlockRevision.current;
+            const value = await backend.autoUnlockStatus().catch(() => null);
+            if (!active || revision !== autoUnlockRevision.current) return;
+            setAutoUnlock(previous => previous?.enabled === value?.enabled
+                && previous?.failure === value?.failure && previous?.windows_hello_only === value?.windows_hello_only
+                && previous?.sync_last?.kind === value?.sync_last?.kind ? previous : value);
+        };
+        refresh();
+        const timer=window.setInterval(refresh,1000);
+        return ()=>{active=false;window.clearInterval(timer);};
+    },[visible, autoUnlockFixture]);
+    const saveAutoUnlock=async(password:string)=>{
+        autoUnlockRevision.current++;
+        try {await backend.saveAutoUnlock(password);autoUnlockRevision.current++;setAutoUnlock(await backend.autoUnlockStatus());return null;}
+        catch (error) {return error instanceof ApiFailure && error.detail === '密码不正确' ? tr('密码不正确') : tr('无法保存登录密码');}
+    };
+    const disableAutoUnlock=async()=>{
+        autoUnlockRevision.current++;
+        try {await backend.disableAutoUnlock();autoUnlockRevision.current++;setAutoUnlock(await backend.autoUnlockStatus());}
+        catch {toast.danger({title:tr('无法更改「{0}」',tr('自动解锁本机')),description:tr('不可用')});}
+    };
+    const description = platform === 'win' && autoUnlock?.enabled && autoUnlock.windows_hello_only
+        ? tr('自动解锁不可用：请在系统设置中关闭“仅允许 Windows Hello 登录”')
+        : autoUnlock?.failure ? autoUnlockFailureText(autoUnlock.failure)
+        : autoUnlock?.enabled && autoUnlock.sync_last ? syncUnlockSkipText(autoUnlock.sync_last.kind) : row.description;
+    return <Row {...row} ref={ref} description={description}>
+        <AutoUnlockControl platform={platform} enabled={autoUnlock?.enabled ?? false} failure={autoUnlock?.failure ?? null} windowsHelloOnly={platform === 'win' && (autoUnlock?.windows_hello_only ?? false)} label={name} onSave={saveAutoUnlock} onDisable={disableAutoUnlock}/>
+    </Row>;
+}
 const formatSize = (b: number) => {
     const units = ['B', 'KB', 'MB', 'GB'];
     let i = 0;
@@ -71,7 +122,7 @@ const formatSize = (b: number) => {
         v /= 1000;
         i++;
     }
-    return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`;
+    return `${i === 0 ? v : formatFixed(v, 1)} ${units[i]}`;
 };
 export function SettingsPage({ open, platform, api, capsIme, query, jump, onActive, version, perms, onGrant, onOpenPermissionSettings, onLog, onAbout, onBlocklist, layoutProfiles, onOnboarding, autoUnlockFixture, }: {
     open: boolean;
@@ -105,6 +156,7 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
     const { theme, setTheme, accent, setAccent, motion, setMotion } = useOink();
     const scroller = useRef<HTMLDivElement | null>(null);
     const uid = useId();
+    const deviceName = useDeviceName(tr('settings|设备名称'));
     // This device's own system-arrangement preference; hidden where the owner cannot write it at all.
     const arrangement = agentState.layoutProfiles?.devices.find(d => d.device === agentState.overview?.this_device.id);
     const [syncPending, setSyncPending] = useState(false);
@@ -180,30 +232,6 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
     },[open]);
     const received=agentState.receivedFiles;
     const [receivedSaving,setReceivedSaving]=useState(false);
-    const [autoUnlock,setAutoUnlock]=useState<AutoUnlockStatus|null>(null);
-    const autoUnlockRevision=useRef(0);
-    useEffect(()=>{
-        if(!open) return;
-        if (autoUnlockFixture) {
-            setAutoUnlock(autoUnlockFixture);
-            return;
-        }
-        let active=true;
-        const refresh=()=>{const revision=autoUnlockRevision.current;void backend.autoUnlockStatus().then(value=>{if(active && revision===autoUnlockRevision.current)setAutoUnlock(value);}).catch(()=>{if(active && revision===autoUnlockRevision.current)setAutoUnlock(null);});};
-        refresh();
-        const timer=window.setInterval(refresh,1000);
-        return ()=>{active=false;window.clearInterval(timer);};
-    },[open, autoUnlockFixture]);
-    const saveAutoUnlock=async(password:string)=>{
-        autoUnlockRevision.current++;
-        try {await backend.saveAutoUnlock(password);autoUnlockRevision.current++;setAutoUnlock(await backend.autoUnlockStatus());return null;}
-        catch (error) {return error instanceof ApiFailure && error.detail === '密码不正确' ? tr('密码不正确') : tr('无法保存登录密码');}
-    };
-    const disableAutoUnlock=async()=>{
-        autoUnlockRevision.current++;
-        try {await backend.disableAutoUnlock();autoUnlockRevision.current++;setAutoUnlock(await backend.autoUnlockStatus());}
-        catch {toast.danger({title:tr('无法更改「{0}」',tr('自动解锁本机')),description:tr('不可用')});}
-    };
     const openReceived=()=>{void backend.openReceivedFiles().catch(()=>agent.fail('unavailable'));};
     const setReceivedCleanup=async(value:ReceivedFilesCleanup)=>{
         if(receivedSaving) return;
@@ -254,6 +282,7 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
     // Each chart keeps its own window while the app runs; not persisted.
     const [latencySpan, setLatencySpan] = useChartSpan('latency');
     const [audioSpan, setAudioSpan] = useChartSpan('audioQuality');
+    const recorderIssue = agentState.diagnostics?.unavailable;
     const openDir = () => { void shell.openDiagnosticsFolder().catch(() => agent.fail('unavailable')); };
     const saveBundle = async (minutes: number | null) => {
         setSaving(true);
@@ -279,6 +308,7 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
     } => {
         const sw = (k: keyof Prefs) => ({ node: <Switch aria-label={label} checked={prefs[k] as boolean} onChange={toggle(k, label)}/> });
         switch (item.id) {
+            case 'deviceName': return deviceName;
             case 'crashReports': {
                 const description = text(item.desc, platform);
                 const privacy = 'https://github.com/oinkvm/oink/blob/main/PRIVACY.md';
@@ -305,12 +335,12 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             case 'forwardWheelByLines':
             case 'forwardInjectedInput':
             case 'takeForegroundOnLeave':
+            case 'lowLatencyNetwork':
             case 'quickerCompat':
             case 'syncUnlock':
+            case 'syncLock':
             case 'keepAwake':
-            case 'pointerTrail':
             case 'keepLocalPlayback':
-            case 'diagnostics':
             case 'removeDsStore':
             case 'clipReceive':
             case 'clipSend':
@@ -323,13 +353,6 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             case 'nativeMultifinger': return { node: <Switch aria-label={label} checked={prefs.nativeMultifinger} onChange={toggle('nativeMultifinger',label)} disabled={!contactsAvailable || !prefs.touchpadInject}/> };
             case 'macScrollFeel': return { node: <Switch aria-label={label} checked={prefs.macScrollFeel} onChange={toggle('macScrollFeel',label)} disabled={!contactsAvailable || !prefs.touchpadInject}/> };
             case 'hideSponsor': return { node: <Switch aria-label={label} checked={api.presentation?.hide_sponsor ?? false} onChange={v => api.savePresentation({ hide_sponsor: v })}/> };
-            case 'autoUnlock': return {
-                desc: platform === 'win' && autoUnlock?.enabled && autoUnlock.windows_hello_only
-                    ? tr('自动解锁不可用：请在系统设置中关闭“仅允许 Windows Hello 登录”')
-                    : autoUnlock?.failure ? autoUnlockFailureText(autoUnlock.failure)
-                    : autoUnlock?.enabled && autoUnlock.sync_last ? syncUnlockSkipText(autoUnlock.sync_last.kind) : undefined,
-                node: <AutoUnlockControl platform={platform} enabled={autoUnlock?.enabled ?? false} failure={autoUnlock?.failure ?? null} windowsHelloOnly={platform === 'win' && (autoUnlock?.windows_hello_only ?? false)} label={label} onSave={saveAutoUnlock} onDisable={disableAutoUnlock}/>,
-            };
             case 'onboarding': return { node: <Button size="sm" onClick={onOnboarding}>{tr('显示')}</Button> };
             case 'uninstall': return { node: <UninstallControl/> };
             case 'blocklist':
@@ -412,6 +435,13 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
                 };
             case 'keymap':
                 return { desc: api.hasOverrides ? tr('有按设备设置的覆盖') : undefined, node: <KeyMapControl platform={platform} api={api} capsIme={capsIme} label={label} onLog={onLog}/>, stack: true };
+            case 'crossingResistance': {
+                const escape = prefs.shortcuts.lockEscape;
+                return {
+                    desc: escape.on && escape.keys ? hl(tr('指针需要在边界多推一段距离、按住逃脱键（{0}）或连续撞击边界才会跨越屏幕', spokenKeys(platform, escape.keys)), query) : undefined,
+                    node: <CrossingResistance label={label} onLog={onLog}/>,
+                };
+            }
             case 'pollLimit':
                 return {
                     node: (<Select size="sm" aria-label={label} value={prefs.pollLimit} onChange={(v) => { set('pollLimit', v as Prefs['pollLimit']); onLog(tr('指针事件频率上限 → {0}', v === 'none' ? tr('不限制') : `${v} Hz`)); }} options={[
@@ -423,9 +453,20 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
                                 } },
                         ]}/>),
                 };
+            case 'cornerBlock': return { node: <CornerBlock label={label}/> };
+            case 'pointerTrail': {
+                const options: { value: Prefs['pointerTrail']; label: string }[] = [
+                    { value: 'never', label: tr('从不') },
+                    { value: 'circle', label: tr('快速画圈时') },
+                    { value: 'always', label: tr('总是') },
+                ];
+                return {
+                    node: <Select size="sm" aria-label={label} value={prefs.pointerTrail} onChange={v => { set('pointerTrail', v as Prefs['pointerTrail']); onLog(`${label}：${options.find(o => o.value === v)?.label ?? v}`); }} options={options}/>,
+                };
+            }
             case 'screenPointerGains': return { node: <ScreenPointerGains/>, panel: true };
             case 'pointerGain':
-                return { node: <GainControl label={label} value={prefs.pointerGain} onChange={(v) => set('pointerGain', v)} onCommit={(v) => onLog(tr('被控时指针速度增益 → {0}x', v.toFixed(2)))}/> };
+                return { node: <DeviceGain label={label} value={prefs.pointerGain} cards={agentState.cards} save={(v) => set('pointerGain', v)} onCommit={(v) => onLog(tr('被控时指针速度增益 → {0}x', v.toFixed(2)))}/> };
             case 'virtualMicrophone': return {desc:<VirtualMicrophoneDescription windows={platform==='win'}/>,node:<VirtualMicrophone windows={platform==='win'} active={open}/>};
             case 'microphoneInput': return {node:<MicrophoneInput/>};
             case 'microphonePermission': return {node:<MicrophonePermission/>};
@@ -470,12 +511,27 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
                 };
             case 'logMaxMb':
                 return { node: <Input size="sm" className="setp__mb" aria-label={label} inputMode="numeric" suffix="MB" value={logDraft} invalid={!/^\d+$/.test(logDraft) || Number(logDraft) < 1} onChange={v => setLogDraft(v.replace(/\D/g,''))} onBlur={()=>{ if(/^\d+$/.test(logDraft) && Number(logDraft) >= 1) set('logMaxMb',logDraft); }}/> };
+            case 'diagnostics': {
+                if (!recorderIssue) return sw('diagnostics');
+                const reason = {
+                    permission: tr('没有写入权限'),
+                    readonly: tr('存储位置为只读'),
+                    full: tr('存储空间不足'),
+                    conflict: tr('文件或文件夹类型不符'),
+                    link: tr('无法使用指向文件夹的链接'),
+                    io: tr('无法读写诊断文件'),
+                }[recorderIssue.reason];
+                return {
+                    desc: <>{tr('诊断记录暂不可用')} · {reason} · {recorderIssue.location}{recorderIssue.code != null && ` (${recorderIssue.code})`}</>,
+                    node: <Switch aria-label={label} checked={false} disabled onChange={toggle('diagnostics',label)}/>,
+                };
+            }
             case 'bundle':
                 return {
                     node: (<span className="setp__btns">
-                      <Button size="sm" leading={<Icon name="folder"/>} onClick={openDir}>{tr('打开')}</Button>
+                      <Button size="sm" leading={<Icon name="folder"/>} disabled={!!recorderIssue} onClick={openDir}>{tr('打开')}</Button>
                       <DropdownMenu placement="bottom-end" matchTriggerWidth={false}
-                        trigger={<Button size="sm" loading={saving} disabled={saving} trailing={<Icon name="chevron-down"/>}>{tr('保存')}</Button>}>
+                        trigger={<Button size="sm" loading={saving} disabled={saving || !!recorderIssue} trailing={<Icon name="chevron-down"/>}>{tr('保存')}</Button>}>
                         <MenuItem onSelect={() => { void saveBundle(30); }}>{tr('最近 30 分钟')}</MenuItem>
                         <MenuItem onSelect={() => { void saveBundle(120); }}>{tr('最近 2 小时')}</MenuItem>
                         <MenuItem onSelect={() => { void saveBundle(null); }}>{tr('全部')}</MenuItem>
@@ -533,6 +589,9 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
                     const desc = c.desc ?? (i.desc ? hl(text(i.desc, platform), query) : undefined);
                     const node = api.canEdit(i.id) || ['touchpadInject','nativeMultifinger','macScrollFeel'].includes(i.id) ? c.node : <span className="setp__note">{tr('不可用')}</span>;
                     const marks = { id: i.id === 'virtualMicrophone' ? 'settings-virtual-microphone' : undefined, 'data-item': i.id, 'data-parent': i.parent, 'data-flash': flash?.id === i.id ? flash.n : undefined, onAnimationEnd: () => setFlash(null) };
+                    if (i.id === 'autoUnlock' && api.canEdit(i.id))
+                        return <AutoUnlockRow key={i.id} {...marks} className="setp__row" label={hl(label, query)} name={label}
+                            description={desc} platform={platform} open={open} autoUnlockFixture={autoUnlockFixture}/>;
                     if (c.panel)
                         return (<Accordion key={i.id} {...marks} variant="plain" headingLevel={3} className="setp__row setp__acc" items={[{ value: i.id, content: node,
                             title: <span className="ok-row__text"><span className="ok-row__label">{hl(label, query)}</span>{desc && <span className="ok-row__desc">{desc}</span>}</span> }]}/>);

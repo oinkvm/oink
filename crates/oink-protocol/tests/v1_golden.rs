@@ -29,6 +29,16 @@ fn every_checked_in_vector_decodes_and_reencodes_identically() {
                 assert_eq!(fixture["type_id"], parsed.header.type_id);
                 messages.insert(parsed.header.type_id);
                 let message = parsed.decode().unwrap_or_else(|e| panic!("{file}: {e}"));
+                // Compare with the original two-buffer framing at the exact limit,
+                // including every retained unknown field in the future vectors.
+                let mut reference = parsed.header.bytes().to_vec();
+                reference.extend(cbor::encode_map(message.raw(), parsed.payload().len()).unwrap());
+                assert_eq!(reference, bytes, "{file}");
+                assert_eq!(frame::encode(&message, bytes.len()).unwrap(), reference, "{file}");
+                assert_eq!(
+                    frame::encode(&message, bytes.len() - 1).unwrap_err().code,
+                    v1::ErrorCode::LimitExceeded
+                );
                 (
                     support::describe(&RawValue::Map(message.raw().clone())),
                     frame::encode(&message, v1::limits::LOW_FRAME).unwrap(),

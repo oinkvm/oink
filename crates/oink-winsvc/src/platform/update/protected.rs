@@ -4,12 +4,17 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::*, Security::Authorization::*, Security::*, Storage::FileSystem::*, System::Threading::*,
+    Foundation::*,
+    Security::Authorization::*,
+    Security::*,
+    Storage::FileSystem::*,
+    System::Threading::*,
+    System::WindowsProgramming::{FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS},
 };
 
 pub(super) fn system() -> io::Result<()> {
@@ -124,7 +129,7 @@ fn acl_policy(owner: windows_sys::Win32::Security::PSID, dacl: *mut ACL) -> io::
         Ok(())
     }
 }
-fn inspect(file: &File, directory: bool) -> io::Result<()> {
+pub(super) fn inspect(file: &File, directory: bool) -> io::Result<()> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: owned file handle and correctly sized writable metadata buffer.
     check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
@@ -235,15 +240,46 @@ pub(super) fn hash(path: &Path) -> Result<String, Error> {
 }
 pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let _parents = pin_parents(path, true).map_err(|_| Error::Storage)?;
-    let parent = path.parent().ok_or(Error::Storage)?;
-    let _parent = open_one(parent, true).map_err(|_| Error::Storage)?;
+    // Transaction records, staged policy and recovery task definition are
+    // snapshots. Packages, executables, and verification artifacts keep the
+    // existing staging path and pinning rules.
+    if path.extension().is_some_and(|extension| extension == "json")
+        || path
+            .file_name()
+            .is_some_and(|name| name == "policy.rebuilding" || name == "task.xml")
+    {
+        write_record(path, bytes, inspect).map_err(|error| {
+            tracing::error!(%error, os_error = error.raw_os_error(), "cannot publish protected update record");
+            Error::Storage
+        })?;
+        if path.file_name().is_some_and(|name| name == "pending.json") {
+            super::invalidate_observation();
+        }
+        return Ok(());
+    }
+    let _parent = open_one(path.parent().ok_or(Error::Storage)?, true).map_err(|_| Error::Storage)?;
     let temporary = path.with_extension("new");
+    stage(&temporary, bytes, inspect).map_err(|_| Error::Storage)?;
+    drop(open(&temporary).map_err(|_| Error::Storage)?);
+    // SAFETY: both are fixed children of the pinned protected directory.
+    check(unsafe {
+        MoveFileExW(
+            wide(temporary.to_str().ok_or(Error::Storage)?).as_ptr(),
+            wide(path.to_str().ok_or(Error::Storage)?).as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    })
+    .map_err(|_| Error::Storage)
+}
+
+fn stage(temporary: &Path, bytes: &[u8], validate: fn(&File, bool) -> io::Result<()>) -> io::Result<()> {
     if temporary.exists() {
         // Interrupted write from this protected writer. Validate before removal;
         // sharing denial prevents deleting another writer's in-progress file.
-        let stale = open(&temporary).map_err(|_| Error::Storage)?;
+        let stale = open_raw(temporary, false)?;
+        validate(&stale, false)?;
         drop(stale);
-        std::fs::remove_file(&temporary).map_err(|_| Error::Storage)?;
+        std::fs::remove_file(temporary)?;
     }
     // create_new rejects stale files and reparse/hardlink substitutions. The
     // directory's protected DACL applies before any content is written.
@@ -252,29 +288,80 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         .create_new(true)
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
-        .open(&temporary)
-        .map_err(|_| Error::Storage)?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| Error::Storage)?;
+        .open(temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn write_record(path: &Path, bytes: &[u8], validate: fn(&File, bool) -> io::Result<()>) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(denied)?;
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(GENERIC_WRITE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(parent)?;
+    validate(&directory, true)?;
+    let temporary = path.with_extension("new");
+    stage(&temporary, bytes, validate)?;
+    // The staging data is durable. Publish with a DELETE handle that admits
+    // readers of the new name even if they do not share write access. Request
+    // write-through for the rename metadata as well as the explicit parent flush.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+        .open(&temporary)?;
+    validate(&file, false)?;
+    replace_record(&file, path)?;
     drop(file);
-    let _verified = open(&temporary).map_err(|_| Error::Storage)?;
-    drop(_verified);
-    // SAFETY: both fixed children of the pinned protected directory; MOVEFILE_WRITE_THROUGH flushes the move.
-    let ok = unsafe {
-        MoveFileExW(
-            wide(temporary.to_str().ok_or(Error::Storage)?).as_ptr(),
-            wide(path.to_str().ok_or(Error::Storage)?).as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        return Err(Error::Storage);
+    // Flush the namespace change after publishing the already-flushed file.
+    directory.sync_all()
+}
+
+fn rename_info(destination: &Path) -> io::Result<(Vec<usize>, u32)> {
+    let name: Vec<u16> = destination.as_os_str().encode_wide().collect();
+    if !destination.is_absolute() || name.contains(&0) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    if path.file_name().is_some_and(|name| name == "pending.json") {
-        super::invalidate_observation();
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let name_bytes = name.len() * size_of::<u16>();
+    let length = offset + name_bytes + size_of::<u16>();
+    let length_u32 = u32::try_from(length).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut buffer = vec![0usize; length.div_ceil(size_of::<usize>())];
+    // SAFETY: usize storage aligns FILE_RENAME_INFO. The allocated tail holds
+    // the complete filename and its terminating NUL.
+    unsafe {
+        let data = buffer.as_mut_ptr();
+        let info = data.cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous.Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        (*info).RootDirectory = ptr::null_mut();
+        (*info).FileNameLength = name_bytes as u32;
+        let tail = data.cast::<u8>().add(offset).cast::<u16>();
+        ptr::copy_nonoverlapping(name.as_ptr(), tail, name.len());
+        tail.add(name.len()).write(0);
     }
-    Ok(())
+    Ok((buffer, length_u32))
+}
+
+fn replace_record(file: &File, destination: &Path) -> io::Result<()> {
+    let (buffer, length) = rename_info(destination)?;
+    // FileRenameInformationEx is supported starting with Windows 10 1709.
+    // SAFETY: the verified file handle and complete aligned rename buffer
+    // remain live for the synchronous call.
+    check(unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, buffer.as_ptr().cast(), length) })
+}
+/// Both names are children of the same protected directory pinned by the caller.
+pub(super) fn rename_durable(source: &Path, destination: &Path) -> Result<(), Error> {
+    // Windows std::fs::rename can overwrite the archive. MoveFileExW without
+    // REPLACE_EXISTING requires an unused name, and WRITE_THROUGH flushes the
+    // move before we publish the new record or register the new source.
+    let source = wide(source.to_str().ok_or(Error::Storage)?);
+    let destination = wide(destination.to_str().ok_or(Error::Storage)?);
+    // SAFETY: both buffers are NUL-terminated and live through the call.
+    check(unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_WRITE_THROUGH) }).map_err(|error| {
+        tracing::error!(%error, "cannot rename protected maintenance file");
+        Error::Storage
+    })
 }
 pub(super) fn lock() -> Result<Handle, Error> {
     let directory = maintenance().map_err(|_| Error::Storage)?;
@@ -295,7 +382,13 @@ pub(super) fn lock() -> Result<Handle, Error> {
             ptr::null_mut(),
         )
     })
-    .map_err(|_| Error::Busy)?;
+    .map_err(|error| match error.raw_os_error() {
+        Some(code) if code == ERROR_SHARING_VIOLATION as i32 => Error::Busy,
+        _ => {
+            tracing::error!(%error, "cannot open exclusive maintenance lock");
+            Error::Storage
+        }
+    })?;
     acl(handle.0).map_err(|_| Error::Storage)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: owned handle, writable information struct.
@@ -489,6 +582,96 @@ pub(in crate::platform) fn sddl_policy(sddl: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn record_rename_info_uses_absolute_terminated_utf16_and_byte_length() {
+        let destination = Path::new(r"C:\Oink\记录🦀.json");
+        let expected: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (buffer, length) = rename_info(destination).unwrap();
+        let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        assert_eq!(length as usize, offset + size_of_val(expected.as_slice()));
+        // SAFETY: rename_info allocated and initialized this header and path.
+        unsafe {
+            let info = &*buffer.as_ptr().cast::<FILE_RENAME_INFO>();
+            assert_eq!(
+                info.Anonymous.Flags,
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+            );
+            assert!(info.RootDirectory.is_null());
+            assert_eq!(
+                info.FileNameLength as usize,
+                size_of_val(expected.as_slice()) - size_of::<u16>()
+            );
+            let name = buffer.as_ptr().cast::<u8>().add(offset).cast::<u16>();
+            assert_eq!(std::slice::from_raw_parts(name, expected.len()), expected);
+        }
+        for invalid in [Path::new("pending.json"), Path::new("C:\\pending\0.json")] {
+            assert_eq!(rename_info(invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn record_replacement_preserves_a_delete_sharing_readers_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path();
+        let _parent_pin = open_raw(parent, true).unwrap();
+        let path = parent.join("pending.json");
+        // The temporary test directory belongs to the test user. Exercise the
+        // same file and directory I/O while bypassing only the product ACL check.
+        let write = |bytes| write_record(&path, bytes, |_, _| Ok(()));
+        write(b"old snapshot").unwrap();
+        let mut observer = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .unwrap();
+        let mut reader = open_shared(&path, false, true).unwrap();
+        write(b"new snapshot").unwrap();
+        assert_eq!(bytes(&mut observer, 64).unwrap(), b"old snapshot");
+        assert_eq!(bytes(&mut reader, 64).unwrap(), b"old snapshot");
+        assert_eq!(
+            bytes(&mut open_shared(&path, false, true).unwrap(), 64).unwrap(),
+            b"new snapshot"
+        );
+        assert!(!path.with_extension("new").exists());
+    }
+
+    #[test]
+    fn record_replacement_reports_a_reader_that_denies_delete_sharing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending.json");
+        std::fs::write(&path, b"old snapshot").unwrap();
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        let write = |bytes| write_record(&path, bytes, |_, _| Ok(()));
+        let error = write(b"new snapshot").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32), "{error}");
+        assert_eq!(bytes(&mut reader, 64).unwrap(), b"old snapshot");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old snapshot");
+        drop(reader);
+        write(b"new snapshot").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new snapshot");
+    }
+
+    #[test]
+    fn legacy_msi_move_leaves_one_source_and_never_overwrites_an_existing_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let _parent = open_raw(root, true).unwrap();
+        let legacy = root.join("package.msi");
+        let release = root.join("Oink-0.3.8-windows-x64.msi");
+        std::fs::write(&legacy, b"verified").unwrap();
+        rename_durable(&legacy, &release).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+        std::fs::write(&legacy, b"different").unwrap();
+        assert!(rename_durable(&legacy, &release).is_err());
+        assert_eq!(std::fs::read(&release).unwrap(), b"verified");
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"different");
+    }
+
+    #[test]
     fn staging_retention_is_bounded_across_updates_and_restart_preserves_rollback_cache() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
@@ -504,7 +687,11 @@ mod tests {
             let next = current + 1;
             let cache = root.join(format!("cache/{next}"));
             std::fs::create_dir(&cache).unwrap();
-            std::fs::write(cache.join("package.msi"), b"new package").unwrap();
+            std::fs::write(
+                cache.join(format!("Oink-0.3.8-inhouse.{next}-windows-x64.msi")),
+                b"new package",
+            )
+            .unwrap();
             let tx = root.join(format!("transactions/{next:032x}/candidate-check"));
             std::fs::create_dir_all(&tx).unwrap();
             std::fs::write(tx.join("unpacked.bin"), b"inventory fixture").unwrap();
@@ -523,8 +710,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.join("downloads")).unwrap().count(), 0);
         assert!(!root.join("msi-authorization.json").exists());
         for file in [
-            "cache/34/package.msi",
-            "cache/35/package.msi",
+            "cache/34/Oink-0.3.8-inhouse.34-windows-x64.msi",
+            "cache/35/Oink-0.3.8-inhouse.35-windows-x64.msi",
             "last-result.json",
             "policy.json",
         ] {

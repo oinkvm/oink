@@ -6,6 +6,81 @@ fn motion(seq: u64, dx: f64, dy: f64) -> Message {
     Message::Input(InputMsg::Motion { seq, dx, dy })
 }
 
+fn heartbeat(driver: &Driver) -> Vec<Vec<u8>> {
+    let (stream, _) = driver.pairs[&peer()].outbound.as_ref().unwrap();
+    oink_network::link::testing::heartbeat_messages(stream)
+}
+
+#[test]
+fn local_motion_reuses_heartbeat_but_still_detects_writer_loss() {
+    use oink_foundation::input::InputEvent;
+    let backend = Arc::new(oink_test_support::input::FakeInput::new());
+    backend.set_touchpad_contacts(Some(5));
+    let mut h = Harness::with_backend(backend);
+    h.driver.command(InputCommand::LocalDisplays(vec![fixture_display()]));
+    let (reader, _datagrams) = h.outbound(1);
+    let (writer, _motion) = h.inbound(1);
+    opening(&writer, &remote(), true);
+    h.attach();
+    h.driver.command(InputCommand::ReturnPointerHome);
+    let mut event = CapturedEvent {
+        physical: true,
+        event: InputEvent::PointerDelta { dx: 1., dy: 0. },
+        source: SourceKind::Mouse,
+        time_us: 0,
+        cursor: Some(fixture_display().bounds.center()),
+    };
+    h.driver.event(&event); // First activity can itself produce a reliable record.
+    let initial = heartbeat(&h.driver);
+    assert!(!initial.is_empty());
+    let before = h.driver.heartbeat_refreshes;
+    for i in 0..64 {
+        event.event = if i % 2 == 0 {
+            InputEvent::PointerDelta { dx: 1., dy: 0. }
+        } else {
+            InputEvent::RawPointerDelta { dx: 1., dy: 0. }
+        };
+        assert_eq!(h.driver.event(&event), Disposition::Pass);
+    }
+    // Allow for a periodic activity record without relying on wall-clock timing.
+    assert!(h.driver.heartbeat_refreshes - before < 64);
+    assert_eq!(heartbeat(&h.driver), initial);
+    h.driver.refresh_heartbeat(peer());
+    assert_eq!(heartbeat(&h.driver), initial, "full rebuild must be byte-identical");
+
+    drop(reader);
+    h.driver.event(&event);
+    assert!(h.driver.pairs[&peer()].outbound.is_none());
+}
+
+#[test]
+fn handoff_and_key_edges_publish_current_heartbeat_after_reliable_posts() {
+    use oink_foundation::input::InputEvent;
+    let mut h = Harness::new();
+    h.driver.command(InputCommand::LocalDisplays(vec![fixture_display()]));
+    let (_reader, _datagrams) = h.outbound(1);
+    let (writer, _motion) = h.inbound(1);
+    opening(&writer, &remote(), true);
+    h.attach();
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    assert_eq!(h.driver.adapter.router().focus().holder, peer());
+    let code = KeyCode::keyboard(4);
+    for pressed in [true, false] {
+        h.driver.event(&CapturedEvent {
+            physical: true,
+            event: InputEvent::Key { code, pressed },
+            source: SourceKind::Keyboard,
+            time_us: 0,
+            cursor: None,
+        });
+        let current = heartbeat(&h.driver);
+        assert!(current.iter().any(|frame| matches!(decode(frame),
+            Ok(Message::Input(InputMsg::HeldSync { keys, .. })) if keys.contains(&code) == pressed)));
+        h.driver.refresh_heartbeat(peer());
+        assert_eq!(heartbeat(&h.driver), current);
+    }
+}
+
 #[test]
 fn first_crossing_motion_has_one_budget_deadline_while_focus_is_unpaced() {
     let mut h = Harness::new();
@@ -80,6 +155,7 @@ fn pending_motion_precedes_buttons_keys_scroll_and_focus_handoff_without_waiting
             unit: oink_routing::input::ScrollAmount::Lines,
             phase: ScrollPhase::None,
             wheel_steps: None,
+            inverted: None,
         }),
         Message::Control(ControlMsg::FocusEnter {
             epoch: 2,

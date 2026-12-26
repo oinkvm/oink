@@ -1,12 +1,18 @@
 #pragma once
 #include <windows.h>
 #include <sddl.h>
+#include <winternl.h>
+#include <cfapi.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <functional>
+#include "RecoveryTree.h"
+#include "../../tools/oink-cleanup/ProfileList.h"
 
 namespace cloud_cleanup {
 using Report = std::function<void(const std::wstring&, const wchar_t*, DWORD)>;
+using Defer = std::function<bool(const std::wstring&, HANDLE, bool, bool)>;
 inline bool failed(const Report& report, const std::wstring& path, const wchar_t* operation, DWORD error) {
     if (report) report(path, operation, error);
     return false;
@@ -15,12 +21,15 @@ struct Handles {
     std::vector<HANDLE> values;
     ~Handles() { for (auto handle : values) CloseHandle(handle); }
 };
+// The MSI host need not be longPathAware. These paths have already been
+// bounded to drive-qualified roots and literal enumerated children.
+inline std::wstring extended(const std::wstring& path) { return L"\\\\?\\" + path; }
 inline bool missing(DWORD error) { return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND; }
 inline bool cloud_tag(DWORD tag) { return (tag & ~0x0000f000u) == 0x9000001au; }
 inline bool info(HANDLE handle, FILE_ATTRIBUTE_TAG_INFO& attributes) {
     return GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &attributes, sizeof(attributes)) != FALSE;
 }
-inline bool erase(HANDLE handle) {
+inline bool erase(HANDLE handle, bool posix = false) {
     // Microsoft Learn's SetFileInformationByHandle documentation
     // (https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
     // lists the API as Windows Vista+. The Windows SDK 10.0.17763.0 WinBase.h
@@ -29,38 +38,129 @@ inline bool erase(HANDLE handle) {
     // (Windows 10 1809/build 17763). This use therefore meets Oink's 17763
     // floor; it is not a Windows 10 22H2-only behavior. Clearing READONLY
     // would also change an unrelated hard link outside Oink.
-    FILE_DISPOSITION_INFO_EX disposition{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
+    // With legacy disposition, a share-delete reader can keep the name in
+    // the directory until its last handle closes. POSIX disposition removes
+    // that name when our deletion handle closes while the reader keeps its data.
+    FILE_DISPOSITION_INFO_EX disposition{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE |
+        static_cast<DWORD>(posix ? FILE_DISPOSITION_FLAG_POSIX_SEMANTICS : 0)};
     return SetFileInformationByHandle(handle, FileDispositionInfoEx, &disposition, sizeof(disposition)) != FALSE;
 }
-inline bool children(const std::wstring& path, const Report& report = {}) {
+inline bool held(DWORD error, bool cloud = false) {
+    return error == ERROR_SHARING_VIOLATION || error == ERROR_USER_MAPPED_FILE ||
+        (cloud && error == ERROR_CLOUD_FILE_IN_USE);
+}
+inline HANDLE open_node(const std::wstring& path, bool directory, bool deleting) {
+    return CreateFileW(extended(path).c_str(), FILE_READ_ATTRIBUTES |
+        (directory ? FILE_LIST_DIRECTORY : 0) | (deleting ? DELETE : 0),
+        FILE_SHARE_READ | (directory ? 0 : FILE_SHARE_WRITE) | (!directory && !deleting ? FILE_SHARE_DELETE : 0),
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+}
+inline bool finish(const std::wstring& path, HANDLE handle, bool directory, bool cloud, bool can_delete, bool pending_child,
+                   const Report& report, const Defer& defer, bool& deferred) {
+    // The same delayed name removal can affect an empty sync root when
+    // Explorer keeps a share-delete handle on the directory itself.
+    if (can_delete && erase(handle, true)) return true;
+    const auto error = can_delete ? GetLastError() : ERROR_SHARING_VIOLATION;
+    if (defer && (held(error, cloud) || (pending_child && error == ERROR_DIR_NOT_EMPTY)) &&
+        defer(path, handle, directory, cloud)) {
+        deferred = true;
+        return true;
+    }
+    return failed(report, path, can_delete ? L"FileDispositionInfoEx" : L"CreateFile(delete/metadata)", error);
+}
+inline bool delete_pending(HANDLE parent, std::wstring& leaf) {
+    const auto native = reinterpret_cast<decltype(&NtOpenFile)>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenFile")));
+    if (!native) return false;
+    UNICODE_STRING name{};
+    name.Length = name.MaximumLength = static_cast<USHORT>(leaf.size() * sizeof(wchar_t));
+    name.Buffer = leaf.data();
+    OBJECT_ATTRIBUTES attributes{};
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, parent, nullptr);
+    IO_STATUS_BLOCK io{};
+    HANDLE result = nullptr;
+    const auto status = native(&result, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attributes, &io,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (status >= 0 && result) CloseHandle(result);
+    return status == static_cast<NTSTATUS>(0xC0000056u); // STATUS_DELETE_PENDING
+}
+inline bool children(const std::wstring& path, HANDLE parent, const Report& report = {}, const wchar_t* skip = nullptr,
+                     const Defer& defer = {}, bool* deferred_children = nullptr, bool cloud_tree = false,
+                     const std::vector<std::wstring>& deferred_roots = {}) {
     WIN32_FIND_DATAW entry{};
-    HANDLE search = FindFirstFileW((path + L"\\*").c_str(), &entry);
+    HANDLE search = FindFirstFileW(extended(path + L"\\*").c_str(), &entry);
     if (search == INVALID_HANDLE_VALUE) {
         const auto error = GetLastError();
         return error == ERROR_FILE_NOT_FOUND || failed(report, path, L"FindFirstFile", error);
     }
     bool ok = true;
     do {
-        if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
-        const auto child = path + L"\\" + entry.cFileName;
+        if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0 ||
+            (skip && _wcsicmp(entry.cFileName, skip) == 0)) continue;
+        std::wstring leaf(entry.cFileName);
+        const auto child = path + L"\\" + leaf;
+        if (std::any_of(deferred_roots.begin(), deferred_roots.end(), [&](const auto& root) {
+            return _wcsicmp(root.c_str(), child.c_str()) == 0;
+        })) {
+            if (deferred_children) *deferred_children = true;
+            continue;
+        }
+        if (!recovery::literal_entry(leaf)) {
+            ok = failed(report, child, L"ambiguous file name", ERROR_INVALID_NAME);
+            continue;
+        }
         // OPEN_REPARSE_POINT never opens the target of a junction/symlink. Deny
         // delete sharing while using a directory's path, so it cannot be renamed
         // or substituted between enumeration and opening its children.
-        HANDLE handle = CreateFileW(child.c_str(), DELETE | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        const bool directory = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        HANDLE handle = open_node(child, directory, true);
+        const bool can_delete = handle != INVALID_HANDLE_VALUE;
+        const DWORD delete_error = can_delete ? ERROR_SUCCESS : GetLastError();
+        if (!can_delete && defer && held(delete_error, cloud_tree)) {
+            // DELETE covers rename as well. An attribute handle can still
+            // identify a file whose holder denied that share, so record the
+            // object for the reboot runner instead of queueing its reusable name.
+            handle = open_node(child, directory, false);
+        }
         if (handle == INVALID_HANDLE_VALUE) {
             const auto error = GetLastError();
+            if (defer && deferred_children && (error == ERROR_DELETE_PENDING ||
+                (error == ERROR_ACCESS_DENIED && delete_pending(parent, leaf)))) {
+                // The filter or another owner already marked this name for
+                // deletion. Its object is not openable. Only queue the still
+                // identified parent, which the runner may delete once empty.
+                // Win11 CreateFileW maps this NTFS state to access denied,
+                // which also describes ACL failures. Check the native code
+                // by opening relative to the pinned parent without recall.
+                *deferred_children = true;
+                continue;
+            }
             if (!missing(error)) ok = failed(report, child, L"CreateFile(delete/metadata)", error);
             continue;
         }
         FILE_ATTRIBUTE_TAG_INFO attributes{};
         bool removed = info(handle, attributes);
         if (!removed) failed(report, child, L"FileAttributeTagInfo", GetLastError());
-        if (removed && (attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-            !(attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) removed = children(child, report);
-        // Reparse entries are deleted themselves; recursion never follows them.
-        if (removed && !erase(handle)) removed = failed(report, child, L"FileDispositionInfoEx", GetLastError());
+        if (removed && (((attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory ||
+            !recovery::opened_as(handle, child))) {
+            removed = failed(report, child, L"changed directory entry", ERROR_FILE_INVALID);
+        }
+        const bool cloud_entry = (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            cloud_tree && cloud_tag(attributes.ReparseTag);
+        if (removed && (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !cloud_entry)
+            removed = failed(report, child, L"non-cloud reparse point", ERROR_REPARSE_TAG_INVALID);
+        if (removed && !(attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            BY_HANDLE_FILE_INFORMATION details{};
+            if (!GetFileInformationByHandle(handle, &details)) removed = failed(report, child, L"read file metadata", GetLastError());
+            else if (details.nNumberOfLinks != 1) removed = failed(report, child, L"multiply-linked file", ERROR_TOO_MANY_LINKS);
+        }
+        bool pending_child = false;
+        if (removed && directory && !(attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            removed = children(child, handle, report, nullptr, defer, &pending_child, cloud_tree, deferred_roots);
+        bool deferred = false;
+        if (removed) removed = finish(child, handle, directory, cloud_tree, can_delete, pending_child, report, defer, deferred);
+        if (deferred_children && (deferred || pending_child)) *deferred_children = true;
         CloseHandle(handle);
         ok = removed && ok;
     } while (FindNextFileW(search, &entry));
@@ -69,33 +169,52 @@ inline bool children(const std::wstring& path, const Report& report = {}) {
     if (error != ERROR_NO_MORE_FILES) ok = failed(report, path, L"FindNextFile", error);
     return ok;
 }
-using Unregister = HRESULT(WINAPI*)(LPCWSTR);
+using Unregister = std::function<HRESULT(LPCWSTR)>;
 inline HRESULT WINAPI unregister_root(LPCWSTR path) {
+    // The caller pins the actual root and its ancestry. Verify the provider
+    // before asking CFAPI to traverse it: a path alone is not a provider ID.
+    HANDLE root = CreateFileW(extended(path).c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (root == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+    Handles handle{{root}};
     HMODULE library = LoadLibraryExW(L"cldapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!library) return HRESULT_FROM_WIN32(GetLastError());
-    auto unregister = reinterpret_cast<Unregister>(GetProcAddress(library, "CfUnregisterSyncRoot"));
-    HRESULT result = unregister ? unregister(path) : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    const auto query = reinterpret_cast<decltype(&CfGetSyncRootInfoByHandle)>(
+        reinterpret_cast<void*>(GetProcAddress(library, "CfGetSyncRootInfoByHandle")));
+    const auto unregister = reinterpret_cast<decltype(&CfUnregisterSyncRoot)>(
+        reinterpret_cast<void*>(GetProcAddress(library, "CfUnregisterSyncRoot")));
+    CF_SYNC_ROOT_PROVIDER_INFO provider{};
+    DWORD size = 0;
+    HRESULT result = query && unregister ? query(root, CF_SYNC_ROOT_INFO_PROVIDER, &provider, sizeof(provider), &size) :
+        HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (SUCCEEDED(result)) {
+        // A descendant of a different provider may also have sync-root info.
+        // CfUnregisterSyncRoot still enforces that the exact path is its root.
+        result = CompareStringOrdinal(provider.ProviderName, static_cast<int>(wcsnlen_s(
+            provider.ProviderName, std::size(provider.ProviderName))), L"Oink", 4, TRUE) == CSTR_EQUAL ?
+            unregister(path) : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
     FreeLibrary(library);
     return result;
 }
-inline bool root(const std::wstring& path, Unregister unregister = unregister_root, bool allow_cloud_root = true, const Report& report = {}) {
+inline bool root(const std::wstring& path, Unregister unregister = unregister_root, bool allow_cloud_root = true,
+                 const Report& report = {}, const Defer& defer = {}, const std::vector<std::wstring>& deferred_roots = {}) {
     if (path.size() < 4 || path[1] != L':' || path[2] != L'\\') return failed(report, path, L"absolute path", ERROR_INVALID_NAME);
-    const DWORD present = GetFileAttributesW(path.c_str());
-    if (present == INVALID_FILE_ATTRIBUTES) {
-        const auto error = GetLastError();
-        return missing(error) || failed(report, path, L"GetFileAttributes", error);
-    }
     Handles pins;
     // ProfileList is machine-owned, but all descendants are user writable.
     // Pin every ancestor without delete sharing, rejecting all ancestor reparse
     // points. A lexical prefix check alone would allow SYSTEM traversal through
     // a user-controlled junction. The final root may carry only a cloud tag.
+    bool can_delete = true;
     for (size_t end = path.find(L'\\', 3);; end = path.find(L'\\', end + 1)) {
         const bool last = end == std::wstring::npos;
         const auto part = last ? path : path.substr(0, end);
-        HANDLE handle = CreateFileW(part.c_str(), FILE_READ_ATTRIBUTES | (last ? DELETE : 0),
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        HANDLE handle = open_node(part, true, last);
+        if (last && handle == INVALID_HANDLE_VALUE && defer && held(GetLastError(), allow_cloud_root)) {
+            can_delete = false;
+            handle = open_node(part, true, false);
+        }
         if (handle == INVALID_HANDLE_VALUE) {
             const auto error = GetLastError();
             return missing(error) || failed(report, part, L"CreateFile(pin)", error);
@@ -103,7 +222,8 @@ inline bool root(const std::wstring& path, Unregister unregister = unregister_ro
         pins.values.push_back(handle);
         FILE_ATTRIBUTE_TAG_INFO attributes{};
         if (!info(handle, attributes)) return failed(report, part, L"FileAttributeTagInfo", GetLastError());
-        if (!(attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return failed(report, part, L"directory", ERROR_DIRECTORY);
+        if (!(attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !recovery::opened_as(handle, part))
+            return failed(report, part, L"directory", ERROR_DIRECTORY);
         if ((attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && (!last || !allow_cloud_root || !cloud_tag(attributes.ReparseTag)))
             return failed(report, part, L"reparse containment", ERROR_REPARSE_TAG_INVALID);
         if (last) break;
@@ -116,44 +236,21 @@ inline bool root(const std::wstring& path, Unregister unregister = unregister_ro
     if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT) &&
         result != HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_SYNC_ROOT) && result != HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE))
         return failed(report, path, L"CfUnregisterSyncRoot HRESULT", static_cast<DWORD>(result));
-    if (!children(path, report)) return false;
-    return erase(pins.values.back()) || failed(report, path, L"FileDispositionInfoEx", GetLastError());
+    bool pending_child = false, deferred = false;
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    if (!info(pins.values.back(), attributes)) return failed(report, path, L"read sync root after unregister", GetLastError());
+    const bool cloud_entry = (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        allow_cloud_root && cloud_tag(attributes.ReparseTag);
+    if ((attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !cloud_entry)
+        return failed(report, path, L"reparse containment after unregister", ERROR_REPARSE_TAG_INVALID);
+    // A still tagged cloud directory is never traversed; the normal Windows
+    // empty-directory rule still applies to its already pinned entry.
+    if (!cloud_entry && !children(path, pins.values.back(), report, nullptr, defer, &pending_child,
+            allow_cloud_root, deferred_roots)) return false;
+    return finish(path, pins.values.back(), true, allow_cloud_root, can_delete, pending_child, report, defer, deferred);
 }
 template<class Visit>
 inline bool profiles(Visit visit, const Report& report = {}) {
-    HKEY profiles = nullptr;
-    const auto opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", 0,
-        KEY_READ | KEY_WOW64_64KEY, &profiles);
-    if (opened != ERROR_SUCCESS) return failed(report, L"HKLM/ProfileList", L"RegOpenKeyEx", opened);
-    bool ok = true;
-    for (DWORD index = 0;; ++index) {
-        wchar_t sid[256]; DWORD sid_size = static_cast<DWORD>(std::size(sid));
-        LONG result = RegEnumKeyExW(profiles, index, sid, &sid_size, nullptr, nullptr, nullptr, nullptr);
-        if (result == ERROR_NO_MORE_ITEMS) break;
-        if (result != ERROR_SUCCESS) { ok = failed(report, L"HKLM/ProfileList", L"RegEnumKeyEx", result); continue; }
-        PSID parsed = nullptr;
-        if (!ConvertStringSidToSidW(sid, &parsed)) continue; // e.g. backup keys
-        const bool service = IsWellKnownSid(parsed, WinLocalSystemSid) ||
-            IsWellKnownSid(parsed, WinLocalServiceSid) || IsWellKnownSid(parsed, WinNetworkServiceSid);
-        LocalFree(parsed);
-        if (service) continue; // local, domain and cloud-directory users are included
-        wchar_t image[32768]; DWORD bytes = sizeof(image), type = 0;
-        HKEY profile = nullptr;
-        result = RegOpenKeyExW(profiles, sid, 0, KEY_QUERY_VALUE, &profile);
-        if (result != ERROR_SUCCESS) { ok = failed(report, sid, L"RegOpenKeyEx(Profile)", result); continue; }
-        result = RegQueryValueExW(profile, L"ProfileImagePath", nullptr, &type, reinterpret_cast<BYTE*>(image), &bytes);
-        RegCloseKey(profile);
-        if (result != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t) != 0 ||
-            image[bytes / sizeof(wchar_t) - 1] != 0) {
-            ok = failed(report, sid, L"ProfileImagePath", result == ERROR_SUCCESS ? ERROR_INVALID_DATA : result); continue;
-        }
-        wchar_t expanded[32768]; DWORD length = ExpandEnvironmentStringsW(image, expanded, static_cast<DWORD>(std::size(expanded)));
-        if (!length || length > std::size(expanded)) { ok = failed(report, sid, L"ExpandEnvironmentStrings", ERROR_INVALID_DATA); continue; }
-        // Only fixed Oink subdirectories below machine-registered profiles.
-        // OINK_HOME overrides and redirected ancestor targets are not owned.
-        ok = visit(std::wstring(expanded)) && ok;
-    }
-    RegCloseKey(profiles);
-    return ok;
+    return cleanup_profiles::visit([&](const auto&, const std::wstring& home) { return visit(home); }, report);
 }
 }

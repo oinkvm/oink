@@ -3,19 +3,18 @@
 use oink_telemetry::{capture::Manifest, *};
 use std::{
     io::{Read, Write},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicPtr, AtomicU32, Ordering},
     },
 };
 use windows_sys::Win32::{
     Foundation::*,
     Security::*,
-    Storage::FileSystem::WriteFile,
-    System::{Diagnostics::Debug::*, JobObjects::*, Pipes::PeekNamedPipe, Threading::*},
+    System::{Diagnostics::Debug::*, JobObjects::*, Threading::*},
 };
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,12 +30,100 @@ struct Config {
     manifest: Manifest,
 }
 #[derive(Debug)]
-struct Signal {
+struct Pipes {
+    generation: u64,
     input: ChildStdin,
     output: ChildStdout,
 }
-static SIGNAL: Mutex<Option<Signal>> = Mutex::new(None);
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+static PIPES: Mutex<Option<Pipes>> = Mutex::new(None);
+
+/// The crashed thread and the handoff thread share only these. A crashed thread
+/// may be out of stack or hold the heap or any other lock, so it stores its
+/// values here, signals and waits; everything else runs on the handoff thread.
+static WAKE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+static DONE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+static CRASHED_THREAD: AtomicU32 = AtomicU32::new(0);
+static CODE: AtomicU32 = AtomicU32::new(0);
+static POINTERS: AtomicPtr<EXCEPTION_POINTERS> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Start the handoff thread, once per process. It then waits for the lifetime of
+/// the process, so its events are never closed. Without it no crash is recorded.
+pub(crate) fn start_handoff() {
+    // SAFETY: two unnamed manual-reset events, initially unsignalled.
+    let (wake, done) = unsafe {
+        (
+            CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+            CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+        )
+    };
+    if wake.is_null() || done.is_null() {
+        return;
+    }
+    DONE.store(done, Ordering::Relaxed);
+    WAKE.store(wake, Ordering::Release);
+    let started = std::thread::Builder::new()
+        .name("oink-crash-handoff".into())
+        .spawn(record_crash);
+    if started.is_err() {
+        WAKE.store(std::ptr::null_mut(), Ordering::Relaxed);
+    }
+}
+
+/// Called by the last-chance exception filter on the crashed thread. The process
+/// is held for at most two seconds while the collector reads it.
+pub(crate) fn hand_over(info: *const EXCEPTION_POINTERS, code: u32) {
+    let wake = WAKE.load(Ordering::Acquire);
+    if wake.is_null() {
+        return;
+    }
+    // SAFETY: current thread ID has no preconditions.
+    let thread = unsafe { GetCurrentThreadId() };
+    match CRASHED_THREAD.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => {
+            CODE.store(code, Ordering::Relaxed);
+            POINTERS.store(info.cast_mut(), Ordering::Release);
+            // SAFETY: the event is never closed.
+            unsafe { SetEvent(wake) };
+        }
+        // This thread crashed again on its way out.
+        Err(first) if first == thread => return,
+        // Leaving now would end the process while the first crash is being read.
+        Err(_) => {}
+    }
+    // SAFETY: the event is never closed; bounded wait on a dying process.
+    unsafe { WaitForSingleObject(DONE.load(Ordering::Relaxed), 2000) };
+}
+
+fn record_crash() {
+    // SAFETY: the events are never closed.
+    if unsafe { WaitForSingleObject(WAKE.load(Ordering::Acquire), INFINITE) } != WAIT_OBJECT_0 {
+        return;
+    }
+    let info = POINTERS.load(Ordering::Acquire);
+    let code = CODE.load(Ordering::Relaxed);
+    // Nothing here allocates: the crashed thread may hold the heap lock.
+    let mut guard = PIPES.try_lock();
+    let pipes = match &mut guard {
+        Ok(slot) => slot.as_mut(),
+        Err(_) => None,
+    };
+    let sent = pipes.and_then(|pipes| {
+        let mut request = [0u8; 32];
+        request[..8].copy_from_slice(&pipes.generation.to_le_bytes());
+        request[8..12].copy_from_slice(&CRASHED_THREAD.load(Ordering::Relaxed).to_le_bytes());
+        request[12..16].copy_from_slice(&code.to_le_bytes());
+        request[16..24].copy_from_slice(&(info as usize as u64).to_le_bytes());
+        request[24..32].copy_from_slice(&now().to_le_bytes());
+        pipes.input.write_all(&request).ok().map(|()| &mut pipes.output)
+    });
+    crate::capsule::native_exception(code);
+    if let Some(output) = sent {
+        // One byte once the process has been read, or the end of a dead collector.
+        let _ = output.read_exact(&mut [0]);
+    }
+    // SAFETY: the event is never closed.
+    unsafe { SetEvent(DONE.load(Ordering::Relaxed)) };
+}
 #[derive(Debug)]
 pub struct Collector {
     child: Child,
@@ -84,8 +171,8 @@ impl Collector {
             return Err(Error::Limit);
         }
         bytes.push(b'\n');
-        let mut signal = SIGNAL.lock().map_err(|_| Error::Io)?;
-        if signal.is_some() {
+        let mut pipes = PIPES.lock().map_err(|_| Error::Io)?;
+        if pipes.is_some() {
             return Err(Error::Busy);
         }
         let mut collector = Self {
@@ -94,8 +181,11 @@ impl Collector {
         let mut input = collector.child.stdin.take().ok_or(Error::Io)?;
         let output = collector.child.stdout.take().ok_or(Error::Io)?;
         input.write_all(&bytes).map_err(|_| Error::Io)?;
-        *signal = Some(Signal { input, output });
-        GENERATION.store(consent.generation.max(1), Ordering::Release);
+        *pipes = Some(Pipes {
+            generation: config.generation,
+            input,
+            output,
+        });
         Ok(collector)
     }
 }
@@ -114,77 +204,12 @@ fn collector_command(executable: &Path) -> Command {
 
 impl Drop for Collector {
     fn drop(&mut self) {
-        GENERATION.store(0, Ordering::Release);
         let _ = self.child.kill();
         // Reap our capture-only child on opt-out and orderly shutdown.
         let _ = self.child.wait();
-        if let Ok(mut signal) = SIGNAL.try_lock() {
-            signal.take();
+        if let Ok(mut pipes) = PIPES.try_lock() {
+            pipes.take();
         }
-    }
-}
-/// Called only by the last-chance exception filter, not performance callbacks.
-/// One tiny write to an empty preopened pipe; the fatal process is held at most
-/// two seconds so the unprivileged collector can read its exception context.
-/// This is never used by a panic hook, graceful shutdown, or an opt-out request.
-pub(crate) fn capture(info: *const EXCEPTION_POINTERS) {
-    let generation = GENERATION.load(Ordering::Acquire);
-    if generation == 0 {
-        return;
-    }
-    let Ok(signal) = SIGNAL.try_lock() else { return };
-    let Some(signal) = signal.as_ref() else { return };
-    let mut request = [0u8; 32];
-    request[..8].copy_from_slice(&generation.to_le_bytes());
-    // SAFETY: current thread ID has no ownership or pointer preconditions.
-    request[8..12].copy_from_slice(&unsafe { GetCurrentThreadId() }.to_le_bytes());
-    if !info.is_null() {
-        // SAFETY: the exception filter forwards the platform-owned live record.
-        let record = unsafe { (*info).ExceptionRecord };
-        if !record.is_null() {
-            // SAFETY: same live exception record; fixed numeric fallback only.
-            request[12..16].copy_from_slice(&(unsafe { (*record).ExceptionCode } as u32).to_le_bytes());
-        }
-    }
-    request[16..24].copy_from_slice(&(info as usize as u64).to_le_bytes());
-    request[24..32].copy_from_slice(&now().to_le_bytes());
-    let mut written = 0;
-    // SAFETY: pipe handles remain owned under the signal guard, fixed valid buffer.
-    if unsafe {
-        WriteFile(
-            signal.input.as_raw_handle(),
-            request.as_ptr(),
-            request.len() as u32,
-            &mut written,
-            std::ptr::null_mut(),
-        )
-    } == 0
-        || written != 32
-    {
-        return;
-    }
-    for _ in 0..200 {
-        if GENERATION.load(Ordering::Acquire) != generation {
-            return;
-        }
-        let mut available = 0;
-        // SAFETY: read-only availability query on our preopened anonymous pipe.
-        if unsafe {
-            PeekNamedPipe(
-                signal.output.as_raw_handle(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        } == 0
-            || available > 0
-        {
-            return;
-        }
-        // SAFETY: bounded last-chance wait; never runs on a surviving input path.
-        unsafe { Sleep(10) };
     }
 }
 struct Handle(HANDLE);
@@ -270,6 +295,30 @@ fn memory_job() -> Result<Handle> {
         Ok(job)
     }
 }
+/// Read while the crashed thread waits. None for a thread without a name, or
+/// when the process ended first.
+fn thread_name(process: u32, thread: u32) -> Option<ThreadName> {
+    // SAFETY: query-only handle; the guard owns it.
+    let handle = Handle(unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread) });
+    // SAFETY: the handle is checked first; the ID may have been reused elsewhere.
+    if handle.0.is_null() || unsafe { GetProcessIdOfThread(handle.0) } != process {
+        return None;
+    }
+    let mut text = std::ptr::null_mut();
+    // SAFETY: valid handle and output; success returns a NUL-terminated string
+    // that this function frees.
+    if unsafe { GetThreadDescription(handle.0, &mut text) } < 0 || text.is_null() {
+        return None;
+    }
+    // SAFETY: reads up to and including the terminator, then releases the string.
+    let name = unsafe {
+        let length = (0..).take_while(|i| *text.add(*i) != 0).count();
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        LocalFree(text.cast());
+        name
+    };
+    (!name.is_empty()).then(|| ThreadName::identify(&name))
+}
 /// Binary entry point. Errors have fixed exit status and no payload/path logging.
 pub fn run() -> Result<()> {
     let _memory_limit = memory_job()?;
@@ -322,6 +371,7 @@ pub fn run() -> Result<()> {
     if pointer == 0 || at > now() || now().saturating_sub(at) > 10 {
         return Err(Error::Invalid);
     }
+    let name = thread_name(config.pid, thread);
     let lease = crate::staging::Lease {
         generation: config.report_generation,
         collected_at: at,
@@ -336,6 +386,7 @@ pub fn run() -> Result<()> {
             crate::dump::exception_class(exception_code),
         );
         crash.exception_code = Some(exception_code);
+        crash.thread = name.clone();
         // Commit the numeric exception before dump work so watchdog/IO failure
         // still leaves a real crash summary for the next diagnostics archive.
         let _ = crate::local::write(local, crash, at, thread);
@@ -371,26 +422,16 @@ pub fn run() -> Result<()> {
         )
     };
     // The target only waits for dump capture, never for stack processing.
-    let _ = std::io::stdout().write_all(&[1]);
-    let projected = if ok != 0 {
-        writer.project_with_local(&config.manifest, config.local.as_ref(), thread)
+    // Unflushed, the byte stays in Rust's line buffer until this process ends.
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(&[1]).and_then(|()| stdout.flush());
+    // On failure the summary written above stays, with the thread's name.
+    let _ = if ok != 0 {
+        writer.project_with_local(&config.manifest, config.local.as_ref(), thread, name)
     } else {
         // project also deletes failed/partial raw material.
-        let _ = writer.project(&config.manifest);
-        Err(Error::Io)
+        writer.project(&config.manifest)
     };
-    if projected.is_err()
-        && let Some(local) = config.local.as_ref()
-    {
-        let mut crash = SafeCrash::empty(
-            lease.build,
-            config.component,
-            CrashKind::NativeException,
-            crate::dump::exception_class(exception_code),
-        );
-        crash.exception_code = Some(exception_code);
-        let _ = crate::local::write(local, crash, at, thread);
-    }
     Ok(())
 }
 unsafe extern "system" fn write_callback(

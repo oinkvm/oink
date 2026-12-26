@@ -17,14 +17,55 @@ pub fn system_version() -> Option<(u32, u32, u32)> {
     ))
 }
 pub fn os_class() -> oink_telemetry::OsVersionClass {
-    match system_version() {
-        Some((10, _, build)) if build >= 22000 => oink_telemetry::OsVersionClass::Windows11,
-        Some((10, _, _)) => oink_telemetry::OsVersionClass::Windows10,
-        _ => oink_telemetry::OsVersionClass::Unknown,
+    report_version(false)
+}
+
+pub fn report_version(detailed: bool) -> oink_telemetry::OsVersionClass {
+    use oink_telemetry::OsVersionClass;
+    let Some((major, minor, build)) = system_version() else {
+        return OsVersionClass::Unknown;
+    };
+    if detailed && let Some(ubr) = update_revision() {
+        return OsVersionClass::WindowsBuild {
+            major,
+            minor,
+            build,
+            ubr,
+        };
     }
+    OsVersionClass::windows_class(major, build)
+}
+
+fn update_revision() -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+    };
+    let mut revision = 0u32;
+    let mut size = std::mem::size_of_val(&revision) as u32;
+    // SAFETY: fixed, NUL-terminated key and value. Only a DWORD can be
+    // returned, with exactly four bytes of caller-owned writable storage.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            windows_sys::w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            windows_sys::w!("UBR"),
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            (&mut revision as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (result == 0 && size == 4).then_some(revision)
 }
 static PREVIOUS: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// The system gives the main thread no name; every other thread of ours has one.
+pub(crate) fn name_main_thread() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+    // SAFETY: current-thread pseudo handle and a static NUL-terminated string.
+    unsafe { SetThreadDescription(GetCurrentThread(), windows_sys::w!("main")) };
+}
 pub(crate) fn install() {
+    crate::collector::start_handoff();
     // SAFETY: a process-lifetime extern callback with the required ABI; preserves
     // the previous filter's behavior and never dereferences an absent record.
     let previous = unsafe { SetUnhandledExceptionFilter(Some(filter)) };
@@ -39,10 +80,9 @@ unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         let record = unsafe { (*info).ExceptionRecord };
         if !record.is_null() {
             // SAFETY: the non-null exception record is platform-owned and live.
-            crate::capsule::native_exception(unsafe { (*record).ExceptionCode } as u32);
+            crate::collector::hand_over(info, unsafe { (*record).ExceptionCode } as u32);
         }
     }
-    crate::collector::capture(info);
     let old = PREVIOUS.load(Ordering::Acquire);
     if !old.is_null() {
         // SAFETY: only a function returned by SetUnhandledExceptionFilter is stored.

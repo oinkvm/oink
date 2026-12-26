@@ -51,6 +51,9 @@ wire_map!(LayoutProfileSnapshot, no_validation, {
     3 => native: List<LayoutProfileNative,16> = required;
     4 => topology: TopologySettings = required;
     5 => screen_shared: Option<List<LayoutProfileSharing,16>> = optional;
+    // Same numbers as v1::layout::CROSSING_RESISTANCE_KEY. Raw, so that a value
+    // this release cannot read does not reject the whole catalog.
+    6 => crossing_resistance: Option<RawValue> = optional;
 });
 wire_map!(LayoutProfileSharing, no_validation, {
     1 => device: DeviceId = required;
@@ -60,6 +63,8 @@ wire_map!(LayoutProfilePlacement, no_validation, {
     1 => device: DeviceId = required;
     2 => origin: Point = required;
     3 => scale: f64 = required;
+    // Percent of half of each edge that keeps the pointer on the device.
+    4 => corner_block: Option<u32> = optional;
 });
 wire_map!(LayoutProfileDisabled, no_validation, {
     1 => screen: ScreenId = required;

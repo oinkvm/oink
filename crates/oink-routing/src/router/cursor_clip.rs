@@ -35,7 +35,7 @@ impl Router {
         let Some(motion) = self.cursor_clip.pending.take() else {
             return;
         };
-        if self.epoch != motion.epoch || self.holder != self.me() || self.paused {
+        if self.epoch != motion.epoch || (!self.fresh_join && self.holder != self.me()) || self.paused {
             return;
         }
         self.cursor_clip.checked = true;
@@ -133,7 +133,7 @@ impl Router {
         (self.cursor_clip.rect, self.cursor_clip.suppressed)
     }
     pub(super) fn system_clip_active(&self) -> bool {
-        self.holder == self.me()
+        (self.holder == self.me() || self.fresh_join)
             && !self.paused
             && self.cursor_clip.rect.is_some_and(|clip| {
                 // An exact monitor rectangle has no inset. It must not disable that

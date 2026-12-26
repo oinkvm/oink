@@ -80,6 +80,31 @@ pub(crate) fn arrange_device(device: DeviceId, displays: &[DisplayInfo]) -> Vec<
         .collect()
 }
 
+/// Inputs retained by the register owner beyond the expanded screen rectangles.
+/// A returning screen can have a saved hidden bit even with no active siblings.
+#[derive(Debug, Default)]
+pub struct NativeRefresh {
+    pub placement: Option<(Point, f64)>,
+    pub restored_origin: Option<Point>,
+    pub manual: bool,
+    pub device_hidden: bool,
+    pub returning: std::collections::BTreeMap<String, bool>,
+}
+
+/// Translation from the old native frame to the new one. Callers pair rectangles
+/// by stable display identity. A resize or disagreement means a real OS edit.
+pub fn native_translation(common: impl IntoIterator<Item = (Rect, Rect)>) -> Option<Point> {
+    let mut shift = None;
+    for (old, new) in common {
+        let delta = Point::new(new.x - old.x, new.y - old.y);
+        if old.w != new.w || old.h != new.h || shift.is_some_and(|d| d != delta) {
+            return None;
+        }
+        shift = Some(delta);
+    }
+    shift
+}
+
 impl Layout {
     /// 初始自动排列：各设备内部按系统排列 + 物理尺寸拼接，设备之间按给定顺序从左到右并排、
     /// 垂直居中、紧贴（形成传送门）。结果是规整过的逻辑布局。
@@ -91,10 +116,19 @@ impl Layout {
         layout
     }
 
-    /// Refresh OS-owned geometry at the retained scale/origin, repairing actual
-    /// collisions by translating only this computer. Never close a new gap.
+    /// Refresh OS-owned geometry. Never close a new gap.
     pub fn sync_device(&mut self, device: DeviceId, displays: &[DisplayInfo]) {
-        let placement = self.device_transform(device);
+        self.sync_device_with_history(device, displays, &NativeRefresh::default());
+    }
+
+    /// Return the exact new register origin, including any collision repair.
+    pub fn sync_device_with_history(
+        &mut self,
+        device: DeviceId,
+        displays: &[DisplayInfo],
+        history: &NativeRefresh,
+    ) -> Point {
+        let placement = history.placement.or_else(|| self.device_transform(device));
         let mut fresh = arrange_device(device, displays);
         // Reconnects repeat the same native facts. A manual offline placement can
         // legitimately overlap a hidden sibling; only newly occupied geometry
@@ -104,10 +138,6 @@ impl Layout {
             .iter()
             .filter(|s| s.id.device == device)
             .collect::<Vec<_>>();
-        let geometry_changed = old.len() != fresh.len()
-            || fresh
-                .iter()
-                .any(|s| !old.iter().any(|o| o.id == s.id && o.local == s.local));
         let added = fresh
             .iter()
             .filter(|s| !old.iter().any(|o| o.id == s.id))
@@ -124,55 +154,53 @@ impl Layout {
             let scale = fresh.first().map(|s| s.rect.w / s.local.w).unwrap_or(1.0);
             (offset, scale)
         });
-        let mut frame_rebased = false;
-        // Disabling the primary Windows desktop translates every remaining
-        // source (and our retained hidden sources) into a new native frame.
-        // A pure frame change must not move the monitors on the group canvas.
-        // Require matching identities/sizes and the same translation for all
-        // screens; an actual relative rearrangement still follows the OS.
-        if let Some(primary) = fresh.iter().find(|s| s.primary)
-            && let Some(previous) = old.iter().find(|s| s.id == primary.id && !s.primary)
-            && old.len() == fresh.len()
-        {
-            let dx = primary.local.x - previous.local.x;
-            let dy = primary.local.y - previous.local.y;
-            if fresh.iter().all(|s| {
-                old.iter().any(|o| {
-                    o.id == s.id
-                        && o.local.w == s.local.w
-                        && o.local.h == s.local.h
-                        && s.local.x - o.local.x == dx
-                        && s.local.y - o.local.y == dy
-                })
-            }) {
-                origin.x -= dx * scale;
-                origin.y -= dy * scale;
-                frame_rebased = true;
-            }
+        // Windows can promote a surviving screen to (0,0) on unplug, then
+        // demote it again on wake. Neither transition requires the primary to
+        // exist on both sides. Keep common screens fixed for a pure translation.
+        let shift = native_translation(
+            fresh
+                .iter()
+                .filter_map(|s| old.iter().find(|o| o.id == s.id).map(|o| (o.local, s.local))),
+        );
+        if let Some(saved) = history.restored_origin {
+            origin = saved;
+        } else if let Some(delta) = shift {
+            origin.x -= delta.x * scale;
+            origin.y -= delta.y * scale;
         }
-        let manual = self
-            .screens
-            .iter()
-            .any(|s| s.id.device == device && s.size_source == SizeSource::Manual);
-        let device_hidden = old.iter().any(|s| s.device_hidden);
+        let manual = history.manual || old.iter().any(|s| s.size_source == SizeSource::Manual);
+        let device_hidden = history.device_hidden || old.iter().any(|s| s.device_hidden);
         let device_visibility_known = old.iter().any(|s| s.device_visibility_known);
         for screen in &mut fresh {
             screen.device_hidden = device_hidden;
             screen.device_visibility_known = device_visibility_known;
-            if let Some(previous) = old.iter().find(|old| old.id == screen.id) {
-                screen.screen_hidden = previous.screen_hidden;
-                screen.screen_visibility_known = previous.screen_visibility_known;
-            }
             screen.rect = Rect::new(
                 origin.x + screen.local.x * scale,
                 origin.y + screen.local.y * scale,
                 screen.local.w * scale,
                 screen.local.h * scale,
             );
+            if let Some(previous) = old.iter().find(|old| old.id == screen.id) {
+                // Preserve even the low bits of common canvas rectangles.
+                if shift.is_some() && history.restored_origin.is_none() {
+                    screen.rect = previous.rect;
+                }
+                screen.screen_hidden = previous.screen_hidden;
+                screen.screen_visibility_known = previous.screen_visibility_known;
+            } else if let Some(hidden) = history.returning.get(&screen.id.display) {
+                screen.screen_hidden = *hidden;
+            }
             if manual {
                 screen.size_source = SizeSource::Manual;
             }
         }
+        let rebased = shift.is_some_and(|delta| delta != Point::default());
+        let owner_repair = (!old.is_empty() && !fresh.is_empty() && shift.is_none())
+            || fresh.iter().any(|s| {
+                added.contains(&s.id)
+                    && (rebased || history.returning.contains_key(&s.id.display))
+                    && s.participates_in_geometry()
+            });
         self.screens.retain_mut(|s| {
             if s.id.device != device {
                 return true;
@@ -185,11 +213,16 @@ impl Layout {
             }
         });
         self.screens.extend(fresh);
-        if !added.is_empty() {
+        // A returning screen must respect a peer moved into its old space
+        // during sleep. Only a first-time attachment pins the owner.
+        if owner_repair {
+            let delta = self.repair_native_translation(device);
+            origin.x += delta.x;
+            origin.y += delta.y;
+        } else if !added.is_empty() {
             self.repair_new_screens(device, &added);
-        } else if geometry_changed && !frame_rebased {
-            self.repair_native_change(device);
         }
+        origin
     }
 
     /// 移除一台设备的所有屏幕（设备离开设备组时，不是暂时离线）。不保留在 `detached` 中，
@@ -197,5 +230,6 @@ impl Layout {
     /// compaction only follows a manual edit, so no other computer moves.
     pub fn remove_device(&mut self, device: DeviceId) {
         self.screens.retain(|s| s.id.device != device);
+        self.set_corner_block(device, 0);
     }
 }

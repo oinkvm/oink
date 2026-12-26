@@ -18,6 +18,13 @@ impl Owner {
             now_ms(),
         )
         .map_err(internal)?;
+        let fresh = if self.author_group_registers {
+            let mut stored = self.stored.clone();
+            stored.restart_alone(fresh.wire().clone()).map_err(internal)?;
+            State::verify(stored.state, fresh.roster().anchor()).map_err(internal)?
+        } else {
+            fresh
+        };
         if self.commit(fresh.clone()).is_err() {
             self.pending_revocation = Some(fresh);
             return Ok(());
@@ -48,6 +55,14 @@ impl Owner {
             None
         };
         let mut stored = self.stored.clone();
+        if changes_group
+            && self.author_group_registers
+            && let Some(bundle) = self.journal.pending_bundle().map_err(internal)?
+        {
+            stored
+                .stage_join_visibility(&bundle.plan().map_err(internal)?)
+                .map_err(internal)?;
+        }
         stored.state = candidate.wire().clone();
         group_store::save(&self.data_dir.join(group_store::STATE_FILE), &stored).map_err(internal)?;
         if changes_group {
@@ -97,7 +112,8 @@ impl Owner {
     /// Membership allocation is a separate durable edit, after the exact signed
     /// merge projection. It completes before accepting the next serial join.
     pub(crate) fn reconcile_pointer_shortcuts(&mut self) -> ApiResult<()> {
-        if !self.pointer_shortcuts_pending
+        if !self.author_group_registers
+            || !self.pointer_shortcuts_pending
             || self.needs_apply
             || !self.state.roster().contains(self.identity.id())
             || self.journal.pending_projection().map_err(internal)?.is_some()
@@ -127,9 +143,31 @@ impl Owner {
             );
         }
     }
+    // The journal must see the exact v1 projection on disk. Apply the
+    // visibility-complete view locally before exposing any layout to the UI,
+    // display backend or peers. A crash between acknowledgement and the second
+    // save replays the staged fields from the same local envelope at startup.
+    pub(super) fn apply_projected_state(&mut self) -> ApiResult<()> {
+        if !self.author_group_registers || !self.stored.has_join_visibility() {
+            return self.application.apply_state(&self.stored).map_err(internal);
+        }
+        let mut next = self.stored.clone();
+        next.finish_join_visibility().map_err(internal)?;
+        let state = State::verify(next.to_wire(), self.state.roster().anchor()).map_err(internal)?;
+        self.application.apply_state(&next).map_err(internal)?;
+        if self.journal.pending_projection().map_err(internal)?.is_some() {
+            self.journal
+                .projected(self.state.digest().map_err(internal)?)
+                .map_err(internal)?;
+        }
+        group_store::save(&self.data_dir.join(group_store::STATE_FILE), &next).map_err(internal)?;
+        self.stored = next;
+        self.state = state;
+        Ok(())
+    }
     fn finish_apply(&mut self) -> ApiResult<()> {
         self.reconcile_source_grants();
-        self.application.apply_state(&self.stored).map_err(internal)?;
+        self.apply_projected_state()?;
         self.local
             .edit(|raw| {
                 raw.insert(5, RawValue::Bytes(self.state.roster().anchor().group.0.to_vec()));
@@ -187,13 +225,13 @@ impl Owner {
         // A whole-layout LWW winner can contain this owner's old native bounds
         // when two owners observe displays concurrently. No new OS callback will
         // follow: the actual displays already changed. Re-publish our observed
-        // native geometry against the winning register, preserving the hotplug
-        // owner and moving only colliding computers when screens were added. The second commit
-        // is stable, so this does not create a publication loop or issue any
-        // native display write.
+        // native geometry against the winning register. First attachments
+        // can push colliders, while returning screens move only their owner.
+        // The second commit is stable and issues no native display write.
         // An unenumerated startup is not an observation of zero displays, and a
         // signed merge projection must remain exact until its journal is settled.
-        if !self.displays_observed
+        if !self.author_group_registers
+            || !self.displays_observed
             || !self.state.roster().contains(self.identity.id())
             || self.journal.pending_projection().map_err(internal)?.is_some()
         {
@@ -233,13 +271,24 @@ impl Owner {
     }
     pub(crate) fn project_decision(&mut self) -> ApiResult<bool> {
         let Some(wire) = self.journal.pending_projection().map_err(internal)? else {
+            // A failed visibility save can leave the signed projection already
+            // acknowledged. Finish that durable handoff before admission.
+            if self.projection_announced.is_some() {
+                if self.needs_apply {
+                    self.finish_apply()?;
+                }
+                self.reconcile_pointer_shortcuts()?;
+                self.projection_announced = None;
+                self.projection_retry = None;
+            }
             return Ok(true);
         };
         if let Some(bundle) = self.journal.pending_bundle().map_err(internal)? {
             let intent = bundle.certificate().and_then(|c| c.intent()).map_err(internal)?;
-            if let Err(error) = self.application.prepare_profile_join_with_target(
+            if let Err(error) = self.application.prepare_profile_join_with_projection(
                 &intent,
                 &bundle.plan().and_then(|p| p.target_base()).map_err(internal)?,
+                &wire,
             ) {
                 tracing::warn!(%error, "profile handoff deferred before group projection");
                 self.projection_retry = Some(Instant::now() + Duration::from_millis(50));
@@ -286,7 +335,9 @@ impl Owner {
             self.projection_retry = Some(Instant::now() + Duration::from_millis(50));
             return Ok(false);
         }
-        self.journal.projected(digest).map_err(internal)?;
+        if self.journal.pending_projection().map_err(internal)?.is_some() {
+            self.journal.projected(digest).map_err(internal)?;
+        }
         self.projection_retry = None;
         self.projection_announced = None;
         self.reconcile_pointer_shortcuts()?;
@@ -683,6 +734,9 @@ impl Owner {
         edit: Box<dyn FnOnce(&mut Layout) + Send>,
         source: dto::LayoutSource,
     ) -> ApiResult<()> {
+        if !self.author_group_registers {
+            return Err(invalid("shared layout edits require the signed-in backend"));
+        }
         let register = self.state.layout().map_err(internal)?;
         let before = v1::layout::register_value(&register).map_err(internal)?;
         let mut domain = layout_wire::from_wire(&before).map_err(internal)?;
@@ -702,6 +756,13 @@ impl Owner {
         self.commit(candidate)
     }
     pub(crate) fn displays_changed(&mut self, displays: Vec<DisplayInfo>) -> ApiResult<()> {
+        self.displays_after_arrangement(displays, &[])
+    }
+    pub(crate) fn displays_after_arrangement(
+        &mut self,
+        displays: Vec<DisplayInfo>,
+        origins: &[oink_display::arrangement::NativeOrigin],
+    ) -> ApiResult<()> {
         // The session can move after enumeration but before this actor turn.
         // Recheck at publication so that a queued RDP enumeration cannot replace
         // console geometry before the ordinary observer publishes its pause.
@@ -726,11 +787,14 @@ impl Owner {
         self.displays = displays.clone();
         self.observe_display_facts()?;
         let _ = self.refresh_diagnostics();
+        // The logon desktop can enumerate temporary displays like WinDisc.
+        // Publish that observation as Boot-scoped Facts, leaving the replicated
+        // layout at its durable user version for routing and admission.
         // Low can deliver a saved catalog before its C0 manual layout. Importing
         // hotplug into the old register would create a competing LWW edit and
         // discard that known manual placement. Facts remain immediate; applying
         // the dependency later reconciles these observations over its geometry.
-        if self.display_layout_pending()? {
+        if !self.author_group_registers || self.display_layout_pending()? {
             self.publish_displays()?;
             self.publish()?;
             self.shared.emit(ConfigChange::LocalDisplays);
@@ -739,7 +803,7 @@ impl Owner {
         let register = self.state.layout().map_err(internal)?;
         let before = v1::layout::register_value(&register).map_err(internal)?;
         let members = self.state.roster().members().map(|m| m.device).collect::<Vec<_>>();
-        let update = layout_wire::sync_local_displays(
+        let mut update = layout_wire::sync_local_displays(
             &before,
             self.identity.id(),
             &members,
@@ -748,6 +812,11 @@ impl Owner {
             now_ms(),
         )
         .map_err(internal)?;
+        if !origins.is_empty()
+            && let Some(frame) = &mut update.detached.frame
+        {
+            frame.interrupted_move(origins, &displays);
+        }
         detached::save(&self.data_dir.join(detached::DETACHED_FILE), &update.detached).map_err(internal)?;
         self.detached = update.detached;
         if update.changed {
@@ -908,6 +977,9 @@ impl Owner {
         device: DeviceId,
         placement: oink_network::device_order::Placement,
     ) -> ApiResult<()> {
+        if !self.author_group_registers {
+            return Err(invalid("device order edits require the signed-in backend"));
+        }
         let (oink_network::device_order::Placement::Above(anchor)
         | oink_network::device_order::Placement::After(anchor)) = placement;
         let order = self.state.device_order().map_err(internal)?;

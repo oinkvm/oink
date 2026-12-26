@@ -24,6 +24,7 @@ fn pause_returns_source_home_mid_key_or_drag_and_passes_local_input() {
         opening(&write, &remote, true);
         h.attach();
         h.driver.command(InputCommand::Paused(false));
+        h.driver.adapter.return_pointer_home(); // Establish a shared mouse before the remote claim.
         h.driver.message(
             peer(),
             Message::Control(ControlMsg::FocusState {
@@ -178,6 +179,8 @@ fn pause_resume_injection(delay_initial_injection: bool) {
     }
     let layout = oink_display::layout::Layout::default();
     let snapshots = InputSnapshots {
+        #[cfg(target_os = "macos")]
+        priority: Default::default(),
         mode_switch_in_callback: true,
         capture_reports_key_repeat: false,
         local_input_transform: oink_foundation::input_transform::InputTransform::initial(std::env::consts::OS),
@@ -430,6 +433,8 @@ fn system_sleep_withdraws_capture_and_wake_preserves_explicit_pause() {
     let mut h = Harness::new();
     h.driver.command(InputCommand::Paused(false));
     assert!(h.driver.capture_requested());
+    h.driver.adapter.return_pointer_home();
+    assert!(!h.driver.adapter.fresh_join_pending());
     let mut environment = *h.driver.snapshots.environment.load();
     environment.system_sleeping = true;
     h.driver.snapshots.environment.publish(environment);
@@ -441,6 +446,7 @@ fn system_sleep_withdraws_capture_and_wake_preserves_explicit_pause() {
     h.poll();
     assert!(h.driver.capture_requested());
     assert!(!h.driver.adapter.fully_paused());
+    assert!(h.driver.adapter.fresh_join_pending());
     h.driver.command(InputCommand::Paused(true));
     environment.system_sleeping = true;
     h.driver.snapshots.environment.publish(environment);
@@ -578,5 +584,192 @@ fn focus_boundaries_gate_group_idle_dispatch_and_queued_carrier_conversion() {
         // This is the live predicate used when an already queued Null carrier
         // reaches Session. Returning home withdraws it before another poll.
         assert_eq!(h.driver.idle_refresh_allowed(), holder != local);
+    }
+}
+
+#[test]
+fn fresh_join_only_on_system_cycle_or_changed_group() {
+    let mut h = Harness::new();
+    h.driver.command(InputCommand::Paused(false));
+    h.driver.adapter.return_pointer_home();
+    let first = h.driver.adapter.routing_session();
+    let mut environment = *h.driver.snapshots.environment.load();
+    environment.displays_asleep = true;
+    h.driver.snapshots.environment.publish(environment);
+    h.poll();
+    assert!(!h.driver.adapter.fresh_join_pending());
+    assert_eq!(h.driver.adapter.routing_session(), first);
+    // Both edges may have occurred between two driver polls.
+    environment.displays_asleep = false;
+    environment.system_wake = 3;
+    h.driver.snapshots.environment.publish(environment);
+    h.poll();
+    assert!(h.driver.adapter.fresh_join_pending());
+    let second = h.driver.adapter.routing_session();
+    assert_ne!(second, first);
+    h.driver.adapter.return_pointer_home();
+    let mut layout = (*h.driver.layout).clone();
+    h.driver.snapshots.layout.publish(layout.clone());
+    h.driver.refresh();
+    assert!(!h.driver.adapter.fresh_join_pending());
+    layout.group = oink_foundation::GroupId([7; 16]);
+    h.driver.snapshots.layout.publish(layout);
+    h.driver.refresh();
+    assert!(h.driver.adapter.fresh_join_pending());
+    assert_ne!(h.driver.adapter.routing_session(), second);
+    assert_eq!(h.driver.adapter.focus().epoch, 0);
+}
+
+#[test]
+fn fresh_join_never_forwards_keys_from_login_locked_or_unknown_native_session() {
+    use oink_foundation::input::{InputEvent, KeyCode, SourceKind};
+    for (login, locked) in [
+        (true, Some(false)),
+        (false, Some(true)),
+        (false, None),
+        (false, Some(false)),
+    ] {
+        let mut h = Harness::new();
+        h.driver.command(InputCommand::Paused(false));
+        Arc::make_mut(&mut h.driver.environment).login_desktop = login;
+        Arc::make_mut(&mut h.driver.environment).require_unlocked_session = true;
+        // Model the fixed profile snapshot used when this input owner started.
+        h.driver.snapshots.environment.publish(*h.driver.environment);
+        let (mut reader, _outgoing) = h.outbound(1);
+        let (writer, _incoming) = h.inbound(1);
+        let state = remote();
+        opening(&writer, &state, true);
+        h.attach();
+        h.driver.command(InputCommand::SessionLocked(locked));
+        h.driver.message(
+            peer(),
+            Message::Control(ControlMsg::FocusState {
+                epoch: 5,
+                holder: peer(),
+                scope: Some(input_scope(&h.driver)),
+                session: Some(state.routing_session()),
+                lock_state: None,
+            }),
+        );
+        assert!(h.driver.adapter.fresh_join_pending());
+        assert_eq!(h.driver.adapter.focus().holder, peer());
+        drain(&mut reader);
+        let local = login || locked != Some(false);
+        for pressed in [true, false] {
+            assert_eq!(
+                h.driver.event(&CapturedEvent {
+                    physical: true,
+                    event: InputEvent::Key {
+                        code: KeyCode::keyboard(4),
+                        pressed
+                    },
+                    source: SourceKind::Keyboard,
+                    time_us: 10,
+                    cursor: None,
+                }),
+                if local { Disposition::Pass } else { Disposition::Swallow }
+            );
+        }
+        let keys = drain(&mut reader)
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Input(InputMsg::Key { code, pressed })
+                | Message::TimedInput {
+                    input: InputMsg::Key { code, pressed },
+                    ..
+                } => Some((code, pressed)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if local {
+            assert!(keys.is_empty());
+        } else {
+            let code = KeyCode::keyboard(4);
+            assert_eq!(keys, [(code, true), (code, false)]);
+        }
+    }
+}
+
+#[test]
+fn fresh_join_wake_rebinds_live_pair_without_parking_again() {
+    let mut h = Harness::new();
+    let (_reader, _motion) = h.outbound(1);
+    let (writer, _incoming_motion) = h.inbound(1);
+    let remote = remote();
+    opening(&writer, &remote, true);
+    h.attach();
+    h.driver.command(InputCommand::Paused(false));
+    h.driver.adapter.return_pointer_home();
+    let old = h.driver.adapter.routing_session();
+    h.driver.message(
+        peer(),
+        Message::Control(ControlMsg::FocusState {
+            lock_state: None,
+            epoch: 5,
+            holder: peer(),
+            scope: Some(input_scope(&h.driver)),
+            session: Some(remote.routing_session()),
+        }),
+    );
+    assert_eq!(h.driver.adapter.focus().holder, peer());
+    let mut environment = *h.driver.snapshots.environment.load();
+    environment.system_wake = 3;
+    h.driver.snapshots.environment.publish(environment);
+    h.poll();
+    h.attach();
+    assert!(h.driver.adapter.fresh_join_pending());
+    assert_ne!(h.driver.adapter.routing_session(), old);
+    assert_eq!(h.driver.adapter.focus().holder, peer());
+    assert!(h.driver.adapter.mouse_local());
+    assert!(!h.driver.adapter.source_foreground_capture());
+}
+
+#[test]
+fn peer_pause_retires_the_old_opening_and_accepts_either_resume_order() {
+    let boot = fixture_boot(peer());
+    let mut obsolete = boot;
+    obsolete.nonce[0] ^= 1;
+    let facts = |boot, paused| InputCommand::PeerFacts {
+        boot,
+        paused,
+        os: Os::Windows,
+        displays: Vec::new(),
+        transform: None,
+    };
+    for facts_first in [true, false] {
+        let mut h = Harness::new();
+        let (_reader, _motion) = h.outbound(1);
+        let (writer, _datagrams) = h.inbound(1);
+        opening(&writer, &remote(), true);
+        h.attach();
+        h.driver.command(facts(obsolete, true));
+        assert!(h.driver.adapter.attached(peer()));
+
+        h.driver.command(facts(boot, true));
+        wait(|| {
+            h.poll();
+            !h.driver.pairs[&peer()].releasing
+        });
+        assert!(!h.driver.adapter.attached(peer()));
+        assert!(writer.is_cancelled());
+        assert!(h.driver.pairs[&peer()].outbound.is_some());
+        if facts_first {
+            h.driver.command(facts(boot, false));
+            assert!(!h.driver.adapter.attached(peer()), "no replay of the retired opening");
+        }
+        let (next, _motion) = h.inbound(2);
+        opening(&next, &remote(), true);
+        if !facts_first {
+            wait(|| {
+                h.poll();
+                h.driver.pairs[&peer()].opening == crate::streams::input::OPENING_MESSAGES
+            });
+            h.driver.command(facts(boot, true));
+            h.driver.command(facts(obsolete, false));
+            assert!(!h.driver.adapter.attached(peer()));
+            assert!(!next.is_closed());
+            h.driver.command(facts(boot, false));
+        }
+        h.attach();
     }
 }

@@ -494,3 +494,44 @@ fn hidden_native_seam_and_hidden_source_can_depart_to_peer() {
         }
     }
 }
+
+#[test]
+fn fresh_join_hidden_display_does_not_vote_for_click_or_touch() {
+    let mut r = router();
+    for peer in [PEER, PIN] {
+        r.set_peer_local_click(peer, true);
+    }
+    let proof = scope(&r);
+    state(&mut r, PEER, 3, PEER, Some(proof));
+    let at = Point::new(100., 200.);
+    r.set_cursor(at);
+    exclude(&mut r, ME);
+    r.drain_outputs();
+    assert_eq!(
+        r.on_local_event(
+            &CapturedEvent {
+                event: InputEvent::Button {
+                    button: MouseButton::Left,
+                    pressed: true
+                },
+                cursor: Some(at),
+                source: SourceKind::Mouse,
+                physical: true,
+                time_us: 1,
+            },
+            1
+        ),
+        Disposition::Pass
+    );
+    r.observe_local_touch(at, true);
+    assert!(r.fresh_join_pending());
+    assert_eq!(r.focus_claim(), (3, PEER));
+    assert!(!r.local_click_reserved());
+    assert!(!r.out.iter().any(|o| matches!(
+        o,
+        Output::Send {
+            msg: Message::Control(ControlMsg::LocalClick { .. }),
+            ..
+        }
+    )));
+}

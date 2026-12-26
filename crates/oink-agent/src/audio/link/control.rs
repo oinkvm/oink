@@ -383,7 +383,7 @@ impl Owner {
         let format_changed = self.settings.quality != settings.quality;
         self.settings = settings;
         self.forwarding_off_reason = self.settings.forwarding_off_reason;
-        if !self.settings.forwarding_enabled {
+        if !self.settings.forwarding_enabled || (self.settings.keep_local_playback && self.held_mute.is_some()) {
             self.stop_source();
         } else if capture_changed || format_changed {
             let _ = self.release_capture();
@@ -814,7 +814,11 @@ impl Owner {
             AudioPhase::Paused
         } else if self.power_state.sleeping {
             AudioPhase::SoundSleep
-        } else if self.provisional || self.starting_playback.is_some() || self.exit_switch_deadline.is_some() {
+        } else if self.provisional
+            || self.held_mute.is_some()
+            || self.starting_playback.is_some()
+            || self.exit_switch_deadline.is_some()
+        {
             AudioPhase::Preparing
         } else if self.capture.is_some() {
             if self.encoded.as_ref().is_some_and(|encoded| encoded.sleeping()) {
@@ -853,7 +857,7 @@ impl Owner {
             }
         } else if self.playback_failed || self.selected_output_missing() {
             dto::UserFacingCode::DeviceUnavailable
-        } else if self.error.is_some() {
+        } else if self.error.is_some() || self.discovery_error.is_some() {
             dto::UserFacingCode::BackendFailed
         } else {
             return None;
@@ -1049,7 +1053,11 @@ impl Owner {
                 // counts as sent above, so an early return must not leave one.
                 let profile = if self.group.peer_supports(peer, "oink.audio.quality/1") {
                     let rate = if self.settings.quality == oink_audio::negotiation::Quality::Lossless {
-                        match self.platform.capture_sample_rate() {
+                        let rate = self
+                            .held_mute
+                            .as_ref()
+                            .map_or_else(|| self.platform.capture_sample_rate(), |held| held.sample_rate());
+                        match rate {
                             Ok(rate) => rate,
                             Err(error) => {
                                 self.fail_source(error);

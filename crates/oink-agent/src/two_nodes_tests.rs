@@ -43,9 +43,12 @@ async fn start(name: &str, port: u16) -> Dev {
 }
 
 async fn start_in(dir: tempfile::TempDir, name: &str, port: u16) -> Dev {
+    start_in_with_clipboard(dir, name, port, Arc::new(FakeClipboard::new())).await
+}
+
+async fn start_in_with_clipboard(dir: tempfile::TempDir, name: &str, port: u16, clip: Arc<FakeClipboard>) -> Dev {
     let input = FakeInput::new();
     input.set_cursor(Point::new(800.0, 500.0));
-    let clip = Arc::new(FakeClipboard::new());
     let node = Node::start(NodeOptions {
         net: oink_test_support::network_config(dir.path().into(), name, port),
         input: Arc::new(input.clone()),
@@ -482,6 +485,23 @@ async fn pair_route_clipboard_layout_disconnect_scenario() {
             .any(|event| matches!(event, InjectEvent::Key { code, pressed: false } if *code == barrier))
     })
     .await;
+    // The key is already up. Both endpoints should still recognize the
+    // crossing, including when the local switch changes with no input.
+    #[cfg(target_os = "macos")]
+    for enabled in [false, true] {
+        api(&an, move |node| {
+            node.set_input_settings(
+                serde_json::from_value(serde_json::json!({"low_latency_network": enabled})).unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(an.input_settings().unwrap().low_latency_network, enabled);
+        assert!(bn.input_settings().unwrap().low_latency_network);
+        assert_eq!(an.links().unwrap().network_priority().marking(), enabled);
+        assert!(bn.links().unwrap().network_priority().marking());
+        sessions_unchanged("local network priority");
+    }
     b.input.take_injected();
     let before = b.input.cursor_position().unwrap();
     for _ in 0..10 {
@@ -854,14 +874,45 @@ fn pointer_shortcut_enters_and_leaves_hidden_screen_over_quic() {
                 let b = start("shortcut-b", 0).await;
                 common::pair(&a.node, &b.node).await;
                 common::active(&[&a.node, &b.node]).await;
-                key(&a.input, KeyCode::keyboard(4), true);
-                key(&a.input, KeyCode::keyboard(4), false);
+                for input in [&a.input, &b.input] {
+                    input.set_cursor(Point::new(500., 300.));
+                    os_move(input, 10.);
+                    assert_eq!(input.mode(), Some(CaptureMode::Local));
+                }
+                for pressed in [true, false] {
+                    assert_eq!(
+                        a.input.feed(&CapturedEvent {
+                            physical: true,
+                            source: SourceKind::Mouse,
+                            time_us: 0,
+                            event: InputEvent::Button {
+                                button: oink_foundation::input::MouseButton::Left,
+                                pressed
+                            },
+                            cursor: Some(Point::new(510., 300.)),
+                        }),
+                        oink_foundation::input::Disposition::Pass
+                    );
+                }
                 wait_for("shared source focus", 5., || {
                     [&a.node, &b.node]
                         .into_iter()
                         .all(|node| node.focus().is_some_and(|focus| focus.device.0 == a.node.id()))
                 })
                 .await;
+                // B has never shared its pointer. Both native cursors remain usable,
+                // while B's physical keyboard already targets A over the real stream.
+                os_move(&b.input, 15.);
+                for pressed in [true, false] {
+                    key(&b.input, KeyCode::keyboard(4), pressed);
+                }
+                wait_for("independent keyboard reaches holder", 5., || {
+                    injected(&a.input).keys.back().map(String::as_str) == Some("0x70004↑")
+                })
+                .await;
+                assert_eq!(b.input.mode(), Some(CaptureMode::Local));
+                assert_eq!(b.input.cursor_position().unwrap(), Point::new(525., 300.));
+                assert_eq!(a.input.cursor_position().unwrap(), Point::new(510., 300.));
                 let target = b.node.id();
                 api(&b.node, move |node| {
                     if per_screen {
@@ -932,6 +983,72 @@ fn pointer_shortcut_enters_and_leaves_hidden_screen_over_quic() {
                 a.node.shutdown().await;
                 b.node.shutdown().await;
             }
+        },
+    );
+}
+
+#[test]
+fn reselecting_auto_clears_only_the_target_owners_shortcut_override() {
+    crate::test_watchdog::run(
+        module_path!(),
+        "reselecting_auto_clears_only_the_target_owners_shortcut_override",
+        Some(4),
+        async {
+            use crate::device_cards::{CardAction, GamePreference};
+            use oink_protocol::v1::{dto::LocalOption, schema::WireValue};
+            use oink_routing::GameMode;
+
+            let a = start("game-owner", 0).await;
+            let b = start("game-observer", 0).await;
+            common::pair(&a.node, &b.node).await;
+            common::active(&[&a.node, &b.node]).await;
+            let target = a.node.id();
+            api(&a.node, move |node| {
+                node.edit_device_option(target.into(), LocalOption::GameModePreference, 0u32.write())?;
+                node.set_focus_locked(true)
+            })
+            .await
+            .unwrap();
+            let menus = |expected| {
+                [&a.node, &b.node].into_iter().all(|node| {
+                    node.device_cards()
+                        .unwrap()
+                        .cards
+                        .iter()
+                        .find(|card| card.device.0 == target)
+                        .and_then(|card| card.status.as_ref())
+                        .is_some_and(|s| s.game.preference == Some(expected))
+                })
+            };
+            wait_for("owner in Auto on both devices", 5., || {
+                b.node.focus().is_some_and(|f| f.device.0 == target) && menus(GamePreference::Auto)
+            })
+            .await;
+            for requester in [&a.node, &b.node] {
+                api(&b.node, |node| node.on_hotkey("toggle_game_mode")).await;
+                wait_for("both menus show forced On", 5., || menus(GamePreference::On)).await;
+                api(&a.node, |node| node.on_hotkey("toggle_game_mode")).await;
+                wait_for("both menus show forced Off", 5., || menus(GamePreference::Off)).await;
+                assert_eq!(a.node.settings().game_mode, crate::config::GameModePreference::Auto);
+                let view = requester.device_cards().unwrap();
+                let card = view.cards.iter().find(|card| card.device.0 == target).unwrap();
+                let CardAction::Invoke { token, .. } = &card.status.as_ref().unwrap().game.actions.auto else {
+                    panic!("automatic mode must be selectable")
+                };
+                requester
+                    .invoke_device_card_action(crate::device_controls::runtime::fresh_request_id(), token.clone())
+                    .unwrap();
+                wait_for("same-value Auto reaches the owner and both menus", 5., || {
+                    menus(GamePreference::Auto)
+                        && [&a.node, &b.node].into_iter().all(|node| {
+                            let status = node.game_mode().unwrap();
+                            status.holder.0 == target && status.mode == GameMode::Auto
+                        })
+                })
+                .await;
+            }
+            a.node.shutdown().await;
+            b.node.shutdown().await;
         },
     );
 }
@@ -1064,8 +1181,7 @@ fn screen_card_commands_release_the_targets_lock_from_either_member() {
                     .await;
                     let requester = if remote { &a.node } else { &b.node };
                     let target = b.node.id();
-                    key(&a.input, KeyCode::keyboard(4), true);
-                    key(&a.input, KeyCode::keyboard(4), false);
+                    api(&a.node, |node| node.return_pointer_home()).await.unwrap();
                     wait_for("source participates before target handoff", 5., || {
                         b.node.focus().is_some_and(|focus| focus.device.0 == a.node.id())
                     })
@@ -1203,8 +1319,7 @@ async fn focus_lock_api_and_overview_events_name_the_remote_target_on_both_membe
         })
     })
     .await;
-    key(&b.input, KeyCode::keyboard(4), true);
-    key(&b.input, KeyCode::keyboard(4), false);
+    api(&b.node, |node| node.return_pointer_home()).await.unwrap();
     wait_for("target has focus", 5., || {
         a.node.focus().is_some_and(|f| f.device == DeviceKey(b.node.id()))
     })
@@ -1780,6 +1895,19 @@ fn remote_pause_and_emergency_clear_only_owner_disables_and_publish_release() {
                         .unwrap();
                 })
                 .await;
+                // Pause All only acknowledges submission. Durable cleanup runs
+                // on the recipient's owner worker after native withdrawal.
+                let settled = Arc::new(tokio::sync::Notify::new());
+                let signal = settled.clone();
+                let subscription = a.node.subscribe(Arc::new(move |event| {
+                    if let crate::api::ApiEvent::Pause(pause) = event
+                        && pause.paused
+                        && pause.emergency == emergency
+                        && !pause.settling
+                    {
+                        signal.notify_one();
+                    }
+                }));
                 if emergency {
                     b.node
                         .pause_all(crate::device_controls::runtime::fresh_request_id())
@@ -1816,15 +1944,21 @@ fn remote_pause_and_emergency_clear_only_owner_disables_and_publish_release() {
                     })
                     .await;
                 }
-                wait_for("received pause durable release", 5., || {
-                    let pause = a.node.pause_status();
-                    let settings = a.node.settings();
-                    pause.paused
-                        && !pause.settling
-                        && settings.routing.keyboard_mode != oink_foundation::input::InputMode::Disabled
-                        && settings.routing.mouse_mode == InputMode::Shared
-                })
-                .await;
+                common::phase(if emergency {
+                    "received emergency pause durable release"
+                } else {
+                    "received ordinary pause durable release"
+                });
+                settled.notified().await;
+                a.node.unsubscribe(subscription);
+                let pause = a.node.pause_status();
+                assert!(
+                    pause.paused && !pause.settling && pause.emergency == emergency,
+                    "{pause:?}"
+                );
+                let settings = a.node.settings();
+                assert_ne!(settings.routing.keyboard_mode, InputMode::Disabled);
+                assert_eq!(settings.routing.mouse_mode, InputMode::Shared);
                 let disk = crate::config::AgentConfig::load_from(a._dir.path()).unwrap();
                 assert!(disk.settings.routing.keyboard_mode != oink_foundation::input::InputMode::Disabled);
                 assert_eq!(disk.settings.routing.mouse_mode, InputMode::Shared);
@@ -1986,5 +2120,61 @@ fn a_member_awaiting_its_catalog_can_accept_another_pairing() {
         );
         a.node.shutdown().await;
         c.node.shutdown().await;
+    });
+}
+
+#[test]
+fn an_unnamed_device_adopts_a_renamed_computer_at_the_next_start() {
+    crate::test_watchdog::run(module_path!(), "computer renamed while stopped", Some(4), async {
+        let Dev { node, _dir, .. } = start("old-computer", 0).await;
+        assert_eq!(node.device_name(node.id()), "old-computer");
+        node.shutdown().await;
+        drop(node);
+        let restarted = start_in(_dir, "new-computer", 0).await;
+        let node = &restarted.node;
+        assert_eq!(node.device_name(node.id()), "new-computer");
+        assert_eq!(node.overview().unwrap().this_device.name, "new-computer");
+        node.shutdown().await;
+    });
+}
+
+#[test]
+fn renaming_a_device_reaches_its_peer_without_a_restart() {
+    crate::test_watchdog::run(module_path!(), "live device rename", Some(4), async {
+        let a = start("alpha", 0).await;
+        let b = start("beta", 0).await;
+        common::pair(&a.node, &b.node).await;
+        let renamed = a.node.id();
+        let seen_as = |name: &'static str| {
+            let b = b.node.clone();
+            async move { wait_for(name, 5., || b.device_name(renamed) == name).await }
+        };
+
+        api(&a.node, |node| node.set_device_name(Some("  Studio  ".into())))
+            .await
+            .unwrap();
+        let overview = a.node.overview().unwrap();
+        assert_eq!(overview.this_device.name, "Studio");
+        assert_eq!(overview.computer_name, "alpha");
+        seen_as("Studio").await;
+
+        // The user's own name wins over a later computer rename.
+        api(&a.node, |node| node.computer_name_observed("gamma".into()))
+            .await
+            .unwrap();
+        assert_eq!(a.node.device_name(renamed), "Studio");
+        assert_eq!(a.node.overview().unwrap().computer_name, "gamma");
+
+        // Clearing it follows the computer again, now and after later renames.
+        api(&a.node, |node| node.set_device_name(Some(" ".into())))
+            .await
+            .unwrap();
+        seen_as("gamma").await;
+        api(&a.node, |node| node.computer_name_observed("delta".into()))
+            .await
+            .unwrap();
+        seen_as("delta").await;
+        a.node.shutdown().await;
+        b.node.shutdown().await;
     });
 }

@@ -748,7 +748,26 @@ fn all_mode_relay_arrival_keeps_direct_slot_until_its_budget_finishes() {
             .iter()
             .any(|(n, e)| *n == 0 && matches!(e, Effect::DialFinished(p) if *p == peer))
     );
-    r.nodes[0].dial_done(peer, r.now + DIAL_BUDGET);
+    // The executor ticks the core before servicing the direct timeout.
+    // Keep real Pulse/Pong traffic flowing across all three paths until then.
+    r.ready(0, 2);
+    let a = r.link(0, 2);
+    let b = r.link(2, 0);
+    let transit = r.nodes[1].transit_paths();
+    assert_eq!(transit.len(), 1);
+    let deadline = r.now + RELAY_TIMEOUT;
+    while r.now < deadline {
+        r.now += HEARTBEAT_INTERVAL;
+        for node in &mut r.nodes {
+            node.tick(r.now);
+        }
+        r.pump();
+    }
+    assert_eq!(r.nodes[1].transit_paths(), transit);
+    assert_eq!(r.nodes[0].links[&a].heartbeat.progress, r.now);
+    assert_eq!(r.nodes[2].links[&b].heartbeat.progress, r.now);
+    assert!(r.nodes[0].dials[&peer].direct);
+    r.nodes[0].dial_done(peer, r.now);
     assert!(!r.nodes[0].dials.contains_key(&peer));
     assert!(
         r.nodes[0]
@@ -757,8 +776,17 @@ fn all_mode_relay_arrival_keeps_direct_slot_until_its_budget_finishes() {
             .any(|e| matches!(e, Effect::DialFinished(p) if *p == peer))
     );
     let failures = r.nodes[0].links[&r.link(0, 2)].direct_failures;
-    r.nodes[0].dial_done(peer, r.now + DIAL_BUDGET);
+    r.nodes[0].dial_done(peer, r.now);
     assert_eq!(r.nodes[0].links[&r.link(0, 2)].direct_failures, failures);
+
+    // A later direct connection can still upgrade the original logical link.
+    r.connect(0, 2);
+    r.pump();
+    r.nodes[0].drained(a);
+    r.nodes[2].drained(b);
+    r.pump();
+    assert_eq!(r.nodes[0].links[&a].path(), LinkPath::Direct);
+    assert_eq!(r.nodes[2].links[&b].path(), LinkPath::Direct);
 }
 
 #[test]

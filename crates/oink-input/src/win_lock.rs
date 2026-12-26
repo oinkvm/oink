@@ -113,6 +113,44 @@ mod tests {
     }
 
     #[test]
+    fn ime_interception_cannot_acknowledge_or_replay_a_remote_modifier() {
+        for code in [KeyCode::LEFT_GUI, KeyCode::LEFT_CTRL, KeyCode::RIGHT_ALT] {
+            for (saw_down, replaced_up, saw_up) in [(false, false, true), (true, true, true), (true, false, false)] {
+                let mut chord = LockChord::default();
+                let mut submitted = Vec::new();
+                let mut native = false;
+                for pressed in [true, false] {
+                    chord
+                        .key(
+                            code,
+                            pressed,
+                            |key, down| {
+                                submitted.push((key, down));
+                                if (down && saw_down) || (!down && saw_up) {
+                                    native = down;
+                                }
+                                // The injection API reports submission, not what a
+                                // subsequent hook or the foreground application saw.
+                                Ok::<_, ()>(())
+                            },
+                            || panic!("a modifier alone cannot request lock"),
+                        )
+                        .unwrap();
+                    if pressed && replaced_up {
+                        native = false;
+                        assert!(chord.held.contains(&code));
+                    }
+                }
+                assert_eq!(submitted, [(code, true), (code, false)]);
+                assert!(!chord.held.contains(&code));
+                // Model only: if just the UP is intercepted and not replaced,
+                // the OS could still be down despite both successful calls.
+                assert_eq!(native, saw_down && !replaced_up && !saw_up);
+            }
+        }
+    }
+
+    #[test]
     fn either_win_l_locks_once_and_clears_both_injection_ledgers_before_lock() {
         for wins in [
             vec![KeyCode::LEFT_GUI],

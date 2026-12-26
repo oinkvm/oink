@@ -315,7 +315,9 @@ impl Context {
             }
         }
         // Reserve equal shares before starting any transfer. A fast/noisy peer
-        // must not consume the slower peer's recent incident window.
+        // must not consume the slower peer's recent incident window. Exactly one
+        // budget per target, never reset or lent: N * floor(total / N) <= total
+        // independently for wire and expanded bytes, including the environment.
         snapshot.network_member_limit = snapshot.network_member_limit.min(member_share(targets.len()));
         let snapshot = Arc::new(Mutex::new(snapshot));
         self.runtime.block_on(async {
@@ -539,8 +541,6 @@ impl Context {
                     let mut store = lock(&snapshot);
                     budget.wire(size)?;
                     budget.expanded(size)?;
-                    store.receive_bytes(size)?;
-                    store.receive_expanded(size)?;
                     store.network_environment(device, &instance, remote)?;
                     environment = true;
                 }
@@ -559,7 +559,6 @@ impl Context {
                     anyhow::ensure!(payload.len() + bytes.len() <= MAX_SEGMENT_RAW, "member:size_limit");
                     budget.wire(bytes.len())?;
                     trace.received(bytes.len())?;
-                    lock(&snapshot).receive_bytes(bytes.len())?;
                     payload.extend(bytes);
                 }
                 Message::DiagnosticsSegmentEnd(e) => {
@@ -574,7 +573,6 @@ impl Context {
                             && e.raw_length()? as usize <= MAX_SEGMENT_RAW,
                     )?;
                     budget.expanded(e.raw_length()? as usize)?;
-                    lock(&snapshot).receive_expanded(e.raw_length()? as usize)?;
                     let bytes = std::mem::take(&mut payload);
                     let compression = compression.clone();
                     let destination = snapshot.clone();
@@ -1256,9 +1254,11 @@ pub(crate) fn start_link_runtime(
     let task = tokio::spawn(async move {
         let mut owner = DiagnosticsStreams::new(links, group.clone());
         owner.set_recorder(recorder.clone());
+        let mut recording = recorder.status_changes();
+        let mut advertised = recorder.enabled();
         owner.set_hello(
             recorder.inner.instance.clone(),
-            recorder.enabled(),
+            advertised,
             recorder.inner.previous_instance.clone(),
         );
         let wake = owner.wake();
@@ -1270,6 +1270,14 @@ pub(crate) fn start_link_runtime(
             let deadline = owner.deadline();
             tokio::select! {
                 _ = stop.changed() => break,
+                result = recording.changed() => {
+                    if result.is_err() { break; }
+                    let enabled = recorder.enabled();
+                    if enabled != advertised {
+                        advertised = enabled;
+                        owner.set_hello(recorder.inner.instance.clone(), enabled, recorder.inner.previous_instance.clone());
+                    }
+                }
                 event = port.next() => match event {
                     Some(ModuleEvent::LinkReady {link, peer}) => owner.link_ready(link, peer),
                     Some(ModuleEvent::LinkLost {link, peer, reason}) => owner.link_lost(link, peer, reason),
@@ -1290,7 +1298,6 @@ pub(crate) fn start_link_runtime(
                 _ = serving.join_next(), if !serving.is_empty() => {},
             }
             owner.poll(Instant::now());
-            owner.take_closed();
             for operation in owner.take_low() {
                 let collector = collector.clone();
                 let slots = slots.clone();
@@ -1484,6 +1491,29 @@ mod tests {
                 fixture.stop().await;
             },
         );
+    }
+
+    #[test]
+    fn member_shares_bound_both_collection_totals_including_environment() {
+        let total = v1::limits::DIAGNOSTIC_COLLECTION;
+        for peers in [1, 2, 3, 17] {
+            let share = member_share(peers);
+            let mut wire = 0;
+            let mut expanded = 0;
+            for _ in 0..peers {
+                let mut budget = MemberBudget::new(share);
+                budget.wire(1).unwrap();
+                budget.expanded(1).unwrap();
+                budget.wire(share as usize - 1).unwrap();
+                assert!(budget.wire(1).is_err());
+                budget.expanded(share as usize - 1).unwrap();
+                assert!(budget.expanded(1).is_err());
+                wire += budget.wire as usize;
+                expanded += budget.expanded as usize;
+                assert!(wire <= total && expanded <= total);
+            }
+            assert_eq!((wire, expanded), (total - total % peers, total - total % peers));
+        }
     }
 
     #[test]

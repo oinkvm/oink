@@ -70,10 +70,10 @@ impl DndStreams {
         if self.paused || !state.attached || !valid(&message) {
             return false;
         }
-        let Ok(bytes) = v1::frame::encode(&message, v1::limits::LOW_FRAME) else {
+        let Ok(bytes) = crate::attachment::frame_len(&message, v1::limits::LOW_FRAME) else {
             return false;
         };
-        let send_max = oink_foundation::transfer::LowOptions::message_bytes(bytes.len());
+        let send_max = oink_foundation::transfer::LowOptions::message_bytes(bytes);
         let options = oink_foundation::transfer::LowOptions {
             send_max,
             receive_max: 0,

@@ -33,8 +33,6 @@ struct Peer {
     wanted: bool,
     supported: bool,
     opening: Vec<Message>,
-    received: Vec<Message>,
-    operations: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Ordinary-thread owner of this module's streams. `poll` returns messages to its
@@ -46,7 +44,6 @@ pub struct DiagnosticsStreams {
     wake: std::sync::Arc<tokio::sync::Notify>,
     peers: HashMap<DeviceId, Peer>,
     low: Vec<InboundLow>,
-    closed: Vec<(DeviceId, StreamId)>,
     recorder: Option<crate::diagnostics::Recorder>,
     instances: HashMap<DeviceId, String>,
     hello: Option<Message>,
@@ -60,7 +57,6 @@ impl DiagnosticsStreams {
             wake: Default::default(),
             peers: HashMap::new(),
             low: Vec::new(),
-            closed: Vec::new(),
             recorder: None,
             instances: HashMap::new(),
             hello: None,
@@ -191,7 +187,6 @@ impl DiagnosticsStreams {
                     delivered.push((peer, message));
                 }
             }
-            state.operations.retain(|operation| !operation.is_finished());
             if let Some((stream, code)) = invalid {
                 // Cleanup must be final: a preceding buffered message cannot restore
                 // the receive state after this same stream was rejected.
@@ -226,10 +221,6 @@ impl DiagnosticsStreams {
     pub fn deadline(&self) -> Option<Instant> {
         self.peers.values().filter_map(|p| p.machine.deadline()).min()
     }
-    /// The business consumer clears only the state belonging to these exact handles.
-    pub fn take_closed(&mut self) -> Vec<(DeviceId, StreamId)> {
-        std::mem::take(&mut self.closed)
-    }
     /// Each operation is served in its own task, including while locally paused.
     pub fn take_low(&mut self) -> Vec<InboundLow> {
         std::mem::take(&mut self.low)
@@ -262,8 +253,6 @@ impl StreamModule for DiagnosticsStreams {
             wanted: false,
             supported,
             opening: Vec::new(),
-            received: Vec::new(),
-            operations: Vec::new(),
         });
         if let Some(hello) = self.hello.clone() {
             self.set_opening(peer, vec![hello]);
@@ -296,15 +285,9 @@ impl StreamModule for DiagnosticsStreams {
             });
         }
         let state = self.peers.remove(&peer).unwrap();
-        for operation in state.operations {
-            operation.abort();
-        }
-        if let Some(rx) = state.rx {
-            self.closed.push((peer, rx.id()));
-        }
-        if let Some(tx) = state.tx {
-            self.closed.push((peer, tx.id()));
-        }
+        // Dropping a handle closes its queue. Keep the receive-before-send order.
+        drop(state.rx);
+        drop(state.tx);
         self.low.retain(|op| op.stream.link() != link);
     }
     fn inbound(&mut self, stream: InboundStream) {
@@ -322,9 +305,7 @@ impl StreamModule for DiagnosticsStreams {
         }
         if let Some(old) = state.rx.take() {
             self.links.close_stream(old.id(), StreamCode::None);
-            self.closed.push((stream.peer, old.id()));
         }
-        state.received.clear();
         let (mut rx, _packets) = stream.accept(
             QueueSpec::reliable(StreamKind::Diagnostics).1,
             QueueSpec::datagram(StreamKind::Diagnostics),
@@ -356,15 +337,9 @@ impl StreamModule for DiagnosticsStreams {
         match stream.dir {
             StreamDir::In if state.rx.as_ref().is_some_and(|s| s.id() == stream) => {
                 state.rx = None;
-                state.received.clear();
-                for operation in state.operations.drain(..) {
-                    operation.abort();
-                }
-                self.closed.push((peer, stream));
             }
             StreamDir::Out if state.tx.as_ref().is_some_and(|s| s.id() == stream) => {
                 state.tx = None;
-                self.closed.push((peer, stream));
                 let failure = match reason {
                     StreamClosed::Peer(code) => Failure::Peer(code),
                     StreamClosed::Local | StreamClosed::LinkLost => return,
@@ -466,9 +441,6 @@ impl DiagnosticsStreams {
 impl Drop for DiagnosticsStreams {
     fn drop(&mut self) {
         for peer in self.peers.values_mut() {
-            for operation in peer.operations.drain(..) {
-                operation.abort();
-            }
             if let Some(stream) = peer.tx.take() {
                 self.links.close_stream(stream.id(), StreamCode::None);
             }

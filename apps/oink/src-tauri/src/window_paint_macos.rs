@@ -144,6 +144,9 @@ pub(crate) fn visibility(app: &AppHandle, window: &WebviewWindow, visible: bool)
         show(app, window)
     } else {
         let native = native(window)?;
+        if window.label() == "main" {
+            crate::main_window_macos::touch::hidden(&native);
+        }
         native.setAlphaValue(0.0);
         native.setIgnoresMouseEvents(true);
         tracing::debug!(view = window.label(), "window presentation: webview.hide");

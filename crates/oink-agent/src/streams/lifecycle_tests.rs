@@ -917,6 +917,9 @@ async fn dnd_pause_blocks_own_low_but_keeps_serving_peer_and_input_replacement_c
         )
         .unwrap(),
     );
+    let limit = oink_protocol::v1::limits::LOW_FRAME;
+    let encoded = oink_protocol::v1::frame::encode(&request, limit).unwrap();
+    assert_eq!(crate::attachment::frame_len(&request, limit), Ok(encoded.len()));
     assert!(!owner.send(f.peer, request.clone()), "DnD requires attached I0");
     let pair = (
         StreamId {

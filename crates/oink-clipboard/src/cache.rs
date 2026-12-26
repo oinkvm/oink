@@ -175,15 +175,29 @@ pub fn allocated(path: &Path, meta: &fs::Metadata) -> io::Result<u64> {
         Ok(meta.len())
     }
 }
+/// Total allocated bytes below `path`; any link or unreadable entry fails the whole scan.
 pub fn tree_bytes(path: &Path) -> io::Result<u64> {
-    let meta = fs::symlink_metadata(path)?;
+    // The user's folders decide the depth, so directories wait on the heap and
+    // only one is open at a time. Recursion used 2 KiB of stack per level.
+    let mut directories = Vec::new();
+    let mut bytes = entry_bytes(path.to_owned(), &mut directories)?;
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            bytes = bytes.saturating_add(entry_bytes(entry?.path(), &mut directories)?);
+        }
+    }
+    Ok(bytes)
+}
+fn entry_bytes(path: PathBuf, directories: &mut Vec<PathBuf>) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(&path)?;
     if is_link(&meta) {
         return Err(io::Error::other("linked cache entry"));
     }
-    if !meta.is_dir() {
-        return allocated(path, &meta);
+    if meta.is_dir() {
+        directories.push(path);
+        return Ok(0);
     }
-    fs::read_dir(path)?.try_fold(0u64, |n, e| Ok(n.saturating_add(tree_bytes(&e?.path())?)))
+    allocated(&path, &meta)
 }
 // Shared source files can themselves reside in an Oink provider/cache root.
 // Source publications and each live serving task own these leases.

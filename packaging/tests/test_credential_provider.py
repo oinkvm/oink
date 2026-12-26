@@ -26,8 +26,8 @@ class CredentialProviderTests(unittest.TestCase):
         self.assertIn('Source="$(var.Payload)/OinkCredentialProvider.dll"', source)
         self.assertIn('Source="$(var.Payload)/OinkPasteMenu.dll"', source)
         ca = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text()
-        self.assertIn('oink_unlock_unregister(&step', ca)
-        self.assertIn("ROOT / 'crates/oink-winsvc/native/unlock.cpp'", (ROOT / 'packaging/windows/build.py').read_text())
+        self.assertIn('ProviderId, report);', ca)
+        self.assertIn('cleanup_common(install, L"OinkAutoUnlock");', ca)
         self.assertIn('"--unregister-credential-provider" => auto_unlock::unregister()',
                       (ROOT / 'crates/oink-winsvc/src/platform/mod.rs').read_text())
 
@@ -36,22 +36,19 @@ class CredentialProviderTests(unittest.TestCase):
         # code 1". The trusted DLL logs the shared native cleanup's failing object.
         source = (ROOT / 'packaging/windows/Package.wxs').read_text()
         action = re.search(r'<CustomAction Id="UnregisterCredentialProvider"[^>]*/>', source).group(0)
-        for attribute in ('BinaryRef="InstallerCA"', 'DllEntry="UnregisterCredentialProvider"', 'Execute="deferred"',
-                          'Impersonate="no"', 'Return="check"'):
+        for attribute in ('BinaryRef="InstallerCA"', 'DllEntry="UnregisterCredentialProvider"', 'Execute="commit"',
+                          'Impersonate="no"', 'Return="ignore"'):
             self.assertIn(attribute, action)
         self.assertNotIn('FileRef=', action)
         self.assertNotIn('ExeCommand=', action)
-        self.assertIn('''<Custom Action="UnregisterCredentialProvider" Before="RemoveFiles"
-              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />''', source)
+        self.assertIn('''<Custom Action="UnregisterCredentialProvider" Before="CleanupInstalledFiles"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT OinkSharedRemoval AND NOT OinkWorkerRemoval' />''', source)
         ca = (ROOT / 'packaging/windows/InstallerCA.cpp').read_text()
         entry = ca[ca.index('UINT __stdcall UnregisterCredentialProvider'):]
         entry = entry[:entry.index('\n}\n')]
         self.assertNotIn('run_captured(executable', entry)
-        self.assertIn('native cleanup step=', entry)
-        self.assertIn('Windows error=', entry)
-        self.assertIn('INSTALLMESSAGE_INFO', entry)
-        self.assertIn('INSTALLMESSAGE_ERROR', entry)
-        self.assertIn('return ERROR_INSTALL_FAILURE;', entry)
+        self.assertIn('reporter(install)', entry)
+        self.assertIn('return ERROR_SUCCESS;', entry)
 
     def test_unregister_session_is_not_required(self):
         # Windows Installer runs the action as SYSTEM in the msiexec client's
@@ -65,22 +62,23 @@ class CredentialProviderTests(unittest.TestCase):
         register = register[:register.index('\n}\n')]
         self.assertIn('session() != 0', register)
 
-    def test_msi_tables_require_fatal_system_action_on_standalone_uninstall(self):
-        tables = {'CustomAction': [['UnregisterCredentialProvider', '3073', 'InstallerCA', 'UnregisterCredentialProvider']],
-                  'InstallExecuteSequence': [['StopServices', '', '1900'], ['CheckQuiescence', '', '1901'],
-                                             ['UnregisterCredentialProvider', 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE', '3499'],
-                                             ['RemoveFiles', '', '3500']]}
+    def test_msi_tables_require_non_fatal_system_commit_after_quiescence(self):
+        tables = {'CustomAction': [['UnregisterCredentialProvider', '3649', 'InstallerCA', 'UnregisterCredentialProvider']],
+                  'InstallExecuteSequence': [['QuiesceUninstall', C.FULL_UNINSTALL, '1903'],
+                                             ['CleanupUserData', C.USER_CLEANUP, '6598'],
+                                             ['UnregisterCredentialProvider', C.USER_CLEANUP, '6597'],
+                                             ['InstallFinalize', '', '6600']]}
         C.verify_credential_provider_unregister(tables)
-        for kind in ('exe', 'ignore', 'impersonated', 'immediate', 'install', 'upgrade', 'early', 'late', 'ui', 'missing'):
+        for kind in ('exe', 'fatal', 'impersonated', 'immediate', 'install', 'upgrade', 'early', 'late', 'ui', 'missing'):
             changed = copy.deepcopy(tables)
             if kind == 'exe': changed['CustomAction'][0][1:4] = ['3090', 'ServiceExe', '--unregister-credential-provider']
-            if kind == 'ignore': changed['CustomAction'][0][1] = '3137'
+            if kind == 'fatal': changed['CustomAction'][0][1] = '3585'
             if kind == 'impersonated': changed['CustomAction'][0][1] = '1025'
             if kind == 'immediate': changed['CustomAction'][0][1] = '1'
             if kind == 'install': changed['InstallExecuteSequence'][2][1] = ''
             if kind == 'upgrade': changed['InstallExecuteSequence'][2][1] = 'REMOVE~="ALL"'
             if kind == 'early': changed['InstallExecuteSequence'][2][2] = '1800'
-            if kind == 'late': changed['InstallExecuteSequence'][2][2] = '3600'
+            if kind == 'late': changed['InstallExecuteSequence'][2][2] = '6601'
             if kind == 'ui': changed['InstallUISequence'] = [['UnregisterCredentialProvider', '', '1000']]
             if kind == 'missing': changed['CustomAction'] = []
             with self.subTest(kind=kind), self.assertRaisesRegex(RuntimeError, 'credential provider removal'):

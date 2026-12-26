@@ -3,35 +3,62 @@ use super::Ingress;
 use oink_telemetry::*;
 use std::time::Instant;
 pub fn os_class() -> OsVersionClass {
-    #[cfg(target_os = "macos")]
-    {
+    os_version(false)
+}
+
+/// Called only during ordinary setup. Never query a registry key or sysctl in
+/// a fault handler or replace a recovered crash's version with the current one.
+pub(super) fn crash_build(mut build: BuildContext, consent: ReportConsent) -> BuildContext {
+    if consent.granted() {
+        static VERSION: std::sync::OnceLock<OsVersionClass> = std::sync::OnceLock::new();
+        build.os_version_class = *VERSION.get_or_init(|| os_version(true));
+    } else {
+        build.os_version_class = build.os_version_class.broad();
+    }
+    build
+}
+
+#[cfg(target_os = "macos")]
+fn os_version(detailed: bool) -> OsVersionClass {
+    fn read(name: &std::ffi::CStr) -> Option<String> {
         let mut bytes = [0u8; 64];
         let mut length = bytes.len();
         // SAFETY: fixed NUL-terminated read-only sysctl and bounded output buffer.
         let ok = unsafe {
             libc::sysctlbyname(
-                c"kern.osproductversion".as_ptr(),
+                name.as_ptr(),
                 bytes.as_mut_ptr().cast(),
                 &mut length,
                 std::ptr::null_mut(),
                 0,
             )
         };
-        if ok == 0
-            && length <= bytes.len()
-            && let Ok(s) = std::str::from_utf8(&bytes[..length])
-            && let Some(major) = s.split('.').next().and_then(|s| s.parse::<u8>().ok())
-        {
-            return OsVersionClass::MacOSMajor(major);
+        if ok != 0 {
+            return None;
         }
+        Some(
+            std::ffi::CStr::from_bytes_with_nul(bytes.get(..length)?)
+                .ok()?
+                .to_str()
+                .ok()?
+                .to_owned(),
+        )
     }
-    #[cfg(windows)]
-    {
-        oink_crash::windows::os_class()
-    }
-    #[cfg(not(windows))]
+    let Some(version) = read(c"kern.osproductversion") else {
+        return OsVersionClass::Unknown;
+    };
+    let build = if detailed { read(c"kern.osversion") } else { None };
+    OsVersionClass::macos(&version, build.as_deref())
+}
+#[cfg(windows)]
+fn os_version(detailed: bool) -> OsVersionClass {
+    oink_crash::windows::report_version(detailed)
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn os_version(_: bool) -> OsVersionClass {
     OsVersionClass::Unknown
 }
+
 pub fn platform(os: crate::api::Os) -> Platform {
     match os {
         crate::api::Os::Macos => Platform::Macos,
@@ -324,6 +351,37 @@ fn presentation_codec(codec: oink_audio::playback::PresentationCodec) -> Codec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_only_capture_keeps_just_the_broad_os_class() {
+        let build = BuildContext {
+            app_version: AppVersion {
+                major: 1,
+                minor: 2,
+                patch: 3,
+                build: 4,
+            },
+            os_version_class: OsVersionClass::macos("27.2.1", Some("26C1234")),
+        };
+        for consent in [
+            ReportConsent::default(),
+            ReportConsent {
+                choice: Choice::Denied,
+                generation: 2,
+                ..ReportConsent::default()
+            },
+            ReportConsent {
+                choice: Choice::Granted,
+                generation: 1,
+                policy_version: 0,
+            },
+        ] {
+            assert_eq!(
+                crash_build(build, consent).os_version_class,
+                OsVersionClass::MacOSMajor(27)
+            );
+        }
+    }
+
     #[test]
     fn presentation_classes_map_without_profile_parameters() {
         use oink_audio::playback::PresentationCodec as C;

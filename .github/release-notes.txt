@@ -1,21 +1,71 @@
-Oink 0.3.7 fixes several stability and usability issues. If Oink on Windows can't start or uninstall after updating to 0.3.6, download and run the 0.3.7 installer manually to repair it
+Oink 0.3.8 adds crossing resistance, corner blocking, locking devices together and two interface languages, and reworks how installing, updating and uninstalling on Windows are checked and recovered. If Oink on Windows cannot update from within the app, download and run the 0.3.8 installer. If it still cannot be installed, run OinkCleanup.exe first, then install again
 
 New
 
-When Oink on Windows or Mac runs into a startup problem, it now explains the cause and what to do;
+Added Traditional Chinese and Brazilian Portuguese interfaces (#90, #116);
+Added “Screen crossing resistance”: the pointer only moves to another device after pushing a bit further at the edge, or bumping it twice, so accidental switches are rarer. All devices share one level (#101);
+Added “Corner block”: the pointer no longer leaves the current device near screen corners (#52, #104, #128);
+Added “Lock other devices too”: manually locking one device also locks the other connected devices (#151);
+You can now name each device; devices you have not renamed follow the computer name (#120);
+“Show mouse trail” can now be set to never, when circling quickly, or always (#133);
+After a device starts, wakes or rejoins, its mouse stays local until you click, scroll or move to another device (#114);
+On Windows, clicking the tray icon opens the main window; right-click opens the menu (#97);
+Game mode notifications no longer keep repeating (#87, #131, #162);
+
+Windows installation, updates and uninstallation
+
+On Windows, a new version can be installed directly when the update record is damaged or an update got stuck, instead of asking for a restart again and again;
+On Windows, uninstalling is no longer blocked by Oink's own checks, and files in use are deleted after a restart;
+On Windows, the Oink service restarts automatically after an unexpected exit; if its registration is damaged, running the installer again repairs it (#54, #130);
+The Windows installer now shows simpler messages that say what to do;
+If the folder above the installation folder grants too much access, you can continue after confirming the risk (#110);
+Added the cleanup tool OinkCleanup.exe for cases where Oink cannot be installed or uninstalled normally. It removes all Oink data by default, or can keep this computer's identity, pairings and settings;
+Opening Oink during an update no longer makes the update fail; cancelling an update download now stops it in the background;
+Fixed in-app updates that could fail while another user is signed in or over Remote Desktop;
 
 Fixes
 
-Fixed "The system cannot find the file specified (os error 2)" and being unable to connect to the backend when opening Oink over Remote Desktop on Windows (#58);
-Fixed Oink on Windows reporting "input service identity verification failed" after an unfinished in-app update, and then being unable to update or uninstall (#41);
-Fixed a leftover update process on Windows staying alive after an in-app update failed midway, which made later installs and uninstalls fail;
-Fixed trackpad gestures forwarded from other devices (switching desktops, Mission Control, etc.) not working on macOS 27;
-Fixed the Oink main window on Mac not supporting system window tiling;
+Fixed Oink not opening on Windows 10 1809 and LTSC 2019 (#96, #150);
+Fixed two devices being unable to pair again after removing each other while offline (#132, #168, #181);
+Fixed the layout shifting and not recovering after a display slept, lost power or changed resolution (#182, #195);
+Fixed the Oink background process on Mac crashing when pasting images or receiving uncommon file types (#78, #95, #174);
+Fixed the first paste of a Windows screenshot failing between two Windows PCs (#68, #107, #129);
+Fixed Num Lock not switching properly on Windows, which could stop the numeric keypad from typing digits (#122, #143);
+Fixed one cause of stuck keys on Windows (#94, #176);
+Fixed audio not coming back on Mac after switching the audio device or sample rate (#125, #189);
+Fixed the wheel not working on a Mac with Mos installed when it is controlled with another device's mouse (#16, #55, #161);
+Fixed downloads in other apps possibly slowing down while Oink runs on a Mac (#138);
+Fixed pausing sharing occasionally not finishing, and a just-paused device still being used as a pointer target;
+Fixed the pointer jumping backwards when moving fast after switching with a shortcut (#191);
+Fixed the pointer on the controlled device falling further behind at high pointer event rates (#92);
+Fixed reversed swipe directions when one Mac controls another (#100, #134);
+Fixed windows in Stage Manager not being draggable when Windows controls a Mac (#89);
+Fixed touching a Windows screen possibly affecting another device (#98);
+Fixed the Oink window on Mac not being draggable with a touchscreen (#188);
+Fixed the display arrangement not being readable on some Windows versions (#171);
+Fixed other devices turning their screens off while a video plays on Windows;
+Fixed keyboard and mouse control on Windows dropping out from time to time (#80);
+Fixed connections on Mac that could suddenly stop sending data (#175);
+Fixed manually entered addresses not connecting on networks such as Tailscale (#71, #117);
+Fixed Oink starting very slowly after many files had been shared (#196);
+Fixed progress staying at 0% while pasting a large file on Windows (#84);
+Fixed opening shared folders with many items sometimes failing right away;
+Fixed the taskbar being unusable while Oink is maximized on Windows (#83);
+Reduced CPU use on Mac when opening shared folders with many files (#187);
+Fixed the background process on Mac steadily using more memory (#145);
+Fixed Oink not starting when local files are damaged or its diagnostics folder is blocked (#76, #126);
+Many background tasks now use less power and memory, and several crashes were fixed;
 
-Compatibility: 0.3.7 can connect to 0.3.0 and later.
+Compatibility: 0.3.8 can connect to 0.3.0 and later. New features such as crossing resistance need 0.3.8 on the devices involved.
+
+Known limitations
+
+The Windows installer is not code-signed, so PCs with Smart App Control turned on may block it (#67);
+Files on network shares and mapped network drives cannot be dragged or copied directly to other devices yet. Copy them to the computer first;
 
 ## Downloads
 
 - **Mac (Apple silicon):** the `.dmg` file — macOS 14.2 or later.
 - **Mac (Intel):** the `.dmg` file marked `x64` — macOS 14.2 or later.
-- **Windows:** the `.msi` file — x64, Windows 10 version 1809 (build 17763) or later, or Windows 11. Windows 10 versions before 22H2 are untested.
+- **Windows:** the `.msi` file — x64, Windows 10 version 1809 (build 17763) or later, or Windows 11. Windows 10 versions before 22H2 are not fully tested.
+- **Windows cleanup tool:** `OinkCleanup.exe` — use it only when Oink cannot be installed or uninstalled normally.

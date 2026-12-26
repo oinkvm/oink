@@ -1,20 +1,24 @@
 //! Shared rigid computer placements. Native screen geometry is owned by its OS;
 //! canvas rectangles are expanded views and are never independently persisted.
-use oink_display::layout::{Layout, LayoutSettings, ScreenId, ScreenPlacement, SizeSource};
+use oink_display::layout::{
+    CrossingResistance, Layout, LayoutSettings, NativeRefresh, ScreenId, ScreenPlacement, SizeSource,
+};
 use oink_foundation::{DeviceId, Point, Rect};
 use oink_protocol::v1::{
     self, ErrorCode, RawMap, RawValue, dto,
     schema::{WireDto, WireValue},
 };
 pub fn validate(layout: &dto::LayoutValue) -> v1::Result<()> {
-    // Screen key 11 is an in-process projection of register key 7. Strip it
-    // before applying the frozen executable-geometry validator; it is never
+    // Layout key 5, device keys 5 and 6 and screen key 11 are in-process projections of
+    // register key 7. Strip them before applying the frozen executable-geometry validator; it is never
     // retained in the baseline value sent to an old peer.
     let mut raw = layout.raw().clone();
+    raw.remove(&5);
     if let Some(RawValue::Array(groups)) = raw.get_mut(&1) {
         for group in groups {
             if let RawValue::Map(group) = group {
                 group.remove(&5);
+                group.remove(&6);
                 if let Some(RawValue::Array(screens)) = group.get_mut(&4) {
                     for screen in screens {
                         if let RawValue::Map(screen) = screen {
@@ -37,10 +41,28 @@ fn native_device(device: &dto::DeviceId) -> v1::Result<DeviceId> {
             .map_err(|_| ErrorCode::UnsupportedValue)?,
     ))
 }
+/// A level from a later release reads as off.
+pub(crate) fn crossing_resistance(number: u32) -> CrossingResistance {
+    match number {
+        1 => CrossingResistance::Medium,
+        2 => CrossingResistance::High,
+        _ => CrossingResistance::Off,
+    }
+}
+/// The wire number; `None` for off, which is not written.
+pub(crate) fn crossing_resistance_number(level: CrossingResistance) -> Option<u32> {
+    match level {
+        CrossingResistance::Off => None,
+        CrossingResistance::Medium => Some(1),
+        CrossingResistance::High => Some(2),
+    }
+}
 pub fn from_wire(value: &dto::LayoutValue) -> v1::Result<Layout> {
     validate(value)?;
     let mut screens = Vec::new();
+    let mut corner_blocks = Vec::new();
     for group in value.devices()?.0 {
+        corner_blocks.push((native_device(&group.device()?)?, group.corner_block()?));
         let k = group.scale()?;
         let origin = group.origin()?;
         for screen in group.screens()?.0 {
@@ -73,8 +95,9 @@ pub fn from_wire(value: &dto::LayoutValue) -> v1::Result<Layout> {
         }
     }
     let st = value.topology()?;
-    Ok(Layout {
+    let mut layout = Layout {
         screens,
+        corner_blocks: Vec::new(),
         settings: LayoutSettings {
             gap_travel: st.gap_travel()?,
             overlap_tolerance: st.overlap_tolerance()?,
@@ -82,8 +105,13 @@ pub fn from_wire(value: &dto::LayoutValue) -> v1::Result<Layout> {
             portal_snap: st.portal_snap()?,
             walls: st.walls()?,
             endpoint_reach: st.endpoint_reach()?,
+            crossing_resistance: crossing_resistance(value.crossing_resistance()?),
         },
-    })
+    };
+    for (device, percent) in corner_blocks {
+        layout.set_corner_block(device, u8::try_from(percent).unwrap_or(u8::MAX));
+    }
+    Ok(layout)
 }
 pub fn from_register(register: &dto::Register) -> v1::Result<Layout> {
     from_wire(&v1::layout::register_value(register)?)
@@ -193,30 +221,36 @@ pub fn to_wire(layout: &Layout, source: dto::LayoutSource) -> v1::Result<dto::La
                     .write(),
             );
         }
+        let percent = layout.corner_block(device);
+        if percent > 0 {
+            fields.insert(6, u32::from(percent).write());
+        }
         groups.push(RawValue::Map(fields));
     }
     let s = &layout.settings;
-    let value = dto::LayoutValue::from_raw(
-        [
-            (1, RawValue::Array(groups)),
-            (2, source.write()),
-            (
-                4,
-                RawValue::Map(
-                    [
-                        (6, s.gap_travel.write()),
-                        (7, s.overlap_tolerance.write()),
-                        (8, s.minimum_portal.write()),
-                        (9, s.portal_snap.write()),
-                        (10, s.walls.write()),
-                        (12, s.endpoint_reach.write()),
-                    ]
-                    .into(),
-                ),
+    let mut fields: RawMap = [
+        (1, RawValue::Array(groups)),
+        (2, source.write()),
+        (
+            4,
+            RawValue::Map(
+                [
+                    (6, s.gap_travel.write()),
+                    (7, s.overlap_tolerance.write()),
+                    (8, s.minimum_portal.write()),
+                    (9, s.portal_snap.write()),
+                    (10, s.walls.write()),
+                    (12, s.endpoint_reach.write()),
+                ]
+                .into(),
             ),
-        ]
-        .into(),
-    )?;
+        ),
+    ]
+    .into();
+    if let Some(level) = crossing_resistance_number(s.crossing_resistance) {
+        fields.insert(5, level.write());
+    }
+    let value = dto::LayoutValue::from_raw(fields)?;
     validate(&value)?;
     Ok(value)
 }
@@ -308,6 +342,22 @@ pub(crate) fn same_screen(a: &dto::ScreenId, b: &dto::ScreenId) -> v1::Result<bo
     Ok(a.device()?.ordering_key()? == b.device()?.ordering_key()? && a.display()? == b.display()?)
 }
 
+/// Check the same stored values used by observe_frame, without rounding a
+/// transform reconstructed from a scaled or temporarily empty desktop.
+#[cfg(windows)]
+pub(super) fn frame_matches_placement(
+    value: &dto::LayoutValue,
+    frame: &super::detached::NativeFrame,
+) -> v1::Result<bool> {
+    for group in value.devices()?.0 {
+        if native_device(&group.device()?)? == frame.device {
+            let origin = group.origin()?;
+            return Ok(Point::new(origin.x()?, origin.y()?) == frame.expected_origin && group.scale()? == frame.scale);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Clone, Debug)]
 pub struct DisplaySync {
     pub layout: dto::LayoutValue,
@@ -351,36 +401,29 @@ pub fn sync_local_displays(
     // obstacles. Native observation must not normalize their stale placements.
     expanded.screens.retain(|s| members.contains(&s.id.device));
     let before = expanded.clone();
-    let mut imported_transform = expanded.device_transform(device);
-    expanded.sync_device(device, displays);
-    if let Some(i) = index
-        && old_screens.is_empty()
-        && !displays.is_empty()
-    {
-        // Empty groups retain a transform but have no prior active geometry or
-        // attachments. Import the screens, restore that saved transform, then
-        // repair newly occupied space without inventing a placeholder contact.
-        let origin = groups[i].origin()?;
-        let manual = memory.screens.iter().any(|saved| {
-            saved
-                .placement
-                .id()
-                .and_then(|id| id.device())
-                .and_then(|id| native_device(&id))
-                == Ok(device)
-                && saved.placement.size_source() == Ok(dto::SizeSource::Manual)
-        });
-        let origin = Point::new(origin.x()?, origin.y()?);
+    let mut history = NativeRefresh::default();
+    if let Some(i) = index {
+        let stored = groups[i].origin()?;
+        let origin = Point::new(stored.x()?, stored.y()?);
         let scale = groups[i].scale()?;
-        expanded.place_device(device, origin, scale, manual);
-        imported_transform = Some((origin, scale));
-        let added = expanded
-            .screens
-            .iter()
-            .filter(|s| s.id.device == device)
-            .map(|s| s.id.clone())
-            .collect::<Vec<_>>();
-        expanded.repair_new_screens(device, &added);
+        history.placement = Some((origin, scale));
+        history.device_hidden = groups[i].hidden()?;
+        for saved in &memory.screens {
+            let id = saved.placement.id()?;
+            if native_device(&id.device()?)? == device {
+                history.returning.insert(id.display()?.0, saved.placement.hidden()?);
+                if old_screens.is_empty() && saved.placement.size_source()? == dto::SizeSource::Manual {
+                    history.manual = true;
+                }
+            }
+        }
+        history.restored_origin = memory.observe_frame(device, origin, scale, &before, displays);
+    } else {
+        memory.frame = None;
+    }
+    let origin = expanded.sync_device_with_history(device, displays, &history);
+    if let Some(frame) = &mut memory.frame {
+        frame.expected_origin = origin;
     }
     // Carry colliding peers' translations into the register, retaining every
     // untouched field and exact stored origin (including nonmember extensions).
@@ -421,22 +464,8 @@ pub fn sync_local_displays(
     };
     let mut raw = group.raw().clone();
     if let Some(i) = index {
-        // Recover only the actual repair translation, using the same expansion
-        // formula as sync_device. Re-inferring a stored origin from rectangles
-        // with negative native offsets can otherwise drift by an ulp on every
-        // observation. An unchanged import must retain the exact stored anchor.
-        let stored = groups[i].origin()?;
-        let mut origin = stored.write();
-        if let Some((baseline, scale)) = imported_transform
-            && let Some(screen) = expanded.screens.iter().find(|s| s.id.device == device)
-        {
-            let dx = screen.rect.x - (baseline.x + screen.local.x * scale);
-            let dy = screen.rect.y - (baseline.y + screen.local.y * scale);
-            if dx != 0.0 || dy != 0.0 {
-                origin = point(Point::new(stored.x()? + dx, stored.y()? + dy));
-            }
-        }
-        raw.insert(2, origin);
+        // Never re-infer the persisted transform from expanded rectangles.
+        raw.insert(2, point(origin));
         raw.insert(3, groups[i].scale()?.write());
         if groups[i].raw().contains_key(&5) {
             raw.insert(5, groups[i].hidden()?.write());
@@ -516,7 +545,7 @@ pub fn patch(current: &mut RawMap, before: &dto::LayoutValue, after: &dto::Layou
         if let Some(next) = next {
             let mut raw = group.raw().clone();
             if let Some(prior) = prior {
-                fields(&mut raw, prior.raw(), next.raw(), &[2, 3, 5]);
+                fields(&mut raw, prior.raw(), next.raw(), &[2, 3, 5, 6]);
             }
             let old_screens = group.screens()?.0;
             let screens = next
@@ -556,7 +585,7 @@ pub fn patch(current: &mut RawMap, before: &dto::LayoutValue, after: &dto::Layou
     }
     let mut raw = current.clone();
     raw.insert(1, RawValue::Array(groups));
-    fields(&mut raw, before.raw(), after.raw(), &[2, 4]);
+    fields(&mut raw, before.raw(), after.raw(), &[2, 4, 5]);
     validate(&dto::LayoutValue::from_raw(raw.clone())?)?;
     *current = raw;
     Ok(())
@@ -870,10 +899,361 @@ mod tests {
         let occupied = dto::LayoutValue::from_raw(raw).unwrap();
         let restored = sync_local_displays(&occupied, a, &[a, b], &[info], &removed.detached, 2).unwrap();
         let expanded = from_wire(&restored.layout).unwrap();
-        assert_eq!(expanded.device_transform(a).unwrap().0, Point::default());
-        assert_eq!(expanded.device_transform(b).unwrap().0, Point::new(0.0, -600.0));
+        assert_eq!(expanded.device_transform(b).unwrap().0, Point::default());
+        assert_eq!(expanded.device_transform(a).unwrap().0, Point::new(0.0, -600.0));
         assert!(expanded.overlaps().is_empty());
     }
+    #[test]
+    fn hidden_fallback_loses_its_vertical_offset_on_wake_without_moving_the_primary() {
+        use super::super::detached;
+        let owner = DeviceId([1; 32]);
+        let peer = DeviceId([2; 32]);
+        let members = [owner, peer];
+        let mut main = display("a", 0., 0.);
+        main.bounds = Rect::new(0., 0., 3840., 2160.);
+        main.pixel_width = 3840;
+        main.pixel_height = 2160;
+        let mut second = main.clone();
+        second.key = "b".into();
+        second.is_primary = false;
+        second.bounds.x = 3840.;
+        second.bounds.y = -836.;
+        let mut fallback = second.clone();
+        fallback.is_primary = true;
+        fallback.bounds.x = 0.;
+        fallback.bounds.y = 0.;
+        let mut returned = second.clone();
+        returned.bounds.y = 0.;
+        let scale = 0.00020593956286688836;
+        let origin = Point::new(0.43056394745646875, 0.);
+        let mut layout = Layout::auto(&[(owner, vec![main.clone(), second.clone()]), (peer, vec![main.clone()])]);
+        layout.place_device(owner, origin, scale, true);
+        layout.place_device(peer, Point::new(0.014577259475218707, 0.44482945579247885), scale, true);
+        let hidden = layout.screens.iter_mut().find(|s| s.id.display == "b").unwrap();
+        hidden.screen_visibility_known = true;
+        hidden.screen_hidden = true;
+        let original = to_wire(&layout, dto::LayoutSource::Manual).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(detached::DETACHED_FILE);
+        let mut current = original.clone();
+        let mut memory = detached::DetachedScreens::default();
+        for round in 0..12 {
+            // Disabled targets still occur in the layout catalog. The first
+            // observation can skip the instant with no active paths entirely.
+            let mut steps = Vec::new();
+            if round % 2 != 0 {
+                steps.push(vec![]);
+            }
+            steps.push(vec![fallback.clone()]);
+            steps.push(vec![returned.clone(), main.clone()]);
+            steps.push(vec![main.clone(), second.clone()]);
+            for displays in steps {
+                let next = sync_local_displays(&current, owner, &members, &displays, &memory, round).unwrap();
+                current = next.layout;
+                memory = next.detached;
+                let ids = current
+                    .screens()
+                    .unwrap()
+                    .0
+                    .into_iter()
+                    .map(|s| s.id().unwrap())
+                    .collect::<Vec<_>>();
+                memory.applied(&ids);
+                detached::save(&path, &memory).unwrap();
+                memory = detached::load(&path).unwrap();
+                let observed = from_wire(&current).unwrap();
+                assert_eq!(current.devices().unwrap().0[1], original.devices().unwrap().0[1]);
+                if !displays.is_empty() {
+                    let secondary = observed.screens.iter().find(|s| s.id.display == "b").unwrap();
+                    assert!(secondary.screen_hidden);
+                    assert_eq!(secondary.local, displays.iter().find(|d| d.key == "b").unwrap().bounds);
+                }
+                if displays.len() == 2 {
+                    assert_eq!(
+                        current.devices().unwrap().0[0].origin().unwrap(),
+                        original.devices().unwrap().0[0].origin().unwrap()
+                    );
+                }
+                assert!(
+                    !sync_local_displays(&current, owner, &members, &displays, &memory, round)
+                        .unwrap()
+                        .changed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn primary_sleep_wake_replays_issue_195_without_drift_or_peer_motion() {
+        use super::super::detached;
+        let a = DeviceId([1; 32]);
+        let right = DeviceId([2; 32]);
+        let below = DeviceId([3; 32]);
+        let left = DeviceId([4; 32]);
+        let above = DeviceId([5; 32]);
+        let members = [a, right, below, left, above];
+        let mut main = display("a", 0., 0.);
+        main.bounds = Rect::new(0., 0., 1920., 1080.);
+        main.pixel_width = 1920;
+        main.pixel_height = 1080;
+        let mut portrait = display("portrait", -1080., -392.);
+        portrait.bounds = Rect::new(-1080., -392., 1080., 1920.);
+        portrait.pixel_width = 1080;
+        portrait.pixel_height = 1920;
+        portrait.rotation_deg = 90;
+        let mut laptop = main.clone();
+        laptop.bounds = Rect::new(0., 0., 1710., 1112.);
+        laptop.pixel_width = 3420;
+        laptop.pixel_height = 2224;
+        let pair = [main.clone(), portrait.clone()];
+        let mut single = portrait;
+        single.is_primary = true;
+        single.bounds.x = 0.;
+        single.bounds.y = 0.;
+        let mut layout = Layout::auto(&[
+            (a, pair.to_vec()),
+            (right, vec![main.clone()]),
+            (below, vec![laptop]),
+            (left, vec![main.clone()]),
+            (above, vec![main.clone()]),
+        ]);
+        let scale = 0.0004532616618075801;
+        let anchor = Point::new(-0.4895225947521865, 0.030723670860389574);
+        layout.place_device(right, Point::new(0.38073979591836726, anchor.y), scale, true);
+        layout.place_device(
+            below,
+            Point::new(anchor.x, 0.5202462656125761),
+            0.00027143023562147325,
+            true,
+        );
+        layout.place_device(left, Point::new(anchor.x - 3000. * scale, anchor.y), scale, true);
+        layout.place_device(above, Point::new(anchor.x, anchor.y - 1080. * scale), scale, true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(detached::DETACHED_FILE);
+        // The second anchor loses bits if reconstructed by the inverse translation.
+        for start in [anchor, Point::new(0.1, 0.2)] {
+            if start != anchor {
+                for peer in layout.screens.iter_mut().filter(|s| s.id.device != a) {
+                    peer.translate(start.x - anchor.x, start.y - anchor.y);
+                }
+            }
+            layout.place_device(a, start, scale, true);
+            let original = to_wire(&layout, dto::LayoutSource::Manual).unwrap();
+            let initial = from_wire(&original).unwrap();
+            assert!(initial.overlaps().is_empty());
+            let mut current = original.clone();
+            let mut memory = detached::DetachedScreens::default();
+            for round in 0..32 {
+                let asleep = match round % 4 {
+                    0 | 3 => std::slice::from_ref(&single),
+                    1 => std::slice::from_ref(&main),
+                    _ => &[],
+                };
+                let mut sequence = vec![asleep];
+                if round % 4 == 3 {
+                    sequence.push(&[]);
+                    sequence.push(std::slice::from_ref(&single));
+                }
+                sequence.push(&pair);
+                for displays in sequence {
+                    let result = sync_local_displays(&current, a, &members, displays, &memory, round).unwrap();
+                    let observed = from_wire(&result.layout).unwrap();
+                    assert!(observed.overlaps().is_empty());
+                    assert_eq!(observed.screens.len(), 4 + displays.len());
+                    for s in &observed.screens {
+                        assert_eq!(s.rect, initial.screen(&s.id).unwrap().rect);
+                        assert_eq!(s.size_source, SizeSource::Manual);
+                    }
+                    let groups = result.layout.devices().unwrap().0;
+                    let baseline = original.devices().unwrap().0;
+                    assert_eq!(&groups[1..], &baseline[1..]);
+                    assert_eq!(groups[0].scale().unwrap(), baseline[0].scale().unwrap());
+                    if displays.len() == 2 {
+                        assert_eq!(groups[0].origin().unwrap(), baseline[0].origin().unwrap());
+                        assert_eq!(observed.device_transform(a), initial.device_transform(a));
+                    }
+                    assert_eq!(result.layout.source().unwrap(), dto::LayoutSource::Default);
+                    current = result.layout;
+                    memory = result.detached;
+                    let ids = current
+                        .screens()
+                        .unwrap()
+                        .0
+                        .into_iter()
+                        .map(|s| s.id().unwrap())
+                        .collect::<Vec<_>>();
+                    memory.applied(&ids);
+                    if round < 4 {
+                        detached::save(&path, &memory).unwrap();
+                        memory = detached::load(&path).unwrap();
+                    }
+                    let repeated = sync_local_displays(&current, a, &members, displays, &memory, round).unwrap();
+                    assert!(!repeated.changed);
+                }
+                assert!(memory.screens.is_empty());
+                assert!(memory.frame.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn partial_desktop_rearrangement_cannot_identify_the_windows_actor() {
+        use oink_display::arrangement::{NativeConfiguration, NativeDisplay};
+        let id = DeviceId([11; 32]);
+        let mut screens = [display("a", 0., 0.), display("b", 1000., 0.), display("c", 2000., 0.)];
+        let original = Layout::auto(&[(id, screens.to_vec())]);
+        let value = to_wire(&original, dto::LayoutSource::Manual).unwrap();
+        let partial = sync_local_displays(&value, id, &[id], &screens[..2], &Default::default(), 1).unwrap();
+        // Settings and a driver reset can produce identical observations.
+        screens[1].bounds.y = 100.;
+        let moved = sync_local_displays(&partial.layout, id, &[id], &screens[..2], &partial.detached, 2).unwrap();
+        let live = from_wire(&moved.layout).unwrap();
+        assert_eq!(live.screens.iter().find(|s| s.id.display == "b").unwrap().local.y, 100.);
+        let current = NativeConfiguration {
+            displays: screens
+                .into_iter()
+                .map(|d| NativeDisplay {
+                    key: d.key,
+                    bounds: d.bounds,
+                    primary: d.is_primary,
+                    mode: "mode".into(),
+                    mirror_of: None,
+                })
+                .collect(),
+        };
+        let plan = moved.detached.frame.unwrap().wake_origins(&current).unwrap();
+        assert_eq!(plan.iter().find(|o| o.key == "b").unwrap().origin.y, 0.);
+    }
+
+    #[test]
+    fn temporary_desktop_keeps_the_original_frame_until_a_new_arrangement_or_restart() {
+        use super::super::detached;
+        let (id, value) = fixture();
+        let single = [display("a", 0., 0.)];
+        let mut low = [display("a", 0., 0.), display("b", -500., 0.)];
+        low[1].bounds = Rect::new(-500., 0., 500., 300.);
+        let sleep = sync_local_displays(&value, id, &[id], &single, &Default::default(), 1).unwrap();
+        let temp = sync_local_displays(&sleep.layout, id, &[id], &low, &sleep.detached, 2).unwrap();
+        assert!(temp.detached.frame.is_some());
+        let repeat = sync_local_displays(&temp.layout, id, &[id], &low, &temp.detached, 3).unwrap();
+        assert!(repeat.detached.frame.is_some());
+        let mut rotated = low.clone();
+        rotated[1].rotation_deg = 90;
+        rotated[1].bounds = Rect::new(-300., 0., 300., 500.);
+        let next = sync_local_displays(&temp.layout, id, &[id], &rotated, &temp.detached, 4).unwrap();
+        assert!(next.detached.frame.is_some());
+        let empty = sync_local_displays(&next.layout, id, &[id], &[], &next.detached, 5).unwrap();
+        let back = sync_local_displays(&empty.layout, id, &[id], &low, &empty.detached, 6).unwrap();
+        let original = [display("a", 0., 0.), display("b", -1000., 100.)];
+        let done = sync_local_displays(&back.layout, id, &[id], &original, &back.detached, 7).unwrap();
+        assert!(done.detached.frame.is_none());
+        assert_eq!(
+            from_wire(&done.layout).unwrap().device_transform(id),
+            from_wire(&value).unwrap().device_transform(id)
+        );
+        let mut moved = low.clone();
+        moved[1].bounds.y = 40.;
+        let mut replaced = low.clone();
+        replaced[1].key = "other".into();
+        for changed in [moved, replaced] {
+            let edit = sync_local_displays(&temp.layout, id, &[id], &changed, &temp.detached, 5).unwrap();
+            assert!(edit.detached.frame.is_none());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(detached::DETACHED_FILE);
+        detached::save(&path, &sleep.detached).unwrap();
+        assert!(detached::load_at_startup(&path).unwrap().frame.is_some());
+        detached::save(&path, &temp.detached).unwrap();
+        assert!(detached::load_at_startup(&path).unwrap().frame.is_none());
+    }
+
+    #[test]
+    fn staged_wake_retains_exact_anchor_until_the_original_primary_returns() {
+        let (device, wire) = fixture();
+        let mut initial = from_wire(&wire).unwrap();
+        initial.place_device(device, Point::new(0.1, 0.2), 0.001, true);
+        let initial = to_wire(&initial, dto::LayoutSource::Manual).unwrap();
+        let mut single = display("b", 0., 0.);
+        single.is_primary = true;
+        let mut waking = display("a", 1000., -100.);
+        waking.is_primary = false;
+        let mut current = initial.clone();
+        let mut memory = super::super::detached::DetachedScreens::default();
+        for screens in [
+            vec![single.clone(), waking.clone()],
+            vec![single.clone()],
+            vec![single, waking],
+            vec![display("a", 0., 0.), display("b", -1000., 100.)],
+        ] {
+            let result = sync_local_displays(&current, device, &[device], &screens, &memory, 1).unwrap();
+            current = result.layout;
+            memory = result.detached;
+        }
+        assert_eq!(
+            current.devices().unwrap().0[0].origin().unwrap(),
+            initial.devices().unwrap().0[0].origin().unwrap()
+        );
+        assert!(memory.frame.is_none());
+    }
+
+    #[test]
+    fn waking_screen_respects_manual_drag_and_scale_while_asleep() {
+        let (device, value) = fixture();
+        let mut single = display("b", 0., 0.);
+        single.is_primary = true;
+        let sleep = sync_local_displays(&value, device, &[device], &[single], &Default::default(), 1).unwrap();
+        let mut moved = from_wire(&sleep.layout).unwrap();
+        moved.place_device(device, Point::new(3., 4.), 0.002, true);
+        let manual = to_wire(&moved, dto::LayoutSource::Manual).unwrap();
+        let restored = sync_local_displays(
+            &manual,
+            device,
+            &[device],
+            &[display("a", 0., 0.), display("b", -1000., 100.)],
+            &sleep.detached,
+            2,
+        )
+        .unwrap();
+        let actual = from_wire(&restored.layout).unwrap();
+        assert_eq!(
+            actual.screen(&ScreenId::new(device, "b")).unwrap().rect,
+            moved.screens[0].rect
+        );
+        assert_eq!(
+            actual.screen(&ScreenId::new(device, "a")).unwrap().rect,
+            Rect::new(5., 3.8, 2., 1.2)
+        );
+    }
+
+    #[test]
+    fn wake_repairs_only_the_returning_owner_and_skips_hidden_screens() {
+        let a = DeviceId([1; 32]);
+        let b = DeviceId([2; 32]);
+        let main = display("a", 0., 0.);
+        let pair = [main.clone(), display("b", 1000., 0.)];
+        for hidden in [false, true] {
+            let mut layout = Layout::auto(&[(a, pair.to_vec()), (b, vec![main.clone()])]);
+            layout.place_device(a, Point::default(), 0.001, true);
+            layout.place_device(b, Point::new(2., 0.), 0.001, true);
+            let sibling = layout.screen_mut(&ScreenId::new(a, "b")).unwrap();
+            sibling.screen_visibility_known = true;
+            sibling.screen_hidden = hidden;
+            let original = to_wire(&layout, dto::LayoutSource::Manual).unwrap();
+            let sleep = sync_local_displays(&original, a, &[a, b], &pair[..1], &Default::default(), 1).unwrap();
+            let mut moved = from_wire(&sleep.layout).unwrap();
+            moved.place_device(b, Point::new(1., 0.), 0.001, true);
+            let edit = to_wire(&moved, dto::LayoutSource::Manual).unwrap();
+            let restored = sync_local_displays(&edit, a, &[a, b], &pair, &sleep.detached, 2).unwrap();
+            let actual = from_wire(&restored.layout).unwrap();
+            assert!(actual.overlaps().is_empty());
+            assert_eq!(actual.device_transform(b), moved.device_transform(b));
+            assert_eq!(actual.device_transform(a) == moved.device_transform(a), hidden);
+            let sibling = actual.screen(&ScreenId::new(a, "b")).unwrap();
+            assert!(sibling.screen_visibility_known);
+            assert_eq!(sibling.screen_hidden, hidden);
+        }
+    }
+
     #[test]
     fn primary_origin_rebase_preserves_persisted_canvas_anchor() {
         let (device, value) = fixture();

@@ -188,4 +188,7 @@ message_registry! {
     0x1303 => ControlUnlockQuery(ControlUnlockQuery), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.auto-unlock/1"], Suspend;
     0x1304 => ControlUnlockReply(ControlUnlockReply), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.auto-unlock/1"], Suspend;
     0x1305 => ControlSyncUnlock(ControlSyncUnlock), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.auto-unlock/1", "oink.auto-unlock.sync/1"], Suspend;
+    0x1306 => ControlLockFence(ControlLockFence), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.sync-lock/1"], Suspend;
+    0x1307 => ControlLockAck(ControlLockAck), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.sync-lock/1"], Suspend;
+    0x1308 => ControlSyncLock(ControlSyncLock), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.sync-lock/1"], Suspend;
 }

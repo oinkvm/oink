@@ -47,6 +47,7 @@ pub enum InputCommand {
     /// Local owner pause: detach capture and injection; keep only the native resume hotkey.
     Paused(bool),
     ApplyOwnerPreferences {
+        explicit_game_selection: bool,
         expected_emergency_sequence: u64,
         routing: RoutingSettings,
         input_transform: oink_foundation::input_transform::InputTransform,
@@ -88,6 +89,9 @@ pub enum InputCommand {
         admission: LocalUnlockAdmission,
         job: crate::auto_unlock::typing::Job,
     },
+    SyncLockBroadcast {
+        at: std::time::Instant,
+    },
     /// Sync unlock initiator: this device's user just unlocked it.
     SyncUnlockBroadcast {
         epoch: u64,
@@ -111,6 +115,7 @@ pub enum InputCommand {
     LocalDisplayFailure,
     PeerFacts {
         boot: oink_foundation::session::Boot,
+        paused: bool,
         os: Os,
         displays: Vec<oink_foundation::display::DisplayInfo>,
         transform: Option<oink_foundation::input_transform::InputTransform>,
@@ -290,8 +295,6 @@ pub struct PeerInput {
 pub struct InputStatus {
     /// Source contact observed/healthy/mode/path; unknown until first owner publication.
     pub contact_diagnostics: Option<[u64; 4]>,
-    pub update_held_input: bool,
-    pub update_remote_control: bool,
     pub update_locked: bool,
     pub update_suspended: bool,
     pub focus: Option<DeviceId>,
@@ -309,6 +312,8 @@ pub struct InputStatus {
     pub mouse_mode: oink_foundation::input::InputMode,
     pub keyboard_mode: oink_foundation::input::InputMode,
     pub screen_local_input: bool,
+    /// Local effective mode, independent of the current holder in game_status.
+    pub owner_game_mode: Option<GameMode>,
     pub game_status: Option<oink_routing::GameModeStatus>,
     pub pointer_focus: bool,
     /// Any drag phase, including probing and release/handoff. File Provider may start
@@ -343,11 +348,19 @@ pub struct Environment {
     pub secure_input: bool,
     pub displays_asleep: bool,
     pub system_sleeping: bool,
+    /// Last completed system cycle. Snapshots may coalesce both edges.
+    pub system_wake: u64,
+    /// Local physical typing is never an outbound source at sign-in.
+    pub login_desktop: bool,
+    /// A real desktop may still be locked before its first observer sample.
+    pub require_unlocked_session: bool,
 }
 
 /// Everything the thread reads. All produced on ordinary threads, replaced whole.
 #[derive(Clone, Debug)]
 pub struct InputSnapshots {
+    #[cfg(target_os = "macos")]
+    pub priority: Arc<oink_network::link::NetworkPriority>,
     pub mode_switch_in_callback: bool,
     pub capture_reports_key_repeat: bool,
     /// Saved source policy installed before capture starts. Later owner edits

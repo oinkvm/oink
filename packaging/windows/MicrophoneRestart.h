@@ -4,8 +4,8 @@
 #include <cwchar>
 #include <string>
 
-// Turns the volatile microphone restart marker into Windows Installer's own
-// restart prompt at the end of an interactive full uninstall.
+// Hands driver and payload restart requirements from full-uninstall commit
+// actions to Windows Installer after InstallFinalize.
 namespace microphone_restart {
 // Written by Microphone.ps1 (RecordOperation) only while a driver change owes
 // a restart; Windows discards it at boot.
@@ -37,15 +37,18 @@ inline LONG exists(HKEY root, const wchar_t* path, bool& present) {
     return result == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : result;
 }
 
-// Commit-time, before user data cleanup: keep an owed restart for the check.
-inline LONG carry(HKEY root, const wchar_t* marker, const wchar_t* signal, bool& owed) {
-    const LONG read = exists(root, marker, owed);
-    if (read != ERROR_SUCCESS || !owed) return read;
+// Commit-time: keep an owed restart for the check.
+inline LONG mark(HKEY root, const wchar_t* signal) {
     HKEY key = nullptr;
     const LONG created = RegCreateKeyExW(root, signal, 0, nullptr, REG_OPTION_VOLATILE,
                                          KEY_WRITE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
     if (created == ERROR_SUCCESS) RegCloseKey(key);
     return created;
+}
+
+inline LONG carry(HKEY root, const wchar_t* marker, const wchar_t* signal, bool& owed) {
+    const LONG read = exists(root, marker, owed);
+    return read != ERROR_SUCCESS || !owed ? read : mark(root, signal);
 }
 
 // Post-commit: read the carried signal and remove it. Removal is best effort;

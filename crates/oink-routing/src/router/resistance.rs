@@ -1,6 +1,7 @@
 //! Edge selection and gesture lifetime; sampling/rules live in crate::damping.
 use super::*;
 use crate::damping::{DampingMeter, DampingProfile, nonnegative};
+use oink_display::layout::CrossingResistance;
 use oink_foundation::input::{EdgeResistanceRegion, ScreenCorner, ScreenEdge};
 
 #[derive(Clone, Debug)]
@@ -10,8 +11,35 @@ pub(super) struct Resistance {
     origin: DeviceId,
     normal: (f64, f64),
     rule: Option<usize>,
+    /// The group's level as it applies to this push; Off for a manual or platform-only rule.
+    level: CrossingResistance,
     profile: DampingProfile,
     meter: DampingMeter,
+}
+
+/// Longest pause between leaving an edge and hitting it again that still counts as a double
+/// hit. 500 ms is the default double-click time of both macOS and Windows.
+const SECOND_HIT_US: Micros = 500_000;
+
+/// How far the pointer must back away, in screen diagonals (20 pt on a 16-inch laptop),
+/// before touching the edge again is another hit. Pressing on, jitter and the drift of a hand
+/// sliding along the edge stay within it.
+const HIT_RETREAT: f64 = 0.01;
+
+/// A refused push against a resisted edge, whatever makes it resist. Unlike Resistance it
+/// outlives backing away from the edge. The geometry is resolved once, when the edge is hit,
+/// so following the pointer needs no layout lookup.
+#[derive(Clone, Debug)]
+pub(super) struct EdgeHit {
+    screen: ScreenId,
+    origin: DeviceId,
+    normal: (f64, f64),
+    bounds: Rect,
+    /// HIT_RETREAT in native units of the normal's axis.
+    retreat: f64,
+    /// The last outward push of this hit.
+    last: Micros,
+    backed_away: bool,
 }
 
 impl Router {
@@ -19,16 +47,36 @@ impl Router {
     pub fn set_edge_resistance_regions(&mut self, regions: Vec<EdgeResistanceRegion>) {
         if self.edge_regions != regions {
             self.edge_regions = regions;
-            self.resistance = None;
+            self.forget_edge_pressure();
+        }
+    }
+
+    /// Forget the current push and an earlier hit: the state they were made in is gone.
+    pub(super) fn forget_edge_pressure(&mut self) {
+        self.resistance = None;
+        self.edge_hit = None;
+    }
+
+    /// The group's level for a plain pointer leaving this device. Drags keep their own rules
+    /// even where buttons may cross (ButtonHandoff::Allow).
+    fn crossing_level(&self) -> CrossingResistance {
+        if self.pointer_buttons_held() {
+            CrossingResistance::Off
+        } else {
+            self.layout.crossing_resistance()
         }
     }
 
     /// Select WHERE independently from WHAT; first matching manual segment wins on every OS.
+    /// Everything that resists by itself (Dock, hot corner, protected destination) uses the
+    /// platform profile at Medium, and a level uses the same profile at its own distance. So
+    /// one meter at the level's distance is the strongest of them, never their sum.
     fn damping_rule(
         &self,
         p: &ScreenPos,
         n: (f64, f64),
         target: Option<&ScreenId>,
+        level: CrossingResistance,
     ) -> Option<(Option<usize>, DampingProfile)> {
         if !self.cfg.settings.damping.rules.is_empty() {
             let config = &self.cfg.settings.damping;
@@ -51,7 +99,8 @@ impl Router {
                 }
             }
         }
-        (target.is_some_and(|screen| screen != &p.screen && self.protected_entry(screen))
+        (level != CrossingResistance::Off
+            || target.is_some_and(|screen| screen != &p.screen && self.protected_entry(screen))
             || (self.cfg.os == Os::MacOS && self.reserved_edge(p, n)))
         .then(|| (None, self.cfg.settings.edge_damping_profile()))
     }
@@ -116,14 +165,15 @@ impl Router {
     /// Tangential motion does not add energy.
     pub(super) fn retain_resistance(&mut self, p: &ScreenPos, origin: DeviceId, delta: (f64, f64)) {
         if self.pointer_lock_escape_held() {
-            self.resistance = None;
+            self.forget_edge_pressure();
             return;
         }
+        self.follow_edge_hit(p);
         let Some(r) = &self.resistance else { return };
         let n = r.normal;
         let valid = p.screen == r.screen
             && self
-                .damping_rule(p, n, r.target.as_ref())
+                .damping_rule(p, n, r.target.as_ref(), r.level)
                 .is_some_and(|(rule, _)| rule == r.rule)
             && origin == r.origin
             && !self.leave_blocked()
@@ -138,7 +188,10 @@ impl Router {
                             .exit_through_edge(p, (n.0 * 2.0, n.1 * 2.0))
                             .is_some_and(|dst| dst.screen == *target)
                 }
-                None => self.gap_allowed() && self.cfg.os == Os::MacOS && self.reserved_edge(p, n),
+                None => {
+                    self.gap_allowed()
+                        && (r.level != CrossingResistance::Off || self.cfg.os == Os::MacOS && self.reserved_edge(p, n))
+                }
             };
         if !valid {
             self.resistance = None;
@@ -170,6 +223,7 @@ impl Router {
 
     /// Gap travel has no selected destination. Reuse the platform's protected
     /// segments and damping profile; manual rules do not create system edges.
+    /// The group's level covers every other edge: past it lies the open plane between devices.
     pub(super) fn push_gap_resistance(
         &mut self,
         origin: DeviceId,
@@ -178,11 +232,66 @@ impl Router {
         delta: (f64, f64),
         now: Micros,
     ) -> bool {
-        if self.cfg.os != Os::MacOS || !self.exit_normal(at, delta).is_some_and(|n| self.reserved_edge(at, n)) {
+        let level = self.crossing_level();
+        if level == CrossingResistance::Off
+            && (self.cfg.os != Os::MacOS || !self.exit_normal(at, delta).is_some_and(|n| self.reserved_edge(at, n)))
+        {
             self.resistance = None;
             return true;
         }
         self.push_edge_resistance(origin, at, Some(before), None, delta, now)
+    }
+
+    /// A push against this edge is being resisted.
+    pub(super) fn resisting(&self, screen: &ScreenId, normal: (f64, f64)) -> bool {
+        self.resistance
+            .as_ref()
+            .is_some_and(|r| r.normal == normal && r.screen == *screen)
+    }
+
+    /// Notice that the pointer has backed away from the edge it hit.
+    fn follow_edge_hit(&mut self, p: &ScreenPos) {
+        let Some(hit) = &self.edge_hit else { return };
+        if hit.screen != p.screen || self.leave_blocked() {
+            self.edge_hit = None;
+        } else if edge_distance(hit.bounds, p.local, hit.normal) >= hit.retreat {
+            self.edge_hit.as_mut().unwrap().backed_away = true;
+        }
+    }
+
+    /// Record an outward push. true = the second hit on the same edge in quick succession:
+    /// the pointer pushed, backed away, and came back within SECOND_HIT_US.
+    fn hit_edge(
+        &mut self,
+        origin: DeviceId,
+        screen: &ScreenId,
+        normal: (f64, f64),
+        (bounds, k): (Rect, f64),
+        now: Micros,
+    ) -> bool {
+        if let Some(hit) = &mut self.edge_hit
+            && hit.origin == origin
+            && hit.normal == normal
+            && hit.screen == *screen
+        {
+            if hit.backed_away && now.saturating_sub(hit.last) <= SECOND_HIT_US {
+                return true;
+            }
+            // Still the same long push, or too late: this is the first hit again.
+            hit.backed_away = false;
+            hit.last = now;
+            return false;
+        }
+        self.edge_hit = Some(EdgeHit {
+            screen: screen.clone(),
+            origin,
+            normal,
+            bounds,
+            retreat: HIT_RETREAT / k,
+            last: now,
+            backed_away: false,
+        });
+        false
     }
 
     fn push_edge_resistance(
@@ -195,20 +304,24 @@ impl Router {
         now: Micros,
     ) -> bool {
         if self.pointer_lock_escape_held() {
-            self.resistance = None;
+            self.forget_edge_pressure();
             return true;
         }
         let Some(normal) = self.exit_normal(at, delta) else {
             return true;
         };
-        let Some((rule, profile)) = self.damping_rule(at, normal, dst.map(|p| &p.screen)) else {
+        let level = self.crossing_level();
+        let Some((rule, profile)) = self.damping_rule(at, normal, dst.map(|p| &p.screen), level) else {
             self.resistance = None;
             return true;
         };
+        // A manual rule replaces the level on its segment, as it replaces the platform's rule.
+        let level = if rule.is_some() { CrossingResistance::Off } else { level };
         let Some((bounds, k)) = self.resistance_geometry(at, normal) else {
             return true;
         };
-        // An internal system seam cannot activate Dock/menu/hot corners.
+        // An internal system seam cannot activate Dock/menu/hot corners, and the OS
+        // moves between this device's own screens without asking us.
         if !dst.is_some_and(|p| self.protected_entry(&p.screen))
             && self
                 .displays
@@ -219,7 +332,12 @@ impl Router {
         }
         let target = dst.map(|p| p.screen.clone());
         let same = self.resistance.as_ref().is_some_and(|r| {
-            r.screen == at.screen && r.target == target && r.origin == origin && r.normal == normal && r.rule == rule
+            r.screen == at.screen
+                && r.target == target
+                && r.origin == origin
+                && r.normal == normal
+                && r.rule == rule
+                && r.level == level
         });
         if !same {
             self.resistance = Some(Resistance {
@@ -228,6 +346,7 @@ impl Router {
                 origin,
                 normal,
                 rule,
+                level,
                 profile,
                 meter: DampingMeter::new(now),
             });
@@ -240,13 +359,24 @@ impl Router {
         if out == 0.0 {
             return false;
         }
+        if self.hit_edge(origin, &at.screen, normal, (bounds, k), now) {
+            tracing::debug!(?normal, "edge resistance crossed by a second hit");
+            self.forget_edge_pressure();
+            return true;
+        }
         let resistance = self.resistance.as_mut().unwrap();
         let meter = &mut resistance.meter;
-        let crossed = meter.push(out * k, now, resistance.profile);
+        let profile = resistance.profile;
+        let crossed = if level == CrossingResistance::High {
+            meter.push_paced(out * k, now, profile.depth_limit() * level.distance(), profile.pace())
+        } else {
+            meter.push(out * k, now, profile)
+        };
         if crossed {
             tracing::debug!(
                 depth = meter.depth(),
                 energy = meter.energy(),
+                paced = meter.paced(),
                 ?normal,
                 "edge resistance crossed"
             );

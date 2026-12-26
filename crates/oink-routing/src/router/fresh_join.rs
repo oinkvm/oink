@@ -1,5 +1,5 @@
-//! First input after joining chooses between the independent local cursor and
-//! the existing group pointer. Passive gossip must never make that choice.
+//! A new source follows the group keyboard target immediately. Only explicit
+//! pointer use ends its independent native cursor.
 use super::*;
 
 impl Router {
@@ -10,9 +10,16 @@ impl Router {
 
     /// Explicit group membership replacement (not transport reconnection).
     pub fn begin_group_join(&mut self) {
+        self.local_click_cancel();
+        self.local_click = Default::default();
+        self.pending_focus_entry = None;
+        self.cancel_system_clip_motion();
+        self.forget_edge_pressure();
+        self.gap_cancel();
         self.dnd_abort("joining a device group");
         self.island();
         getrandom::fill(&mut self.session).expect("routing session entropy");
+        self.last_pointer_source = None;
         self.focus_joined = false;
         self.fresh_join = true;
         self.focus_scope = None;
@@ -27,46 +34,47 @@ impl Router {
         self.lock_escape_target = None;
         self.entry_protection = Default::default();
         self.peers.clear();
+        self.push_focus_status();
+    }
+
+    // A current holder may predate this keyboard. It can receive admitted I0
+    // input even when its claim still names the old source session. Never relax
+    // the proof for the target itself, FocusEnter or incoming input.
+    pub(super) fn can_follow(&self, scope: Option<&FocusScope>, holder: DeviceId) -> bool {
+        if self.fresh_join && holder != self.me() {
+            return self
+                .peers
+                .get(&holder)
+                .and_then(|p| p.session)
+                .is_some_and(|session| scope.is_some_and(|s| s.members.contains(&(holder, session))));
+        }
+        self.scope_allows(scope, holder)
+    }
+
+    pub(super) fn follow_focus(&mut self, epoch: u64, holder: DeviceId) {
+        if !self.fresh_join {
+            self.become_source(epoch, holder);
+            return;
+        }
+        self.follow_keyboard(epoch, holder);
+    }
+
+    pub(super) fn follow_keyboard(&mut self, epoch: u64, holder: DeviceId) {
+        if self.holder != holder && !self.keyboard_local() {
+            self.cancel_caps();
+        }
+        self.holder = holder;
+        self.epoch = epoch;
+        self.rejoin = false;
+        self.enter_due = None;
+        self.unconfirmed_since = None;
+        self.publish_lock_escape();
+        self.retarget_modifiers();
+        self.push_focus_status();
     }
 
     pub(super) fn fresh_join_local_input(&mut self, ev: &CapturedEvent) {
-        if self.paused || !Self::is_join_activity(&ev.event) {
-            return;
-        }
-        // A raw sample precedes its cooked event on some backends. It counts,
-        // but never substitutes a relative delta for the actual local position.
-        if self.fresh_join && self.locked() {
-            let holder = self.focus_lock.as_ref().unwrap().holder;
-            if self.input_ready(holder) {
-                let scope = self.new_focus_scope();
-                self.receive_focus_resume(self.me(), self.epoch, holder, scope.clone());
-                self.broadcast(Message::Control(ControlMsg::FocusResume {
-                    epoch: self.epoch,
-                    holder,
-                    scope,
-                }));
-            }
-            return;
-        }
-        if self.fresh_join {
-            if !self.peers.values().any(|p| p.connected && p.focus_ready) {
-                return;
-            }
-            if !matches!(ev.event, InputEvent::PointerDelta { .. })
-                && let Some(c) = ev.cursor
-            {
-                self.set_cursor(c);
-            }
-            self.diagnostic_log(
-                line!(),
-                "fresh join: local input claims current local cursor",
-                self.epoch,
-            );
-            tracing::info!(
-                epoch = self.epoch,
-                "fresh join: local input claims current local cursor"
-            );
-            self.reclaim_focus(None); // Already Local: no warp, including a key-only claim.
+        if self.fresh_join || self.paused || !Self::is_join_activity(&ev.event) {
             return;
         }
         let missing = self.peers.iter().any(|(id, p)| {
@@ -138,11 +146,12 @@ impl Router {
         {
             return;
         }
-        self.fresh_join = false;
+        // 0.3.7 sends this even for ordinary movement. Accept the scope
+        // for keyboard routing without ever parking an independent cursor.
         self.focus_joined = true;
         self.focus_scope = Some(scope);
         if holder != self.me() && self.input_ready(holder) {
-            self.become_source(epoch, holder);
+            self.follow_focus(epoch, holder);
         }
         if holder == self.me() {
             self.send_game_state(from);

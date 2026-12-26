@@ -458,6 +458,7 @@ async fn local_recording_three_member_save_offline_pause_emergency_and_privacy_s
                 phase,
                 progress,
                 velocity: 1.25,
+                inverted: None,
             }),
         });
     }

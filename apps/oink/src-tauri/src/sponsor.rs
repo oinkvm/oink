@@ -27,10 +27,9 @@ pub(crate) struct LocalizedText {
 impl LocalizedText {
     fn valid(&self, max: usize) -> bool {
         valid_text(&self.default, max)
-            && self
-                .locales
-                .iter()
-                .all(|(locale, text)| matches!(locale.as_str(), "zh" | "en" | "ja" | "ko") && valid_text(text, max))
+            && self.locales.iter().all(|(locale, text)| {
+                matches!(locale.as_str(), "zh" | "zh-Hant" | "en" | "ja" | "ko" | "pt-BR") && valid_text(text, max)
+            })
     }
 }
 
@@ -325,14 +324,14 @@ mod tests {
     fn preserves_order_locales_and_both_action_types() {
         let mut qr = link("qr");
         qr["action"] = json!({"type":"qr","image":"https://oink.hachiwii.com/sponsor/assets/qr.png",
-            "caption":{"default":"Scan", "locales":{"en":"Scan me","ja":"スキャン","ko":"스캔","zh":"扫一扫"}}});
+            "caption":{"default":"Scan", "locales":{"en":"Scan me","ja":"スキャン","ko":"스캔","pt-BR":"Escaneie","zh":"扫一扫","zh-Hant":"掃一掃"}}});
         let items = parse(vec![link("link"), qr]).unwrap();
         assert_eq!(
             items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
             ["link", "qr"]
         );
         assert_eq!(items[0].name.locales["zh"], "赞助");
-        assert!(matches!(&items[1].action, Action::Qr { caption: Some(text), .. } if text.locales.len() == 4));
+        assert!(matches!(&items[1].action, Action::Qr { caption: Some(text), .. } if text.locales.len() == 6));
     }
 
     #[test]

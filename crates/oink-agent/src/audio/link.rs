@@ -503,6 +503,7 @@ struct Owner {
     published_observations: Option<PublishedObservations>,
     paused: bool,
     capture: Option<Box<dyn CaptureStream>>,
+    held_mute: Option<Box<dyn HeldMute>>,
     encoded: Option<oink_audio::source::Encoded>,
     capture_watchdog: CaptureWatchdog,
     selected: Option<Negotiated>,
@@ -522,6 +523,7 @@ struct Owner {
     power_state: oink_audio::power::State,
     permission: CapturePermission,
     error: Option<String>,
+    discovery_error: Option<String>,
     remote_problem: Option<Problem>,
     restart_reason: Option<String>,
     source_failed: bool,
@@ -691,6 +693,7 @@ impl Owner {
             published_observations: None,
             paused: applied.paused,
             capture: None,
+            held_mute: None,
             encoded: None,
             capture_watchdog: CaptureWatchdog::default(),
             selected: None,
@@ -710,6 +713,7 @@ impl Owner {
             power_state: Default::default(),
             permission,
             error: None,
+            discovery_error: None,
             remote_problem: None,
             restart_reason: None,
             source_failed: false,
@@ -831,6 +835,9 @@ impl Owner {
             for (peer, stream) in self.streams.take_closed() {
                 if stream.dir == oink_network::link::StreamDir::In && self.resolution.owner() == Some(peer) {
                     self.selected = None;
+                    if self.held_mute.is_some() {
+                        self.stop_source();
+                    }
                 }
             }
             for (peer, message) in messages {
@@ -860,10 +867,13 @@ impl Owner {
             self.stop_source();
         }
     }
-    fn release_capture(&mut self) -> CaptureRetirement {
-        self.retire_capture(true)
+    fn source_muted(&self) -> bool {
+        self.held_mute.is_some() || self.capture.as_ref().is_some_and(|capture| capture.source_muted())
     }
-    fn retire_capture(&mut self, rebuild: bool) -> CaptureRetirement {
+    fn release_capture(&mut self) -> CaptureRetirement {
+        self.retire_capture(true, false)
+    }
+    fn retire_capture(&mut self, rebuild: bool, keep_mute: bool) -> CaptureRetirement {
         self.streams.set_forwarding(false, 1.0);
         self.needs_generation |= self.capture.is_some() && !self.provisional;
         let mut outcome = if rebuild {
@@ -874,8 +884,21 @@ impl Owner {
         if let Some(mut capture) = self.capture.take() {
             // Join before inspecting terminal state: a notification or generic
             // native failure can arrive during retirement on any control path.
-            let cleanup = capture.finish();
-            let off = self.capture_off_reason(&*capture);
+            let (mut cleanup, held) = if keep_mute {
+                capture.finish_keep_mute()
+            } else {
+                (capture.finish(), None)
+            };
+            let off = self
+                .capture_off_reason(&*capture)
+                .or_else(|| held.as_ref().and_then(|h| h.takeover()));
+            if let Some(held) = held {
+                if cleanup.is_none() && off.is_none() {
+                    self.held_mute = Some(held);
+                } else if let Some(error) = held.finish() {
+                    cleanup.get_or_insert(error);
+                }
+            }
             let error = capture
                 .error()
                 .or_else(|| self.encoded.as_ref().and_then(|e| e.error()).map(str::to_owned));
@@ -897,6 +920,12 @@ impl Owner {
                 claim_counter = self.resolution.stamp().map_or(0, |stamp| stamp.counter),
                 "audio capture retired"
             );
+        }
+        if !rebuild
+            && let Some(held) = self.held_mute.take()
+            && let Some(error) = held.finish()
+        {
+            outcome = CaptureRetirement::CleanupFailed(error);
         }
         self.encoded = None;
         self.capture_levels = None;
@@ -929,7 +958,7 @@ impl Owner {
     fn stop_source_checked(&mut self) -> Option<String> {
         self.exit_switch_deadline = None;
         self.streams.set_forwarding(false, 1.0);
-        let outcome = self.retire_capture(false);
+        let outcome = self.retire_capture(false, false);
         self.verified = false;
         match outcome {
             CaptureRetirement::CleanupFailed(error) => Some(error),
@@ -937,6 +966,7 @@ impl Owner {
         }
     }
     fn fail_source(&mut self, error: String) {
+        tracing::warn!(%error, "audio source failed");
         self.stop_source();
         self.error = Some(error);
         self.source_failed = true;
@@ -1046,6 +1076,7 @@ impl Owner {
         // Keep the live-stream lease even when native playback is sleeping.
         // Explicit Install interrupts it through suspend_for_update.
         if self.capture.is_none()
+            && self.held_mute.is_none()
             && self.playback.is_none()
             && self.starting_playback.is_none()
             && self.receivers.is_empty()
@@ -1070,11 +1101,15 @@ impl Owner {
         }
     }
     fn apply_capture_takeover(&mut self) {
-        let reason = self.retired_capture_off_reason.take().or_else(|| {
-            self.capture
-                .as_ref()
-                .and_then(|capture| self.capture_off_reason(&**capture))
-        });
+        let reason = self
+            .retired_capture_off_reason
+            .take()
+            .or_else(|| self.held_mute.as_ref().and_then(|h| h.takeover()))
+            .or_else(|| {
+                self.capture
+                    .as_ref()
+                    .and_then(|capture| self.capture_off_reason(&**capture))
+            });
         let Some(reason) = reason else { return };
         self.stop_source();
         // Joining may have observed a later, authoritative takeover reason.
@@ -1134,7 +1169,7 @@ impl Owner {
                 self.error = None;
             }
         }
-        if let Some(snapshot) = self.discovery.poll() {
+        if let Some(snapshot) = self.discovery.poll(self.platform.as_ref()) {
             self.accept_devices(snapshot);
         }
         let _ = self.refresh_exit_binding(false);
@@ -1288,7 +1323,7 @@ impl Owner {
         if !matches!(
             permission,
             CapturePermission::Authorized | CapturePermission::NotRequired
-        ) && self.capture.is_some()
+        ) && (self.capture.is_some() || self.held_mute.is_some())
         {
             // A lost/unknown authorization must not retain a muted capture or
             // reuse its previous verification. Playback never requires capture
@@ -1305,13 +1340,15 @@ impl Owner {
         let snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                self.error = Some(error);
+                self.discovery_error = Some(error);
                 return;
             }
         };
         if snapshot.service_generation != self.platform.service_generation() {
             return;
         }
+        // A valid refresh clears only discovery, even when the list is identical.
+        self.discovery_error = None;
         self.awaiting_output_snapshot = false;
         let before = self.devices.iter().find(|device| device.device == self.links.id());
         let had_snapshot = before.is_some();
@@ -1565,7 +1602,8 @@ impl Owner {
         if let Some(playback) = &mut self.playback {
             for receiver in self.receivers.values_mut() {
                 if receiver.source.is_none() {
-                    match playback.realtime_source(dsp_config(receiver.format.format)) {
+                    match playback.realtime_source(dsp_config(receiver.format.format), oink_audio::media::Kind::Speaker)
+                    {
                         Ok(Some(port)) => {
                             Receiver::connect_source(&port, &receiver.reader);
                             if receiver.backlog.is_empty() {
@@ -1699,7 +1737,7 @@ impl Owner {
         if self.driver_change_active() {
             return;
         }
-        if self.retired_capture_off_reason.is_some() {
+        if self.retired_capture_off_reason.is_some() || self.held_mute.is_some() {
             self.apply_capture_takeover();
         }
         if self.paused || !self.resolution.available() || !self.settings.forwarding_enabled {
@@ -1737,14 +1775,19 @@ impl Owner {
             return;
         }
         if let Some(reason) = self.capture.as_ref().and_then(|capture| capture.restart_reason()) {
+            tracing::info!(%reason, "replacing source capture on the selected route");
             self.restart_reason = Some(reason);
-            let _ = self.release_capture();
+            self.retire_capture(true, !self.settings.keep_local_playback);
             if self.retired_capture_off_reason.is_some() {
                 self.apply_capture_takeover();
                 return;
             }
         }
         if let Some(output) = &self.encoded
+            && !self
+                .capture
+                .as_ref()
+                .is_some_and(|capture| capture.format_change_pending())
             && self.capture_watchdog.stalled(
                 now,
                 // The native tap keeps listening while omitting exact-zero PCM
@@ -1770,12 +1813,41 @@ impl Owner {
             return;
         }
         if self.capture.is_none() {
+            // An in-flight PCM offer may already be stale by the time its
+            // acknowledgement arrives. Skip that format without opening IO.
+            // Opus has a fixed wire rate, also for legacy peers.
+            if !self.needs_generation
+                && let Some(held) = &self.held_mute
+                && let Some(Negotiated {
+                    format: StreamFormat::Pcm24 { sample_rate },
+                    ..
+                }) = self.selected
+            {
+                match held.sample_rate() {
+                    Ok(rate) if rate != sample_rate => {
+                        tracing::info!(
+                            old_hz = sample_rate,
+                            new_hz = rate,
+                            "capture rate changed during preparation"
+                        );
+                        self.needs_generation = true;
+                    }
+                    Err(error) => {
+                        self.fail_source(format!("verify capture rate before reopening: {error}"));
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+            }
             if self.needs_generation {
                 self.needs_generation = false;
                 self.source_session.retire();
                 self.selected = None;
                 if let Some(peer) = self.resolution.owner() {
                     self.prepare_peer(peer);
+                }
+                if self.held_mute.is_some() && self.source_session.offer().is_none() {
+                    self.fail_source("capture rebuild could not prepare a replacement stream".into());
                 }
                 return;
             }
@@ -1832,6 +1904,7 @@ impl Owner {
                         encoder,
                         !self.settings.keep_local_playback && !verify,
                         self.settings.capture_scope,
+                        self.held_mute.take(),
                     )
                     .map(|capture| (capture, output))
             });
@@ -1983,7 +2056,7 @@ impl Owner {
                 phase = phase.number(),
                 claim_counter = self.resolution.stamp().map(|s| s.counter),
                 capture_running = self.capture.is_some(),
-                source_muted = self.capture.as_ref().is_some_and(|capture| capture.source_muted()),
+                source_muted = self.source_muted(),
                 playback_running = self.playback.is_some(),
                 playback_dormant = self.playback_idle,
                 prepared_peers = self.prepared.len(),
@@ -1995,7 +2068,7 @@ impl Owner {
             phase,
             problem: self.problem(),
             permission: self.permission,
-            source_muted: self.capture.as_ref().is_some_and(|capture| capture.source_muted()),
+            source_muted: self.source_muted(),
             forwarding_enabled: self.settings.forwarding_enabled,
             forwarding_off_reason: self.forwarding_off_reason,
             forwarding_muted: self.settings.forwarding_muted,
@@ -2137,22 +2210,11 @@ impl Owner {
             self.report_at = now;
         }
         let semantic_state = crate::event_delivery::device_audio_state(&state);
-        if self.report_pending || self.reported_state.as_ref() != Some(&semantic_state) {
-            for peer in self.supported.iter().copied() {
-                let _ = self.streams.send(
-                    peer,
-                    &Message::AudioState(state.to_wire().expect("bounded audio state")),
-                    Instant::now(),
-                );
-            }
+        let immediate = self.report_pending || self.reported_state.as_ref() != Some(&semantic_state);
+        self.streams.publish_state(&self.supported, &state, immediate);
+        if immediate {
             self.reported_state = Some(semantic_state);
             self.report_pending = false;
-        }
-        for peer in self.supported.iter().copied() {
-            let _ = self.streams.set_heartbeat_state(
-                peer,
-                &Message::AudioState(state.to_wire().expect("bounded audio state")),
-            );
         }
         let mut device_states = vec![DeviceState {
             device: self.links.id(),
@@ -2265,7 +2327,7 @@ impl Owner {
             capture_permission: self.permission,
             phase,
             problem: self.problem(),
-            source_muted: self.capture.as_ref().is_some_and(|capture| capture.source_muted()),
+            source_muted: self.source_muted(),
             mute_release_unconfirmed: cleanup_failed,
             mute_recovery: self.mute_recovery.clone(),
             capture_info: self.capture.as_ref().and_then(|capture| capture.info()),

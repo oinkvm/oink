@@ -113,7 +113,12 @@ pub struct Usage {
 }
 static SETTING: AtomicU8 = AtomicU8::new(0);
 pub fn configure(value: Cleanup) {
+    #[cfg(not(windows))]
     SETTING.store(value.days() as u8, Ordering::Release);
+    #[cfg(windows)]
+    if SETTING.swap(value.days() as u8, Ordering::AcqRel) != value.days() as u8 {
+        crate::windows::cloud::cleanup_changed();
+    }
 }
 pub fn setting() -> Cleanup {
     match SETTING.load(Ordering::Acquire) {

@@ -35,6 +35,42 @@ impl From<oink_protocol::v1::Error> for StoreError {
     }
 }
 
+impl StoreError {
+    pub(crate) fn malformed(&self) -> bool {
+        !matches!(self, Self::Io(_) | Self::UnsupportedSchema)
+    }
+}
+
+pub(crate) fn json_schema(version: Option<&serde_json::Value>) -> Result<(), StoreError> {
+    match version.and_then(serde_json::Value::as_u64) {
+        Some(1) => Ok(()),
+        Some(_) => Err(StoreError::UnsupportedSchema),
+        None => Err(StoreError::Invalid),
+    }
+}
+
+/// Only used by startup owners. Read-only clients keep using the original
+/// loaders and never replace a store while the backend could be writing it.
+pub(crate) fn load_rebuild<T, E: From<std::io::Error> + std::fmt::Display>(
+    path: &Path,
+    load: impl Fn() -> Result<T, E>,
+    malformed: impl Fn(&E) -> bool,
+    save: impl FnOnce(&mut T) -> Result<(), E>,
+) -> Result<T, E> {
+    let mut value = match load() {
+        Ok(value) if path.try_exists()? => return Ok(value),
+        Ok(value) => value,
+        Err(error) if malformed(&error) => {
+            oink_foundation::storage::preserve_invalid(path, &error)?;
+            load()?
+        }
+        Err(error) => return Err(error),
+    };
+    save(&mut value)?;
+    tracing::info!(path = %path.display(), "rebuilt local state with defaults");
+    Ok(value)
+}
+
 pub(crate) fn read(path: &Path, maximum: usize) -> Result<Option<RawMap>, StoreError> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
@@ -53,10 +89,11 @@ pub(crate) fn read(path: &Path, maximum: usize) -> Result<Option<RawMap>, StoreE
 }
 
 pub(crate) fn schema(raw: &RawMap) -> Result<(), StoreError> {
-    if raw.get(&1) != Some(&RawValue::Uint(1)) {
-        return Err(StoreError::UnsupportedSchema);
+    match raw.get(&1) {
+        Some(RawValue::Uint(1)) => Ok(()),
+        Some(RawValue::Uint(_)) => Err(StoreError::UnsupportedSchema),
+        _ => Err(StoreError::Invalid),
     }
-    Ok(())
 }
 
 pub(crate) fn save(path: &Path, raw: &RawMap, maximum: usize) -> Result<(), StoreError> {

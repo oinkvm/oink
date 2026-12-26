@@ -162,7 +162,7 @@ pub enum InputEvent {
     },
     /// 滚动。符号约定（与各系统的「自然滚动」设置无关）：
     /// **`dy > 0` 表示视图向文档顶部移动**（传统滚轮向上滚）；**`dx > 0` 表示视图向文档左侧移动**。
-    /// 源端已按源设备的方向偏好换算；目标端注入时要保证产生同样的视图移动方向。
+    /// 已含源端方向偏好。Mac 间的有阶段触控板滚动在目标端恢复设备方向。
     Scroll {
         dx: f64,
         dy: f64,
@@ -172,6 +172,9 @@ pub enum InputEvent {
         /// Never used for continuous input.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wheel_steps: Option<crate::Point>,
+        /// Direction applied by the Mac to a phased pixel scroll.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inverted: Option<bool>,
     },
     Key {
         code: KeyCode,
@@ -227,6 +230,9 @@ pub enum Gesture {
         phase: GesturePhase,
         progress: f64,
         velocity: f64,
+        /// Source CG field 136 on horizontal/vertical swipes. Pinch is already normalized.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inverted: Option<bool>,
     },
     /// 捏合缩放：这一步的放大量（`NSEvent.magnification`，0.1 = 放大 10%，负值缩小）。
     Magnify { phase: GesturePhase, amount: f64 },
@@ -308,6 +314,9 @@ pub enum InjectEvent {
         dy: f64,
         unit: ScrollUnit,
         phase: ScrollPhase,
+        /// Target CG direction marker for Mac-to-Mac trackpad replay only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inverted: Option<bool>,
     },
     Key {
         code: KeyCode,
@@ -383,8 +392,9 @@ pub struct FeelProfile {
     pub key_repeat_interval_ms: u32,
     /// Windows 滚轮每格滚动的行数（`SPI_GETWHEELSCROLLLINES`）；macOS 为 `None`。
     pub wheel_lines_per_notch: Option<f64>,
-    /// 源机对鼠标 / 触摸板是否启用「自然滚动」（仅供显示与诊断；方向已在事件里换算）。
+    /// 源机鼠标的「自然滚动」偏好，仅供显示与诊断。
     pub natural_scroll_mouse: bool,
+    /// 旧版 Mac 未逐事件发送方向标记时，用此偏好估算触控板方向。
     pub natural_scroll_touchpad: bool,
 }
 

@@ -49,6 +49,13 @@ impl Owner {
         self.failed.store(false, std::sync::atomic::Ordering::Release);
         self.pending.store(true, std::sync::atomic::Ordering::Release);
     }
+    // An online install hides main before dispatch. A local Windows
+    // installer leaves the progress UI visible while waiting for UAC.
+    #[cfg(any(windows, test))]
+    pub fn allows_main(&self, visible: bool) -> bool {
+        visible || !self.pending.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn failure(&self) -> bool {
         let pending = self.pending.swap(false, std::sync::atomic::Ordering::AcqRel);
         if pending {
@@ -241,6 +248,17 @@ mod tests {
     fn background_checks_do_not_change_windows() {
         dispatch(false, || panic!("no hide"), || Ok::<(), ()>(()), || panic!("no reopen")).unwrap();
     }
+    #[test]
+    fn tray_cannot_resurrect_a_hidden_install_window_but_can_focus_visible_progress() {
+        let owner = Owner::default();
+        assert!(owner.allows_main(false));
+        owner.begin();
+        assert!(!owner.allows_main(false));
+        assert!(owner.allows_main(true));
+        assert!(owner.failure());
+        assert!(owner.allows_main(false));
+    }
+
     #[test]
     fn only_an_explicit_install_reopens_a_failed_dialog_once() {
         let owner = Owner::default();

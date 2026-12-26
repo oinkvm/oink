@@ -1,3 +1,4 @@
+use super::modes::ModeFormat;
 use crate::{
     DisplayError,
     arrangement::{ArrangementError, NativeConfiguration, NativeDisplay, NativeOrigin},
@@ -7,30 +8,17 @@ use std::collections::BTreeMap;
 use windows::Win32::{
     Devices::Display::*,
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
-    Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
 };
 
 pub(super) struct Snapshot {
+    pub(super) format: ModeFormat,
+    // Stable monitor keys in CCD path order (configuration is sorted separately).
+    pub(super) keys: Vec<String>,
     pub(super) paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     pub(super) modes: Vec<DISPLAYCONFIG_MODE_INFO>,
     pub(super) configuration: NativeConfiguration,
     // Every target, including clone followers with independent source modes.
     pub(super) sources: BTreeMap<String, usize>,
-}
-
-pub(super) fn source_index(path: &DISPLAYCONFIG_PATH_INFO) -> u32 {
-    // SAFETY: both union representations contain the same initialized u32. With
-    // virtual awareness the high 16 bits are sourceModeInfoIdx, not the full word.
-    let value = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
-    if path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 {
-        value >> 16
-    } else {
-        value
-    }
-}
-
-fn query() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), DisplayError> {
-    query_with_flags(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)
 }
 
 pub(super) fn query_with_flags(
@@ -103,13 +91,16 @@ pub(super) fn target_name(path: &DISPLAYCONFIG_PATH_INFO, display_paths: usize) 
     if key.is_empty() {
         tracing::warn!(target: "oink_arrangement", operation = "target_key",
             display_paths, "native arrangement read failed");
-        return Err(ArrangementError::Invalid.into());
+        return Err(DisplayError::Platform(
+            "Windows display target has no monitor key".into(),
+        ));
     }
     Ok(key)
 }
 
 pub(super) fn read() -> Result<Snapshot, DisplayError> {
-    let (paths, modes) = query()?;
+    let flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
+    let (paths, modes) = query_with_flags(flags)?;
     let visible = super::enumerate::displays().inspect_err(|error| {
         tracing::warn!(target: "oink_arrangement", operation = "enumerate",
             display_paths = paths.len(), display_modes = modes.len(), %error,
@@ -119,10 +110,11 @@ pub(super) fn read() -> Result<Snapshot, DisplayError> {
         .iter()
         .map(|path| target_name(path, paths.len()))
         .collect::<Result<Vec<_>, _>>()?;
-    from_parts(paths, modes, visible, names)
+    from_parts(ModeFormat::from_query(flags), paths, modes, visible, names)
 }
 
 fn from_parts(
+    format: ModeFormat,
     paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
     visible: Vec<oink_foundation::display::DisplayInfo>,
@@ -135,15 +127,11 @@ fn from_parts(
         ArrangementError::Changed
     };
     let read_source = |path: &DISPLAYCONFIG_PATH_INFO| -> Result<_, DisplayError> {
-        let index = source_index(path) as usize;
-        let mode = modes.get(index).ok_or_else(|| changed("source_index"))?;
-        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-            || mode.id != path.sourceInfo.id
-            || mode.adapterId.HighPart != path.sourceInfo.adapterId.HighPart
-            || mode.adapterId.LowPart != path.sourceInfo.adapterId.LowPart
-        {
-            return Err(changed("source_identity").into());
-        }
+        let index = format.source(path, &modes).inspect_err(|error| {
+            tracing::warn!(target: "oink_arrangement", operation = "source_mode", %error,
+                display_paths = paths.len(), display_modes = modes.len(), "native arrangement read failed");
+        })?;
+        let mode = &modes[index];
         // SAFETY: infoType was checked before reading the tagged union.
         let source = unsafe { mode.Anonymous.sourceMode };
         Ok((index, mode, source))
@@ -161,6 +149,9 @@ fn from_parts(
             (source.width, source.height),
         )
     };
+    if paths.len() != names.len() {
+        return Err(DisplayError::Platform("Windows display path count mismatch".into()));
+    }
     let mut leaders = BTreeMap::new();
     for (path, name) in paths.iter().zip(&names) {
         let (_, _, source) = read_source(path)?;
@@ -170,7 +161,7 @@ fn from_parts(
     }
     let mut configuration = NativeConfiguration { displays: Vec::new() };
     let mut sources = BTreeMap::new();
-    for (path, name) in paths.iter().zip(names) {
+    for (path, name) in paths.iter().zip(&names) {
         let (index, mode, source) = read_source(path)?;
         let leader = leaders
             .get(&clone_group(path, &source))
@@ -192,10 +183,12 @@ fn from_parts(
                 "native arrangement read failed: desktop bounds differ");
             return Err(DisplayError::Unsupported);
         }
-        let is_leader = name == *leader;
-        sources.insert(name.clone(), index);
+        let is_leader = name == leader;
+        if sources.insert(name.clone(), index).is_some() {
+            return Err(DisplayError::Platform("Duplicate Windows display target key".into()));
+        }
         configuration.displays.push(NativeDisplay {
-            key: name,
+            key: name.clone(),
             bounds,
             primary: is_leader && info.is_primary,
             mirror_of: (!is_leader).then(|| leader.clone()),
@@ -215,6 +208,8 @@ fn from_parts(
     }
     configuration.canonicalize();
     Ok(Snapshot {
+        format,
+        keys: names,
         paths,
         modes,
         configuration,
@@ -248,10 +243,64 @@ pub(super) fn patch_sources(
     Ok(())
 }
 
-pub(super) const VALIDATE: SET_DISPLAY_CONFIG_FLAGS =
-    SET_DISPLAY_CONFIG_FLAGS(SDC_VALIDATE.0 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_VIRTUAL_MODE_AWARE.0);
-pub(super) const APPLY: SET_DISPLAY_CONFIG_FLAGS =
-    SET_DISPLAY_CONFIG_FLAGS(SDC_APPLY.0 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_VIRTUAL_MODE_AWARE.0);
+impl Snapshot {
+    fn verify(
+        &self,
+        lookup: impl Fn(&DISPLAYCONFIG_PATH_INFO, usize) -> Result<String, DisplayError>,
+    ) -> Result<(), DisplayError> {
+        if self.keys.len() != self.paths.len() || self.sources.len() != self.paths.len() {
+            return Err(DisplayError::Platform("Windows display path mapping incomplete".into()));
+        }
+        for (i, (path, key)) in self.paths.iter().zip(&self.keys).enumerate() {
+            let indices = self.format.checked(path, &self.modes)?;
+            if self.sources.get(key) != Some(&indices.source) {
+                return Err(DisplayError::Platform(format!(
+                    "Windows path {i} source mapping changed"
+                )));
+            }
+            if lookup(path, self.paths.len())? != *key {
+                return Err(DisplayError::Platform(format!(
+                    "Windows path {i} monitor identity changed"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // Why this shape: keep supplied modes and clone membership. ALLOW_CHANGES
+    // could change resolution and SAVE_TO_DATABASE would change persistence.
+    pub(super) fn submit(
+        &self,
+        retained: &[String],
+        persist: impl FnOnce() -> Result<(), DisplayError>,
+    ) -> Result<(), DisplayError> {
+        let paths = self
+            .paths
+            .iter()
+            .zip(&self.keys)
+            .filter_map(|(p, key)| retained.contains(key).then_some(*p))
+            .collect::<Vec<_>>();
+        if paths.is_empty() || paths.len() != retained.len() {
+            return Err(DisplayError::Platform(
+                "Windows display selection incomplete or empty".into(),
+            ));
+        }
+        let set = |operation| {
+            self.verify(target_name)?;
+            let flags = self.format.submission(operation);
+            // SAFETY: verify checks every retained, removed and restored path
+            // against the final table and fresh monitor keys before each call.
+            let result = unsafe { SetDisplayConfig(Some(&paths), Some(&self.modes), flags) };
+            if result != 0 {
+                return Err(DisplayError::Platform(format!("SetDisplayConfig({flags:?}): {result}")));
+            }
+            Ok(())
+        };
+        set(SDC_VALIDATE)?;
+        persist()?;
+        set(SDC_APPLY)
+    }
+}
 
 pub(super) fn apply(
     expected: &NativeConfiguration,
@@ -266,17 +315,7 @@ pub(super) fn apply(
         return Ok(target);
     }
     patch_sources(&mut current.modes, &current.sources, &target)?;
-    // Why this shape: complete supplied paths preserve clone membership and
-    // modes. ALLOW_CHANGES could silently change resolution; SAVE_TO_DATABASE
-    // would change persistence scope. Query/apply use the same virtual indices.
-    for flags in [VALIDATE, APPLY] {
-        // SAFETY: initialized path indices and modes come from the same query;
-        // patch_sources validates source indices before writing origins.
-        let result = unsafe { SetDisplayConfig(Some(&current.paths), Some(&current.modes), flags) };
-        if result != 0 {
-            return Err(DisplayError::Platform(format!("SetDisplayConfig: {result}")));
-        }
-    }
+    current.submit(&current.keys, || Ok(()))?;
     let observed = configuration()?;
     if observed.displays.len() != expected.displays.len()
         || observed
@@ -294,7 +333,7 @@ pub(super) fn apply(
 mod tests {
     use super::*;
     use oink_foundation::{Point, display::DisplayInfo};
-    use windows::Win32::Foundation::LUID;
+    use windows::Win32::{Foundation::LUID, Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE};
 
     fn source_mode(id: u32, x: i32, y: i32) -> DISPLAYCONFIG_MODE_INFO {
         DISPLAYCONFIG_MODE_INFO {
@@ -384,11 +423,175 @@ mod tests {
     }
 
     #[test]
+    fn issue_171_active_only_single_and_extended_without_capability() {
+        // #171 supplied the source words and mode order. Target words below
+        // are synthetic (no desktop image). Use anonymous target IDs.
+        let (mut paths, mut modes) = virtual_clone_fixture();
+        paths[0].flags = 1;
+        paths[1].flags = 1;
+        paths[0].sourceInfo.Anonymous.modeInfoIdx = 0x0001_ffff;
+        paths[1].sourceInfo.Anonymous.modeInfoIdx = 0x0003_ffff;
+        paths[0].targetInfo.Anonymous.modeInfoIdx = 0x0000_ffff;
+        paths[1].targetInfo.Anonymous.modeInfoIdx = 0x0002_ffff;
+        modes.remove(2);
+        modes.truncate(4);
+        modes[1].Anonymous.sourceMode.width = 2560;
+        modes[1].Anonymous.sourceMode.height = 1440;
+        modes[3] = source_mode(1, 2560, 209);
+        modes[3].Anonymous.sourceMode.width = 1920;
+        modes[3].Anonymous.sourceMode.height = 1080;
+        let mut main = visible("main", 0.0, true);
+        main.bounds = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        let mut side = visible("side", 2560.0, false);
+        side.bounds = Rect::new(2560.0, 209.0, 1920.0, 1080.0);
+        let displays = [main, side];
+        for count in [1, 2] {
+            let mut snapshot = from_parts(
+                ModeFormat::from_query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE),
+                paths[..count].to_vec(),
+                modes[..count * 2].to_vec(),
+                displays[..count].to_vec(),
+                displays[..count].iter().map(|d| d.key.clone()).collect(),
+            )
+            .unwrap();
+            assert_eq!(snapshot.sources["main"], 1);
+            let lookup =
+                |path: &DISPLAYCONFIG_PATH_INFO, _: usize| Ok(displays[path.sourceInfo.id as usize].key.clone());
+            snapshot.verify(lookup).unwrap();
+            assert!(snapshot.verify(|_, _| Ok("replaced".into())).is_err());
+            if count == 2 {
+                assert_eq!(snapshot.sources["side"], 3);
+                let target = snapshot
+                    .configuration
+                    .with_origins(&[
+                        NativeOrigin {
+                            key: "main".into(),
+                            origin: Point::default(),
+                        },
+                        NativeOrigin {
+                            key: "side".into(),
+                            origin: Point::new(2560.0, 0.0),
+                        },
+                    ])
+                    .unwrap();
+                patch_sources(&mut snapshot.modes, &snapshot.sources, &target).unwrap();
+                snapshot.verify(lookup).unwrap();
+                // SAFETY: verify checked the two source tags.
+                unsafe {
+                    assert_eq!(snapshot.modes[1].Anonymous.sourceMode.position.x, 0);
+                    assert_eq!(snapshot.modes[3].Anonymous.sourceMode.position.y, 0);
+                }
+                snapshot.paths[1].flags = 9;
+                snapshot.verify(lookup).unwrap();
+                snapshot.sources.insert("side".into(), 1);
+                assert!(snapshot.verify(lookup).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn six_windows_26300_queries_replay_packed_and_whole_tables() {
+        // Sanitized 3840x2160 capture. Each ALL_PATHS result has one
+        // active path and 227 inactive candidates (grouped by raw words).
+        for (query, flags, src, tgt, second) in [
+            (0x02, 1, 1, 0, None),
+            (0x12, 9, 0x0001_ffff, 2, None),
+            (0x01, 1, 1, 0, None),
+            (0x11, 9, 0x0001_ffff, 2, None),
+            (0x04, 1, 1, 0, Some((3, 2))),
+            (0x14, 9, 0x0001_ffff, 2, Some((0x0004_ffff, 0x0003_0005))),
+        ] {
+            let format = ModeFormat::from_query(QUERY_DISPLAY_CONFIG_FLAGS(query));
+            let (mut paths, mut modes) = virtual_clone_fixture();
+            modes[4] = source_mode(1, 3840, 0);
+            paths[0].flags = flags;
+            paths[0].sourceInfo.Anonymous.modeInfoIdx = src;
+            paths[0].targetInfo.Anonymous.modeInfoIdx = tgt;
+            if let Some((s, t)) = second {
+                paths[1].flags = flags;
+                paths[1].sourceInfo.Anonymous.modeInfoIdx = s;
+                paths[1].targetInfo.Anonymous.modeInfoIdx = t;
+            } else {
+                paths.truncate(1);
+                modes.truncate(3);
+            }
+            if flags == 1 {
+                modes.retain(|m| m.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE);
+            }
+            let stride = if flags == 1 { 2 } else { 3 };
+            for (i, path) in paths.iter().enumerate() {
+                let indices = format.checked(path, &modes).unwrap();
+                assert_eq!(indices.source, i * stride + 1);
+                assert_eq!(indices.target, i * stride);
+                assert_eq!(indices.desktop, (flags == 9).then_some(i * stride + 2));
+                let mut output = *path;
+                format.encode(&mut output, indices).unwrap();
+                // SAFETY: encode initialized both u32 words.
+                let words = unsafe {
+                    (
+                        output.sourceInfo.Anonymous.modeInfoIdx,
+                        output.targetInfo.Anonymous.modeInfoIdx,
+                    )
+                };
+                assert_eq!(words, if i == 0 { (src, tgt) } else { second.unwrap() });
+            }
+            let inactive: &[(usize, u32, u32)] = match query {
+                0x01 => &[(218, u32::MAX, u32::MAX), (6, 1, u32::MAX), (3, u32::MAX, 0)],
+                0x11 => &[(224, u32::MAX, u32::MAX), (3, u32::MAX, 0xffff)],
+                _ => &[],
+            };
+            for &(count, s, t) in inactive {
+                let mut path = paths[0];
+                path.flags &= !1;
+                path.sourceInfo.Anonymous.modeInfoIdx = s;
+                path.targetInfo.Anonymous.modeInfoIdx = t;
+                paths.extend(std::iter::repeat_n(path, count));
+            }
+            if !inactive.is_empty() {
+                assert_eq!(paths.len(), 228);
+                assert!(paths[1..].iter().all(|p| format.checked(p, &modes).is_err()));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_indices_types_and_identities_never_try_another_format() {
+        let (paths, modes) = virtual_clone_fixture();
+        let format = ModeFormat::Split;
+        for (s, t) in [
+            (u32::MAX, 2),
+            (0x0006_ffff, 2),
+            (0x0001_ffff, u32::MAX),
+            (0x0001_ffff, 0x0006_ffff),
+            (0x0001_ffff, 6),
+            (1, 0),
+        ] {
+            let mut path = paths[0];
+            path.sourceInfo.Anonymous.modeInfoIdx = s;
+            path.targetInfo.Anonymous.modeInfoIdx = t;
+            assert!(format.checked(&path, &modes).is_err());
+        }
+        assert!(ModeFormat::Whole.checked(&paths[0], &modes).is_err());
+        for i in 0..3 {
+            let mut wrong = modes.clone();
+            wrong[i].id = 99;
+            assert!(format.checked(&paths[0], &wrong).is_err());
+            wrong[i] = modes[i];
+            wrong[i].adapterId.HighPart = 1;
+            assert!(format.checked(&paths[0], &wrong).is_err());
+            wrong[i] = modes[i];
+            wrong[i].infoType = modes[(i + 1) % 3].infoType;
+            assert!(format.checked(&paths[0], &wrong).is_err());
+        }
+    }
+
+    #[test]
     fn virtual_clone_paths_with_distinct_source_modes_are_one_screen() {
         // Virtual-aware CCD has two active paths (flags 9), source IDs 0/1,
         // indices 1/4, equal desktop rectangles, and one GDI-visible monitor.
         let (paths, modes) = virtual_clone_fixture();
         let snapshot = from_parts(
+            ModeFormat::Split,
             paths,
             modes,
             vec![visible("leader", 0.0, true)],
@@ -507,7 +710,13 @@ mod tests {
             );
         }
         assert_eq!(paths.len(), 3);
-        assert_eq!((source_index(&paths[0]), source_index(&paths[1])), (1, 4));
+        assert_eq!(
+            (
+                ModeFormat::Split.checked(&paths[0], &modes).unwrap().source,
+                ModeFormat::Split.checked(&paths[1], &modes).unwrap().source
+            ),
+            (1, 4)
+        );
         assert_eq!((modes[1].id, modes[4].id), (0, 1));
         assert_eq!((paths[0].flags, paths[1].flags), (9, 9));
         assert_eq!(
@@ -531,6 +740,7 @@ mod tests {
             mode.adapterId.LowPart = 8;
         }
         let snapshot = from_parts(
+            ModeFormat::Split,
             paths,
             modes,
             vec![visible("leader", 0.0, true), visible("other", 0.0, false)],
@@ -551,6 +761,7 @@ mod tests {
             }
             assert!(matches!(
                 from_parts(
+                    ModeFormat::Split,
                     paths,
                     modes,
                     vec![visible("leader", 0.0, true)],
@@ -591,18 +802,8 @@ mod tests {
             (-1000, 20, 1000, 700)
         );
         assert_eq!(modes[0].id, 7);
-        assert_eq!(APPLY.0 & (SDC_ALLOW_CHANGES.0 | SDC_SAVE_TO_DATABASE.0), 0);
-        assert_eq!(VALIDATE.0 & SDC_APPLY.0, 0);
-        let path = DISPLAYCONFIG_PATH_INFO {
-            flags: DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
-            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
-                Anonymous: DISPLAYCONFIG_PATH_SOURCE_INFO_0 {
-                    modeInfoIdx: (23 << 16) | 5,
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(source_index(&path), 23);
+        let apply = ModeFormat::Split.submission(SDC_APPLY);
+        assert_eq!(apply.0 & (SDC_ALLOW_CHANGES.0 | SDC_SAVE_TO_DATABASE.0), 0);
+        assert_eq!(ModeFormat::Split.submission(SDC_VALIDATE).0 & SDC_APPLY.0, 0);
     }
 }

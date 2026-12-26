@@ -417,6 +417,7 @@ pub(super) fn run(parent_pid: u32, route: Option<crate::prelogin_route::Source>)
             id,
             desktop: None,
             priority,
+            power_error: None,
         },
         std::sync::Arc::new(move || notify.notify()),
     )?;
@@ -754,6 +755,8 @@ struct Ordinary {
     id: u32,
     desktop: Option<Desktop>,
     priority: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    /// Last power observation failure; the fixed reply carries only availability.
+    power_error: Option<&'static str>,
 }
 impl crate::helper::Query for Ordinary {
     fn query(&mut self, command: Command) -> Reply {
@@ -762,7 +765,16 @@ impl crate::helper::Query for Ordinary {
             // Query-specific fixed payload: version, availability, two booleans.
             // No desktop work and no native diagnostic strings in this reply.
             reply.0[4] = 1;
-            if let Ok(state) = super::power::observe() {
+            let state = super::power::observe();
+            let error = state.err();
+            if self.power_error != error {
+                match error {
+                    Some(reason) => tracing::warn!(reason, "power request observation unavailable"),
+                    None => tracing::info!("power request observation recovered"),
+                }
+                self.power_error = error;
+            }
+            if let Ok(state) = state {
                 reply.0[5] = 1;
                 reply.0[6] = u8::from(state.display);
                 reply.0[7] = u8::from(state.system);
@@ -890,6 +902,34 @@ mod isolated_pipe_tests {
     use super::*;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
+    #[test]
+    fn remote_modifier_cleanup_never_replays_down_or_forgets_the_echo_tag() {
+        // Pure record/input construction only. Never attach or send.
+        for (code, extended) in [(0x5b, true), (0x1d, false), (0x38, true)] {
+            let mut injector = Injector::default();
+            let key = |down| Command::Key {
+                code,
+                scan: true,
+                extended,
+                down,
+            };
+            injector.record(key(true));
+            injector.record(key(true));
+            assert_eq!(injector.held.len(), 1);
+            assert_eq!(injector.held.values().next(), Some(&key(false)));
+            for down in [true, false] {
+                // SAFETY: Command::Key constructs INPUT_KEYBOARD.
+                let k = unsafe { input(key(down)).unwrap().Anonymous.ki };
+                assert_eq!(k.dwExtraInfo, TAG);
+                assert_eq!(k.dwFlags & KEYEVENTF_KEYUP == 0, down);
+            }
+            // A replacement produced by another process has no Command.
+            // A successful submission of the source's UP ends cleanup.
+            injector.record(key(false));
+            assert!(!injector.needs_maintenance());
+        }
+    }
+
     #[test]
     fn empty_desktop_ledgers_do_not_need_maintenance() {
         let mut injector = Injector::default();

@@ -64,6 +64,54 @@ struct Publication {
     requires_enable: bool,
     result: Result<u64, oink_clipboard::ClipboardError>,
 }
+impl Publication {
+    fn write(
+        spec: oink_clipboard::NativeSpec,
+        valid: &AtomicBool,
+        mut write: impl FnMut(oink_clipboard::NativeSpec) -> Result<u64, oink_clipboard::ClipboardError>,
+    ) -> Self {
+        use oink_clipboard::{ClipboardError, NativeSpec};
+        let mut inventory = spec.inventory.clone();
+        let mut files = !spec.files.is_empty();
+        let materialized = files && spec.file_contents.is_none();
+        // Only the original provider and privacy marker are needed alongside
+        // the publication inventory. Never copy the native file table.
+        let contents = spec.contents.clone();
+        let sensitivity = spec.sensitivity;
+        let mut result = if valid.load(Ordering::Acquire) {
+            write(spec)
+        } else {
+            Err(ClipboardError::Busy)
+        };
+        let (provider_unavailable, requires_enable) = match &result {
+            Err(ClipboardError::FileProvider(reason)) => (true, reason.needs_enable()),
+            Err(ClipboardError::FileProviderUnavailable) => (true, true),
+            _ => (false, false),
+        };
+        if provider_unavailable {
+            let fallback = NativeSpec {
+                inventory: inventory.clone(),
+                contents,
+                sensitivity,
+                files: Vec::new(),
+                file_contents: None,
+            };
+            if let Ok(Some(non_files)) = fallback.without_files() {
+                inventory = non_files.inventory.clone();
+                files = false;
+                result = write(non_files);
+            }
+        }
+        Self {
+            inventory,
+            files,
+            materialized,
+            provider_unavailable,
+            requires_enable,
+            result,
+        }
+    }
+}
 enum Input {
     Reconfigure(u64),
     LocalChange(u64),
@@ -960,42 +1008,22 @@ impl Task {
                     Err(content::unavailable(Unavailable::Cancelled))
                 }
             });
-            let mut inventory = spec.inventory.clone();
-            let mut files = !spec.files.is_empty();
-            let materialized = files && spec.file_contents.is_none();
-            let non_files = spec.clone().without_files().ok().flatten();
             copy_event(
-                Some(inventory.id),
+                Some(spec.inventory.id),
                 oink_clipboard::copy_diagnostics::Stage::DeclareBegin,
                 before,
             );
-            let mut result = if ticket.valid.load(Ordering::Acquire) {
+            let publication = Publication::write(spec, &ticket.valid, |spec| {
                 backend.write_native_cancellable(spec, guard.clone(), current.clone())
-            } else {
-                Err(oink_clipboard::ClipboardError::Busy)
-            };
-            let provider_unavailable = matches!(
-                &result,
-                Err(oink_clipboard::ClipboardError::FileProviderUnavailable
-                    | oink_clipboard::ClipboardError::FileProvider(_))
-            );
-            let requires_enable = match &result {
-                Err(oink_clipboard::ClipboardError::FileProvider(reason)) => reason.needs_enable(),
-                Err(oink_clipboard::ClipboardError::FileProviderUnavailable) => true,
-                _ => false,
-            };
-            if provider_unavailable && let Some(non_files) = non_files {
-                inventory = non_files.inventory.clone();
-                files = false;
-                result = backend.write_native_cancellable(non_files, guard, current);
-            }
+            });
             oink_clipboard::copy_diagnostics::event(
-                Some(inventory.id),
+                Some(publication.inventory.id),
                 oink_clipboard::copy_diagnostics::Stage::DeclareEnd,
                 oink_clipboard::copy_diagnostics::Values {
-                    count: result.as_ref().copied().unwrap_or(before),
-                    result: if result.is_ok() { 1 } else { 2 },
-                    reason: result
+                    count: publication.result.as_ref().copied().unwrap_or(before),
+                    result: if publication.result.is_ok() { 1 } else { 2 },
+                    reason: publication
+                        .result
                         .as_ref()
                         .err()
                         .map_or(0, oink_clipboard::copy_diagnostics::backend_reason),
@@ -1007,7 +1035,7 @@ impl Task {
             {
                 let result = if !ticket.valid.load(Ordering::Acquire) {
                     oink_telemetry::OperationResult::Cancelled
-                } else if result.is_ok() {
+                } else if publication.result.is_ok() {
                     oink_telemetry::OperationResult::Completed
                 } else {
                     oink_telemetry::OperationResult::Failed
@@ -1017,14 +1045,7 @@ impl Task {
             let _ = tx.send(Input::Applied {
                 id,
                 ticket,
-                publication: Publication {
-                    inventory,
-                    files,
-                    materialized,
-                    provider_unavailable,
-                    requires_enable,
-                    result,
-                },
+                publication,
             });
         });
     }
@@ -1103,7 +1124,10 @@ impl Task {
         self.remember(id, None);
         self.ordering.written(count);
         self.provider_retry = None;
+        // A remote write replaces the local source. Withdraw its offer from
+        // future stream openings at the same time.
         self.native_source = None;
+        self.streams.set_offer(None);
         self.cancelled = self.cancelled.filter(|old| *old != id);
     }
     fn fetch(&mut self) {

@@ -1,6 +1,5 @@
 //! Sender-owned immutable fulfilments. These are independent of the transient
-//! native source batch and are never receiver backing files. Journal commit
-//! precedes publication; clipboard ownership or send completion/failure owns deletion.
+//! native source batch and are never receiver backing files. The session tracks each reference; clipboard ownership or send completion/failure owns deletion.
 use super::*;
 use crate::model::{ContentSize, NodeKind};
 use std::io::Write;
@@ -178,7 +177,7 @@ impl Build {
                 Node {
                     root: build.snapshot.root,
                     entry,
-                    location: Location::capture(path)?,
+                    location: Location::snapshot(path)?,
                     view,
                 },
             );
@@ -190,13 +189,13 @@ impl Build {
     }
 }
 
-pub(super) fn collect(journal: &Path, state: &Journal) -> io::Result<()> {
-    collect_with_sync(journal, state, crate::store::sync_directory)
+pub(super) fn collect(journal: &Path) -> io::Result<()> {
+    collect_with_sync(journal, crate::store::sync_directory)
 }
 
-fn collect_with_sync(journal: &Path, state: &Journal, sync: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+fn collect_with_sync(journal: &Path, sync: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let directory = journal.parent().unwrap().join(DIRECTORY);
-    let retained: HashSet<_> = retained(state).map(|snapshot| name(snapshot.id)).collect();
+
     let children = match fs::read_dir(&directory) {
         Ok(children) => children,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -207,17 +206,13 @@ fn collect_with_sync(journal: &Path, state: &Journal, sync: impl FnOnce(&Path) -
         let child = child?;
         let name = child.file_name();
         let name = name.to_string_lossy();
-        if name.len() == 32
-            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && child.file_type()?.is_dir()
-            && !retained.contains(name.as_ref())
-        {
+        if name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) && child.file_type()?.is_dir() {
             let _mutation = crate::cache::Mutation(&directory);
             fs::remove_dir_all(child.path())?;
             removed = true;
         }
     }
-    // The periodic ownership probe is read-only unless it retires a snapshot.
+    // Startup is the only full scan; there are no live snapshots yet.
     // Only directory mutations need durability; empty scans must not F_FULLFSYNC.
     if removed {
         sync(&directory)?;
@@ -225,9 +220,10 @@ fn collect_with_sync(journal: &Path, state: &Journal, sync: impl FnOnce(&Path) -
     Ok(())
 }
 
-pub(super) fn remove_unreferenced(journal: &Path, candidates: &[Snapshot], state: &Journal) -> io::Result<()> {
+pub(super) fn remove_unreferenced(journal: &Path, candidates: &[Snapshot], state: &Session) -> io::Result<()> {
+    let mut retained: HashSet<_> = retained(state).map(|s| s.id).collect();
     for snapshot in candidates {
-        if retained(state).any(|other| other.id == snapshot.id) {
+        if !retained.insert(snapshot.id) {
             continue;
         }
         let directory = journal.parent().unwrap().join(DIRECTORY);
@@ -243,7 +239,7 @@ pub(super) fn remove_unreferenced(journal: &Path, candidates: &[Snapshot], state
     Ok(())
 }
 
-fn retained(state: &Journal) -> impl Iterator<Item = &Snapshot> {
+fn retained(state: &Session) -> impl Iterator<Item = &Snapshot> {
     state
         .grants
         .iter()
@@ -268,11 +264,6 @@ mod idle_tests {
         let journal = temp.path().join("journal.json");
         let directory = temp.path().join(DIRECTORY);
         fs::create_dir(&directory).unwrap();
-        let state = Journal {
-            schema: 1,
-            grants: Vec::new(),
-            clipboard: None,
-        };
         let syncs = Cell::new(0);
         let sync = |path: &Path| {
             assert_eq!(path, directory);
@@ -280,15 +271,15 @@ mod idle_tests {
             Ok(())
         };
         for _ in 0..10 {
-            collect_with_sync(&journal, &state, sync).unwrap();
+            collect_with_sync(&journal, sync).unwrap();
         }
         assert_eq!(syncs.get(), 0, "idle maintenance must not force a disk flush");
         let orphan = directory.join(name([1; 16]));
         fs::create_dir(&orphan).unwrap();
-        collect_with_sync(&journal, &state, sync).unwrap();
+        collect_with_sync(&journal, sync).unwrap();
         assert!(!orphan.exists());
         assert_eq!(syncs.get(), 1, "a real deletion still needs durability");
-        collect_with_sync(&journal, &state, sync).unwrap();
+        collect_with_sync(&journal, sync).unwrap();
         assert_eq!(syncs.get(), 1);
     }
 }

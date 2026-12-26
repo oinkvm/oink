@@ -159,6 +159,30 @@ fn response(
     }
     d::LayoutArrangementResult::from_raw(raw).expect("bounded result")
 }
+// Omitted targets keep their active/disabled state. A missing placement or
+// visibility record (e.g. a v1 geometry-only import) is not an unhide.
+// Device exclusion still applies when an origin request overrides one screen.
+fn native_visibility(
+    layout: &oink_display::layout::Layout,
+    device: oink_foundation::DeviceId,
+    key: &str,
+    requested: Option<bool>,
+) -> Option<(String, bool)> {
+    let placement = layout
+        .screens
+        .iter()
+        .find(|p| p.id.device == device && p.id.display == key);
+    let hidden = if placement.is_some_and(|p| p.device_hidden) {
+        true
+    } else if let Some(hidden) = requested {
+        hidden
+    } else {
+        let p = placement?;
+        (p.screen_visibility_known || p.device_visibility_known).then_some(p.screen_hidden)?
+    };
+    Some((key.to_owned(), hidden))
+}
+
 impl Node {
     /// The owner reacts to global layout visibility after the register has
     /// been accepted, and once when the Windows hidden-display policy is
@@ -178,14 +202,7 @@ impl Node {
         let disabled = if cfg!(windows) && settings.disable_hidden_displays {
             current
                 .sources()
-                .map(|source| {
-                    let hidden = layout
-                        .screens
-                        .iter()
-                        .find(|screen| screen.id.device == self.id() && screen.id.display == source.key)
-                        .is_some_and(|screen| screen.screen_hidden || screen.device_hidden);
-                    (source.key.clone(), hidden)
-                })
+                .filter_map(|source| native_visibility(layout, self.id(), &source.key, None))
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -205,7 +222,7 @@ impl Node {
                 "native arrangement observation failed");
         })
     }
-    /// Read-only enumeration. Called from the blocking display worker, never the
+    /// Reconcile Windows reactivations before enumeration. Called from the blocking worker, never the
     /// ConfigModule actor (publishing Facts synchronously calls that actor).
     pub(crate) fn refresh_native_arrangement(&self) -> Result<NativeState> {
         if self.remote_desktop() {
@@ -481,19 +498,9 @@ impl Node {
                 let visibility = current
                     .sources()
                     .filter(|_| settings.disable_hidden_displays)
-                    .map(|s| {
-                        let hidden = bits
-                            .iter()
-                            .find(|b| b.screen.display == s.key)
-                            .map(|b| b.disabled)
-                            .unwrap_or_else(|| {
-                                layout
-                                    .screens
-                                    .iter()
-                                    .find(|p| p.id.device == self.id() && p.id.display == s.key)
-                                    .is_some_and(|p| p.screen_hidden)
-                            });
-                        (s.key.clone(), hidden)
+                    .filter_map(|s| {
+                        let requested = bits.iter().find(|b| b.screen.display == s.key).map(|b| b.disabled);
+                        native_visibility(&layout, self.id(), &s.key, requested)
                     })
                     .collect::<Vec<_>>();
                 backend.apply_native_layout(&current, &origins, &visibility)
@@ -504,23 +511,48 @@ impl Node {
             // only re-enumerated actual geometry, never the requested origins.
             self.refresh_active_input_displays().map_err(unavailable)?;
             let observed = backend.displays().map_err(unavailable)?;
+            #[cfg(windows)]
+            if observed.len() < origins.len()
+                && matches!(
+                    &result,
+                    Ok(_)
+                        | Err(oink_display::DisplayError::Arrangement(
+                            oink_display::arrangement::ArrangementError::Changed
+                        ))
+                )
+            {
+                // A path disappeared between validating this exact native
+                // token and reading back the OS result. The receipt still
+                // reports the real outcome, including a rejected transaction.
+                config
+                    .windows_arrangement_observed(observed, origins)
+                    .map_err(unavailable)?;
+            } else {
+                config.initialize_displays(observed).map_err(unavailable)?;
+            }
+            #[cfg(not(windows))]
             config.initialize_displays(observed).map_err(unavailable)?;
             result.map_err(|e| fail(ErrorCode::OsApplyFailed, e.to_string()))?;
         }
         Ok(())
     }
-    /// Called only while observation_gate is held. The OS is authoritative for
-    /// reactivation, even if Windows (rather than a human) restored the target.
+    /// Called only while observation_gate is held. Keep the sole usable
+    /// desktop active without turning a Windows fallback into a manual edit.
     #[cfg(windows)]
     pub(crate) fn follow_windows_reconnections(&self) -> Result<Vec<String>> {
         let Some(backend) = &self.inner.display_backend else {
             return Ok(Vec::new());
         };
-        let keys = backend
-            .reconnected_displays()
-            .map_err(|e| unavailable(format!("{e:?}")))?;
+        let observed = backend.observe_reconnections().map_err(unavailable)?;
+        let keys = observed.external;
         if keys.is_empty() {
-            return Ok(Vec::new());
+            if observed.restore_hidden && self.settings().disable_hidden_displays {
+                // A normal desktop is back. Reuse the accepted visibility
+                // policy even if callbacks coalesced and the catalog is identical.
+                let config = self.link_config().map_err(unavailable)?;
+                self.apply_global_layout_visibility(&config.applied().layout)?;
+            }
+            return Ok(keys);
         }
         let device = self.id();
         let reconnected = keys.clone();
@@ -547,6 +579,62 @@ impl Node {
             .map_err(unavailable)?;
         Ok(keys)
     }
+    /// Called under observation_gate, after reconnection handling and before
+    /// publishing the returning catalog. Windows in the inhouse.16 trace
+    /// top-aligned both active paths on wake, despite an earlier confirmed
+    /// edit. Restoring just the canvas transform cannot restore those pixels.
+    #[cfg(windows)]
+    pub(crate) fn windows_wake_displays(
+        &self,
+        displays: Vec<oink_display::DisplayInfo>,
+    ) -> anyhow::Result<Vec<oink_display::DisplayInfo>> {
+        let Some(primary) = displays.iter().find(|d| d.is_primary) else {
+            return Ok(displays);
+        };
+        if displays.len() < 2 || !self.settings().sync_system_arrangement || self.remote_desktop() {
+            return Ok(displays);
+        }
+        let config = self.link_config()?;
+        let Some(frame) = config.windows_wake_frame(primary.key.clone(), displays.len())? else {
+            return Ok(displays);
+        };
+        if !frame.matches_sizes(&displays) {
+            return Ok(displays);
+        }
+        let Some(backend) = &self.inner.display_backend else {
+            return Ok(displays);
+        };
+        let current = match backend.native_configuration() {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::warn!(%error, "could not read returning Windows desktop");
+                return Ok(displays);
+            }
+        };
+        // Do not act on a different desktop if the paths changed between
+        // monitor enumeration and the native mode read.
+        if !current.sources().all(|d| {
+            displays
+                .iter()
+                .any(|s| s.key == d.key && s.bounds == d.bounds && s.is_primary == d.primary)
+        }) {
+            return Ok(backend.displays()?);
+        }
+        let Some(origins) = frame.wake_origins(&current) else {
+            return Ok(displays);
+        };
+        // The backend fences a fresh read, preserves modes and active paths,
+        // and validates connectivity. Never substitute the plan for OS facts.
+        match backend.apply_native_origins(&current, &origins) {
+            Ok(actual) => {
+                tracing::info!(target: "oink_arrangement", screens = origins.len(), "restored returning Windows display origins");
+                config.publish_native_arrangement(model::hash(&actual))?;
+            }
+            Err(error) => tracing::warn!(%error, "Windows rejected returning screen origins"),
+        }
+        Ok(backend.displays()?)
+    }
+
     /// Normal exit releases only Oink-owned disabled paths.
     /// Existing positions and hidden owner preferences remain authoritative.
     #[cfg(windows)]
@@ -589,32 +677,40 @@ impl Node {
                 .iter()
                 .find(|s| s.id.device == self.id() && s.id.display == key)
         };
-        let anchor = current
-            .sources()
-            .find(|d| d.primary)
-            .and_then(|d| saved(&d.key))
-            .map(|s| Point::new(s.local.x, s.local.y))
-            .unwrap_or_default();
-        let origins = current
-            .sources()
-            .map(|d| NativeOrigin {
-                key: d.key.clone(),
-                origin: saved(&d.key)
-                    .map(|s| Point::new(s.local.x - anchor.x, s.local.y - anchor.y))
-                    .unwrap_or(Point::new(d.bounds.x, d.bounds.y)),
-            })
-            .collect::<Vec<_>>();
+        // A restart can straddle wake. A partial layout has no coordinates
+        // relative to the returning primary. Applying its (0,0) fallback
+        // origin as well would overlap the primary and reject visibility too.
+        let primary = current.sources().find(|d| d.primary);
+        let wake = if let Some(d) = primary {
+            config
+                .windows_wake_frame(d.key.clone(), current.sources().count())
+                .map_err(unavailable)?
+        } else {
+            None
+        };
+        let origins = if let Some(frame) = wake {
+            frame.wake_origins(&current).unwrap_or_default()
+        } else if let Some(anchor) = primary.and_then(|d| saved(&d.key))
+            && current
+                .sources()
+                .all(|d| saved(&d.key).is_none_or(|s| s.local.w == d.bounds.w && s.local.h == d.bounds.h))
+        {
+            current
+                .sources()
+                .map(|d| NativeOrigin {
+                    key: d.key.clone(),
+                    origin: saved(&d.key)
+                        .map(|s| Point::new(s.local.x - anchor.local.x, s.local.y - anchor.local.y))
+                        .unwrap_or(Point::new(d.bounds.x, d.bounds.y)),
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let bits = current
             .sources()
             .filter(|_| settings.disable_hidden_displays)
-            .filter_map(|d| {
-                applied
-                    .layout
-                    .screens
-                    .iter()
-                    .find(|p| p.id.device == self.id() && p.id.display == d.key)
-                    .map(|p| (d.key.clone(), p.screen_hidden || p.device_hidden))
-            })
+            .filter_map(|d| native_visibility(&applied.layout, self.id(), &d.key, None))
             .collect::<Vec<_>>();
         backend
             .apply_native_layout(&current, &origins, &bits)
@@ -632,6 +728,15 @@ impl Node {
         let config = self.link_config().map_err(unavailable)?;
         let target = request.target().map_err(wire::invalid)?;
         let status_only = request.status_only().map_err(wire::invalid)?;
+        // An offline member can still return its durable receipt. Once the
+        // owner leaves the roster, C0 can no longer carry a status query.
+        if status_only && !config.applied().members.contains(&device.0) {
+            return Err(fail(
+                ErrorCode::NotMember,
+                "Owner left the group before confirming the arrangement",
+            )
+            .device(device));
+        }
         let id = request.request_id().map_err(wire::invalid)?.0;
         let (tx, rx) = mpsc::channel();
         lock(&self.inner.profiles.native.pending).insert((device, id), tx);
@@ -707,16 +812,9 @@ impl Node {
             raw.insert(6, p.revision().map_err(wire::invalid)?.write());
         }
         if let Some(native) = native {
-            raw.insert(
-                4,
-                V::Text(
-                    facts
-                        .native_arrangement_token()
-                        .map_err(wire::invalid)?
-                        .ok_or_else(|| unavailable("Native token unavailable"))?
-                        .0,
-                ),
-            );
+            // Owners run serially. New Facts can arrive while an earlier
+            // owner applies, but these origins still belong to the plan.
+            raw.insert(4, V::Text(native.token.clone()));
             raw.insert(
                 7,
                 V::Array(

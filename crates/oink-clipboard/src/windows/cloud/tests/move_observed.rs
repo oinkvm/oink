@@ -57,14 +57,16 @@ fn observed_move_allows_reader_and_fetch_during_identity_query() {
         .open(delivery.file_path(0));
     let mut identity = [0u8; 16];
     identity[..8].copy_from_slice(&delivery.id.to_le_bytes());
+    let file_id = native_file_id(shared.as_ref().unwrap());
     HYDRATION_TARGETS
         .lock()
         .unwrap()
-        .push((0, delivery.file_path(0), identity, gated_info));
+        .push((file_id, delivery.file_path(0), identity, gated_info));
     let info = CF_CALLBACK_INFO {
-        CallbackContext: (&*service.context as *const Weak<Service>).cast_mut().cast(),
+        CallbackContext: std::ptr::from_ref(service.context).cast_mut().cast(),
         FileIdentity: identity.as_ptr().cast(),
         FileIdentityLength: 16,
+        FileId: file_id,
         FileSize: 3,
         TransferKey: 1,
         ..Default::default()
@@ -259,4 +261,35 @@ fn observed_move_retains_copy_without_retry_after_sweep_or_reload() {
         service.received.lock().unwrap().moves[&delivery.id],
         moved::State::Removed
     ));
+}
+
+#[test]
+fn legacy_consumption_receipt_still_loads_and_allows_shell_move_cleanup() {
+    let _serial = SERIAL.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (service, _) = fake_with_info(temp.path().join("CloudFiles"), owned_info);
+    let delivery = service
+        .publish(vec![entry("file", 3, false)], Bytes::new(3), Instant::now())
+        .unwrap();
+    let path = delivery.file_path(0);
+    std::fs::write(&path, b"abc").unwrap();
+
+    // Legacy journals serialized the descriptor indices by decimal delivery ID.
+    let mut saved = serde_json::to_value(&*service.received.lock().unwrap()).unwrap();
+    saved["consumed"] = serde_json::json!({(delivery.id.to_string()): [0]});
+    std::fs::write(
+        service.root.with_extension("received"),
+        serde_json::to_vec(&saved).unwrap(),
+    )
+    .unwrap();
+    let loaded = received::Journal::load(&service.root).unwrap();
+    assert!(loaded.consumed[&delivery.id].contains(&0));
+    *service.received.lock().unwrap() = loaded;
+    service.cleanup_moved();
+    assert!(path.exists());
+
+    offer(&service, &delivery).move_completed().unwrap();
+    service.cleanup_moved();
+    assert!(!path.exists());
+    assert!(received::Journal::load(&service.root).unwrap().deliveries[&delivery.id][0].deleted);
 }

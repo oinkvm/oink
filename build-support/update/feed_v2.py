@@ -20,11 +20,14 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import appcast_visibility
 import feed
 import rules as rule_compiler
 
 PRODUCT = 'com.hachiwii.oink'
 UPDATER_CAPABILITY = 3
+# Shared with oink_update::catalog. Reserve 1001..1999, only emit known minima.
+MANUAL_CHECK_BASE = 1000
 MAC_EPOCH = 'mac-2026-01'
 MAC_ARCHES = ('arm64', 'x64')
 MAC_SECRET = 'SPARKLE_ED25519_PRIVATE_KEY'
@@ -60,8 +63,25 @@ def slots(platform, config):
     return [(config['mac']['epoch'], config['mac']['public_key'], a, c) for a in MAC_ARCHES for c in CHANNELS]
 
 
-def validate_release(release, platform, epoch, repository):
+def unmarked(release):
+    minimum = release['minimumUpdaterSchema']
+    if type(minimum) is int and MANUAL_CHECK_BASE < minimum < 2 * MANUAL_CHECK_BASE:
+        return dict(release, minimumUpdaterSchema=minimum - MANUAL_CHECK_BASE)
+    return release
+
+
+def validate_routes(rules, releases):
+    rule_compiler.validate(rules, {r['build'] for r in releases})
+    marked = {r['build'] for r in releases if r['minimumUpdaterSchema'] > MANUAL_CHECK_BASE}
+    # 0.3.6 and 0.3.7 ignore capability on release-page routes.
+    for rule in rules:
+        if marked and rule['kind'] == 'manual':
+            feed.require(rule['target'] != 'latest' and rule['target'] not in marked, 'manual_rule_visibility')
+
+
+def validate_release(release, platform, epoch, repository, *, signed=False):
     feed.require(type(release) is dict and set(release) == set(RELEASE_KEYS), 'release_shape')
+    minimum = (unmarked(release) if signed else release)['minimumUpdaterSchema']
     package = release['package']
     feed.require(type(release['build']) is int and 0 < release['build'] < 2**31 and
                  type(release['version']) is str and
@@ -73,7 +93,7 @@ def validate_release(release, platform, epoch, repository):
                  re.fullmatch(r'10[.]0[.][1-9][0-9]*' if platform == 'windows' else r'[1-9][0-9]*[.][0-9]+([.][0-9]+)?',
                               release['minimumOs']) and
                  release['protocolBaseline'] == 1 and type(release['protocolBaseline']) is int and
-                 type(release['minimumUpdaterSchema']) is int and release['minimumUpdaterSchema'] >= 1, 'release_metadata')
+                 type(minimum) is int and 1 <= minimum <= UPDATER_CAPABILITY, 'release_metadata')
     feed.validate_notes(release['notes'])
     feed.require(type(package) is dict and set(package) == set(PACKAGE_KEYS), 'release_shape')
     prefix = f'https://github.com/{repository}/releases/download/{release["tag"]}/'
@@ -117,11 +137,11 @@ def verify_manifest(raw, platform, epoch, public_key, arch, channel, repository,
     releases = obj['releases']
     feed.require(type(releases) is list and len(releases) <= MAX_RELEASES, 'release_count')
     for release in releases:
-        validate_release(release, platform, epoch, repository)
+        validate_release(release, platform, epoch, repository, signed=True)
         feed.require(channel == 'beta' or release['channel'] == 'stable', 'release_channel')
     builds = [r['build'] for r in releases]
     feed.require(len(set(builds)) == len(builds), 'catalog')
-    rule_compiler.validate(obj['rules'], set(builds))
+    validate_routes(obj['rules'], releases)
     return obj
 
 
@@ -186,13 +206,17 @@ def _files(folder):
     return feed_site.files(folder)
 
 
-def catalog(state, platform, config, epoch, arch, channel):
+def catalog(state, platform, config, epoch, arch, channel, hidden):
     if platform == 'windows':
         releases = windows_releases(state, epoch)
     else:
         releases = [r['release'] for r in mac_records(state, config['repository']).values() if r['architecture'] == arch]
     releases = sorted((r for r in releases if channel == 'beta' or r['channel'] == 'stable'), key=lambda r: r['build'])
     feed.require(len({r['build'] for r in releases}) == len(releases), 'catalog')
+    for release in releases:
+        validate_release(release, platform, epoch, config['repository'])
+        if release['build'] in hidden:
+            release['minimumUpdaterSchema'] += MANUAL_CHECK_BASE
     return releases[-MAX_RELEASES:]
 
 
@@ -206,12 +230,16 @@ def promotion(old, new, build):
 def allocate(state, platform, config, rules, at, release_build=None):
     """Reserve a new sequence for every v2 manifest whose payload must change.
 
-    Renewal (release_build None) may change rules and expiry, never releases.
+    Renewal may change visibility, rules and expiry, never the underlying releases.
     A publication may only add release_build. Write pending plans; sign later.
     """
     reg = feed.registry(state)
     files = reg['platforms'][platform]['files']
     if platform == 'mac':
+        if release_build is None:
+            # Renewal can only re-project the already deployed ZIP history.
+            for path in reg['platforms']['mac'].get('catalog', {}):
+                feed.require(files[path] == feed.digest((state / 'site' / path).read_bytes()), 'snapshot_digest')
         # Records reach the snapshot only through a deployed candidate; only the
         # build being published may be new, or change by promotion (checked
         # against every signed manifest below).
@@ -219,13 +247,14 @@ def allocate(state, platform, config, rules, at, release_build=None):
             raw = (state / 'site' / path).read_bytes()
             feed.require(files.get(path) == feed.digest(raw) or
                          int(MAC_RECORD.fullmatch(path)[1]) == release_build, 'record_digest')
+    hidden = feed.manual_check_builds()
     v2 = reg.setdefault('v2', {})
     plans = []
     for epoch, key, arch, channel in slots(platform, config):
         path = relative(platform, epoch, arch, channel)
-        releases = catalog(state, platform, config, epoch, arch, channel)
+        releases = catalog(state, platform, config, epoch, arch, channel, hidden)
         builds = {r['build'] for r in releases}
-        rule_compiler.validate(rules, builds)
+        validate_routes(rules, releases)
         slot = v2.setdefault(path, {'last_allocated': 0})
         current = state / 'site' / path
         if current.exists():
@@ -234,9 +263,11 @@ def allocate(state, platform, config, rules, at, release_build=None):
             old = verify_manifest(raw, platform, epoch, key, arch, channel, config['repository'], True, at)
             feed.require(old['sequence'] <= slot['last_allocated'], 'allocation_watermark')
             changed = old['releases'] != releases
-            feed.require(not changed or (release_build in builds and release_build not in
-                                         {r['build'] for r in old['releases']}) or
-                         promotion(old['releases'], releases, release_build), 'renewal_catalog_changed')
+            before = [unmarked(r) for r in old['releases']]
+            after = [unmarked(r) for r in releases]
+            added = release_build in builds and release_build not in {r['build'] for r in before}
+            feed.require(before == after or added or promotion(before, after, release_build),
+                         'renewal_catalog_changed')
             if not changed and old['rules'] == rules and feed.timestamp(old['expiresAt']) - at > RENEW_BEFORE:
                 continue
         else:
@@ -262,6 +293,12 @@ def sign_mac(raw, public_key, tool_cache):
         return mac_release.sign(tool, path, public_key)
 
 
+def sign_appcast(path, public_key, tool_cache):
+    import mac_release
+    tool = mac_release.prepare(tool_cache) / 'bin/sign_update'
+    mac_release.sign(tool, path, public_key, xml=True)
+
+
 def sign_plans(state, platform, config, tool_cache=None):
     pending = feed.read(state / f'pending-v2-{platform}.json')
     feed.require(pending['schema'] == 1 and pending['platform'] == platform, 'pending_platform')
@@ -284,6 +321,9 @@ def sign_plans(state, platform, config, tool_cache=None):
                                 'signatures': [{'keyId': epoch, 'ed25519': signer(raw, epoch, key)}]})
         verify_manifest(envelope, platform, epoch, key, arch, channel, config['repository'])
         feed.write(state / 'site' / plan['path'], envelope)
+    if platform == 'mac':
+        appcast_visibility.publish(state, reg['platforms']['mac'],
+                                   lambda path: sign_appcast(path, config['mac']['public_key'], tool_cache))
 
 
 def verify_snapshot(state, platform, config, at=None):
@@ -299,7 +339,9 @@ def verify_snapshot(state, platform, config, at=None):
         obj = verify_manifest((state / 'site' / path).read_bytes(), platform, epoch, key, arch, channel,
                               config['repository'], at=at)
         feed.require(path in v2 and obj['sequence'] <= v2[path]['last_allocated'], 'deployment_sequence')
-        feed.require(obj['releases'] == catalog(state, platform, config, epoch, arch, channel), 'signed_catalog_changed')
+        hidden = reg['platforms'][platform].get('manual_checks', [])
+        feed.require(obj['releases'] == catalog(state, platform, config, epoch, arch, channel, hidden),
+                     'signed_catalog_changed')
 
 
 def sequence(raw):

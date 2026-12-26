@@ -14,7 +14,7 @@
 //! - Dock 轻扫：类型 30（`kCGSEventDockControl`），HID 类型 23（`kIOHIDEventTypeDockSwipe`），
 //!   轻扫种类（123、165：1 左右、2 上下、3 捏合）、阶段（132、134：`IOHIDEventPhaseBits`）、累计进度（124，
 //!   135 是它的 float32 位）、结束速度（129、130）。macOS 26 及以前在 Dock 控制事件后跟一个类型 29 的手势事件。
-//!   本机实测：合成竖直进度 −1.0 打开调度中心。Pinch 的方向还受字段 136（invertedFromDevice）控制：
+//!   三轴都要结合字段 136（invertedFromDevice）解释进度和速度。横竖保留原值和标记。Pinch 在
 //!   136=1 时负进度显示桌面；136=0 时负进度打开 Apps。线上统一为正 = 张开、负 = 捏合，
 //!   截获按 136 归一化。macOS 27 的 Dock 控制重放需要附带 IOHIDEvent，见 `create_hid_dock_swipe`。
 //! - 捏合、旋转、智能缩放：类型 29（`kCGSEventGesture`），HID 类型 8（缩放，113 = 放大量）、5（旋转，
@@ -207,9 +207,12 @@ pub(crate) fn parse_gesture(ty: u32, int: impl Fn(u32) -> i64, dbl: impl Fn(u32)
             } else {
                 0.0
             };
-            // Pinch direction depends on field 136 (natural direction), unlike the other axes.
+            // SkyLight flips all Dock axes. Only Pinch already has normalized v1
+            // values. Keep the other two axes byte-compatible and carry their bit.
+            let flags = int(field::SWIPE_INVERTED_FROM_DEVICE);
+            let inverted = flags & 1 != 0;
             // Wire convention: positive = spread/show desktop, negative = pinch/Apps.
-            let direction = if axis == SwipeAxis::Pinch && int(field::SWIPE_INVERTED_FROM_DEVICE) != 0 {
+            let direction = if axis == SwipeAxis::Pinch && flags != 0 {
                 -1.0
             } else {
                 1.0
@@ -219,6 +222,7 @@ pub(crate) fn parse_gesture(ty: u32, int: impl Fn(u32) -> i64, dbl: impl Fn(u32)
                 phase,
                 progress: dbl(field::SWIPE_PROGRESS) * direction,
                 velocity: velocity * direction,
+                inverted: (axis != SwipeAxis::Pinch).then_some(inverted),
             })
         }
         (TYPE_GESTURE, hid_type::ZOOM) => Some(Gesture::Magnify {
@@ -251,6 +255,7 @@ pub(crate) fn synth_gesture(g: &Gesture) -> Vec<Synth> {
             phase,
             progress,
             velocity,
+            inverted,
         } => {
             let motion = swipe_motion(axis);
             // Dock interprets pinch progress using field 136. Always synthesize the natural
@@ -271,7 +276,9 @@ pub(crate) fn synth_gesture(g: &Gesture) -> Vec<Synth> {
                 i(field::SWIPE_MOTION, motion),
                 i(field::SWIPE_MOTION_2, motion),
             ];
-            if matches!(axis, SwipeAxis::Vertical | SwipeAxis::Pinch) {
+            // Dock on 26.6.2 interprets progress and 136 as a pair. Retain the
+            // source representation for swipes, including explicit false.
+            if axis == SwipeAxis::Pinch || inverted.unwrap_or(axis == SwipeAxis::Vertical) {
                 fields.push(i(field::SWIPE_INVERTED_FROM_DEVICE, 1));
             }
             if phase.is_end() {
@@ -352,6 +359,20 @@ fn new_hid_event(class: &AnyClass, kind: u32, timestamp: u64) -> Option<Retained
     }
 }
 
+// On 26.6.2 and 27.2.1 SkyLight copies HID 0x170002 to CG 124, but
+// negates it and both velocity components when setting CG 136. WindowManager
+// on 27 consumes the attached HID, so copying CG progress (or setting 136 on
+// the wrapper) sends the opposite horizontal gesture when natural scrolling
+// is enabled. Undo that transform for both axes. Unmarked non-Mac sources
+// retain their old convention. Pinch already carries device direction.
+fn hid_swipe_sign(axis: SwipeAxis, inverted: Option<bool>) -> f64 {
+    if axis != SwipeAxis::Pinch && inverted.unwrap_or(axis == SwipeAxis::Vertical) {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
 /// WindowManager on macOS 27.2.1 drops a type-30 CGEvent if its attached IOHIDEvent is null.
 /// Use a single type-30 wrapper with a DockSwipe payload. The old type-29 companion carries
 /// no gesture of its own. Posting delayed terminal frames can terminate a subsequent swipe.
@@ -361,12 +382,10 @@ fn create_hid_dock_swipe(
     phase: GesturePhase,
     progress: f64,
     velocity: f64,
+    inverted: Option<bool>,
 ) -> Option<CFRetained<CGEvent>> {
     let (class, attach) = dock_swipe_hid_api()?;
-    // The HID path applies the direction reversal for which legacy CGEvent used
-    // field 136. With the 0.3.6 wire convention this negates vertical progress
-    // and velocity. Pinch already has the normalized wire sign.
-    let direction = if axis == SwipeAxis::Vertical { -1.0 } else { 1.0 };
+    let direction = hid_swipe_sign(axis, inverted);
     let ev = CGEvent::new(None)?;
     CGEvent::set_type(Some(&ev), CGEventType(TYPE_DOCK_CONTROL));
     autoreleasepool(|_| {
@@ -418,10 +437,11 @@ pub(crate) fn post_gesture(g: &Gesture) -> bool {
         phase,
         progress,
         velocity,
+        inverted,
     } = *g
         && uses_hid_dock_swipe()
     {
-        let Some(ev) = create_hid_dock_swipe(axis, phase, progress, velocity) else {
+        let Some(ev) = create_hid_dock_swipe(axis, phase, progress, velocity, inverted) else {
             tracing::warn!(?g, "gesture injection: could not construct DockSwipe HID event");
             return false;
         };
@@ -478,10 +498,14 @@ mod tests {
         // SAFETY: CoreGraphics exports CGEventCopyIOHIDEvent(CGEventRef) -> IOHIDEventRef.
         let copy = unsafe { std::mem::transmute::<*mut c_void, CopyHidEvent>(copy) };
 
-        for (axis, motion, sign) in [
-            (SwipeAxis::Horizontal, 1, 1.0),
-            (SwipeAxis::Vertical, 2, -1.0),
-            (SwipeAxis::Pinch, 3, 1.0),
+        for (axis, motion, inverted, sign) in [
+            (SwipeAxis::Horizontal, 1, None, 1.0),
+            (SwipeAxis::Vertical, 2, None, -1.0),
+            (SwipeAxis::Pinch, 3, None, 1.0),
+            (SwipeAxis::Horizontal, 1, Some(true), -1.0),
+            (SwipeAxis::Horizontal, 1, Some(false), 1.0),
+            (SwipeAxis::Vertical, 2, Some(true), -1.0),
+            (SwipeAxis::Vertical, 2, Some(false), 1.0),
         ] {
             for (phase, bits) in [
                 (GesturePhase::Began, 1),
@@ -489,7 +513,7 @@ mod tests {
                 (GesturePhase::Ended, 4),
                 (GesturePhase::Cancelled, 8),
             ] {
-                let event = create_hid_dock_swipe(axis, phase, 0.5, -2.25).unwrap();
+                let event = create_hid_dock_swipe(axis, phase, 0.5, -2.25, inverted).unwrap();
                 assert_eq!(
                     CGEvent::integer_value_field(Some(&event), CGEventField::EventSourceUserData),
                     MAGIC
@@ -572,18 +596,21 @@ mod tests {
                 phase: GesturePhase::Changed,
                 progress: -0.35,
                 velocity: 0.0,
+                inverted: Some(true),
             },
             Gesture::DockSwipe {
                 axis: SwipeAxis::Horizontal,
                 phase: GesturePhase::Ended,
                 progress: 0.8,
                 velocity: 1.5,
+                inverted: Some(false),
             },
             Gesture::DockSwipe {
                 axis: SwipeAxis::Pinch,
                 phase: GesturePhase::Began,
                 progress: 0.0,
                 velocity: 0.0,
+                inverted: None,
             },
             Gesture::Magnify {
                 phase: GesturePhase::Changed,
@@ -615,6 +642,73 @@ mod tests {
                     ),
                     None
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn dock_swipe_capture_matches_local_device_on_cg26_and_hid27_targets() {
+        // SkyLight on both source versions applies the same transform. Exercise
+        // both directions, including the recorded 26 horizontal end magnitude.
+        for (source_os, raw, exit_speed) in [(26, -1.00579833984375, -1.09320068359375), (27, 0.625, 1.25)] {
+            for axis in [SwipeAxis::Horizontal, SwipeAxis::Vertical] {
+                for (source, target) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let sign = if source { -1. } else { 1. };
+                    for phase in [
+                        GesturePhase::Began,
+                        GesturePhase::Changed,
+                        GesturePhase::Ended,
+                        GesturePhase::Cancelled,
+                    ] {
+                        let speed = if phase.is_end() { exit_speed } else { 0. };
+                        let exit = if axis == SwipeAxis::Horizontal {
+                            field::SWIPE_EXIT_VX
+                        } else {
+                            field::SWIPE_EXIT_VY
+                        };
+                        let captured = parse_gesture(
+                            TYPE_DOCK_CONTROL,
+                            |f| match f {
+                                field::HID_TYPE => hid_type::DOCK_SWIPE,
+                                field::SWIPE_MOTION => swipe_motion(axis),
+                                field::PHASE => phase_to_bits(phase),
+                                field::SWIPE_INVERTED_FROM_DEVICE => i64::from(source),
+                                _ => 0,
+                            },
+                            |f| match f {
+                                field::SWIPE_PROGRESS => raw * sign,
+                                f if f == exit => speed * sign,
+                                _ => 0.,
+                            },
+                        )
+                        .unwrap();
+                        let Gesture::DockSwipe {
+                            progress,
+                            velocity,
+                            inverted,
+                            ..
+                        } = captured
+                        else {
+                            panic!()
+                        };
+                        assert_eq!((progress, velocity, inverted), (raw * sign, speed * sign, Some(source)));
+                        // 26 Dock uses the progress/136 pair. Compare to a local
+                        // gesture encoded with the target's own preference.
+                        let (ints, dbls) = fields_of(&synth_gesture(&captured)[0]);
+                        let reversed = ints.get(&field::SWIPE_INVERTED_FROM_DEVICE).copied().unwrap_or(0) == 1;
+                        let cg = (dbls[&field::SWIPE_PROGRESS], dbls.get(&exit).copied().unwrap_or(0.));
+                        let local = if target { (-raw, -speed) } else { (raw, speed) };
+                        let equivalent = if reversed == target { cg } else { (-cg.0, -cg.1) };
+                        assert_eq!(equivalent, local, "{source_os}→26 {axis:?}");
+                        // 27 receives the signed HID values before CG inversion.
+                        let hid = hid_swipe_sign(axis, inverted);
+                        assert_eq!(
+                            (progress * hid, velocity * hid),
+                            (raw, speed),
+                            "{source_os}→27 {axis:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -652,7 +746,8 @@ mod tests {
                             axis: SwipeAxis::Pinch,
                             phase,
                             progress: canonical,
-                            velocity: if phase.is_end() { canonical * 6.0 } else { 0.0 }
+                            velocity: if phase.is_end() { canonical * 6.0 } else { 0.0 },
+                            inverted: None,
                         })
                     );
                     use crate::win_actions::{GestureMapper, WinAction};
@@ -685,6 +780,7 @@ mod tests {
                     phase,
                     progress,
                     velocity,
+                    inverted: None,
                 };
                 let synth = synth_gesture(&g);
                 let (ints, dbls) = fields_of(&synth[0]);
@@ -717,6 +813,7 @@ mod tests {
             phase: GesturePhase::Ended,
             progress: -1.0,
             velocity: -2.0,
+            inverted: None,
         });
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].ty, TYPE_DOCK_CONTROL);

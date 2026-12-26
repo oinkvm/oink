@@ -6,6 +6,7 @@ use crate::{
 };
 use oink_protocol::v1::dto;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub const CAP: &str = "oink.layout.topology/1";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,6 +54,9 @@ pub fn from_facts(table: &crate::config_module::MemberTable) -> Option<PhysicalT
         });
     }
     topology.sort_by_key(|d| d.device);
+    // Incomplete historical metadata (including a pre-scale cache) is
+    // usable for offline labels, but cannot establish a departure or return.
+    validate(&topology).ok()?;
     Some(topology)
 }
 
@@ -111,12 +115,63 @@ pub fn validate(topology: &PhysicalTopology) -> Result<()> {
     Ok(())
 }
 
+// A strict subset and its subsequent temporary display modes belong to
+// the screen owner. An unrelated resolution change still arms profile replay.
+fn owner_recovery(saved: &PhysicalTopology, live: &PhysicalTopology, returning: &mut BTreeSet<DeviceKey>) -> bool {
+    saved.len() == live.len()
+        && live.iter().all(|device| {
+            let Some(old) = saved.iter().find(|s| s.device == device.device) else {
+                return false;
+            };
+            if old == device {
+                returning.remove(&device.device);
+                return true;
+            }
+            let mut resized = false;
+            for screen in &device.screens {
+                let Some(previous) = old.screens.iter().find(|s| s.id == screen.id) else {
+                    return false;
+                };
+                resized |= previous.bounds.w != screen.bounds.w || previous.bounds.h != screen.bounds.h;
+            }
+            if device.screens.len() < old.screens.len() {
+                returning.insert(device.device);
+                return true;
+            }
+            resized && returning.contains(&device.device)
+        })
+}
+
+pub(super) fn manual_topology(previous: &model::Profile, live: Option<PhysicalTopology>) -> Option<PhysicalTopology> {
+    if let Some(current) = &live {
+        if let Some(saved) = &previous.saved_topology
+            && saved != current
+            && owner_recovery(saved, current, &mut BTreeSet::new())
+        {
+            return Some(saved.clone());
+        }
+        // An initial profile may not have any complete Facts yet. Do not
+        // enable a reduced baseline for its retained multi-screen content.
+        if previous.saved_topology.is_none()
+            && previous.content.native.iter().any(|n| {
+                current
+                    .iter()
+                    .any(|d| d.device == n.device && d.screens.len() < n.screens.len())
+            })
+        {
+            return None;
+        }
+    }
+    live
+}
+
 /// One restore per departure/return, scoped to a saved revision. Manual saves
 /// replace that revision, discarding any excursion belonging to its predecessor.
 #[derive(Clone, Debug, Default)]
 pub struct RestoreTracker {
     revision: String,
     departed: bool,
+    returning: BTreeSet<DeviceKey>,
     cancelled: bool,
 }
 impl RestoreTracker {
@@ -127,12 +182,14 @@ impl RestoreTracker {
         // until the companion save arrives, including across periodic ticks.
         self.cancelled = self.revision == revision;
         self.revision = revision;
+        self.returning.clear();
         self.departed = false;
     }
     pub fn observe(&mut self, profile: &model::Profile, current: Option<&PhysicalTopology>) -> bool {
         let revision = format!("{}:{}", profile.id, profile.content_revision.token());
         if self.revision != revision {
             self.revision = revision;
+            self.returning.clear();
             self.departed = false;
             self.cancelled = false;
         }
@@ -143,9 +200,10 @@ impl RestoreTracker {
             return false;
         };
         if saved != current {
-            self.departed = true;
+            self.departed |= !owner_recovery(saved, current, &mut self.returning);
             return false;
         }
+        self.returning.clear();
         std::mem::take(&mut self.departed)
     }
 }
@@ -204,7 +262,9 @@ impl Node {
                     return Ok(());
                 }
                 let mut next = data.restore_tracker.clone();
-                if !next.observe(&profile, observation.physical_topology.as_ref()) {
+                if !next.observe(&profile, observation.physical_topology.as_ref())
+                    || model::same_content(&profile.content, &observation.snapshot)
+                {
                     data.restore_tracker = next;
                     return Ok(());
                 }
@@ -224,6 +284,9 @@ impl Node {
             .edit_layout_if_current(
                 applied,
                 Box::new(move |layout| {
+                    for p in &target.placements {
+                        layout.set_corner_block(p.device.0, model::corner_block(&target, p.device));
+                    }
                     layout.settings = target.topology;
                     for p in target.placements {
                         layout.place_device(p.device.0, p.origin, p.scale, true);

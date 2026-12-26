@@ -610,6 +610,14 @@ impl Hider {
     pub(crate) fn show_safely(&mut self) {
         self.show_at_kind(None, true);
     }
+    /// Native touch owns position and cursor visibility. Retire the covered
+    /// point so finish_show cannot nudge the first contact even near park.
+    pub(crate) fn uncover_touch(&mut self) {
+        self.show_at(None);
+        self.covered = None;
+        self.safe_show_pending = false;
+    }
+
     pub(crate) fn show_at(&mut self, at: Option<POINT>) {
         self.show_at_kind(at, false);
     }

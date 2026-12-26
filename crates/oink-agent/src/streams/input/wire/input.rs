@@ -121,6 +121,7 @@ fn read_gesture(gesture: View<'_, w::Gesture>) -> v1::Result<n::Gesture> {
                 phase: read_gesture_phase(v.phase()?)?,
                 progress: v.progress()?,
                 velocity: v.velocity()?,
+                inverted: v.inverted()?,
             }
         }
         w::GestureKind::Magnify => {
@@ -229,18 +230,25 @@ pub(super) fn encode(input: &InputMsg, time: Option<n::CaptureTime>, out: &mut [
             unit,
             phase: scroll_phase,
             wheel_steps,
+            inverted,
         } => {
             let steps = wheel_steps.unwrap_or_default();
             let native = [(1, V::F64(steps.x)), (2, V::F64(steps.y))];
-            let body = [
+            let mut body = [
                 (1, V::Uint(source(*kind))),
                 (2, V::F64(*dx)),
                 (3, V::F64(*dy)),
                 (4, V::Uint(amount(*unit))),
                 (5, V::Uint(phase(*scroll_phase))),
                 (103, V::Map(&native)),
+                (104, V::Null),
             ];
-            emit("InputScroll", &body[..if wheel_steps.is_some() { 6 } else { 5 }], out)
+            let mut len = 5 + usize::from(wheel_steps.is_some());
+            if let Some(bit) = inverted {
+                body[len] = (104, V::Bool(*bit));
+                len += 1;
+            }
+            emit("InputScroll", &body[..len], out)
         }
         InputMsg::HeldSync { keys, buttons } => {
             if keys.len() > 256 || buttons.len() > 32 {
@@ -278,21 +286,23 @@ pub(super) fn encode(input: &InputMsg, time: Option<n::CaptureTime>, out: &mut [
             )
         }
         InputMsg::Gesture { source: kind, gesture } => {
-            let mut body = [(0, V::Null); 4];
+            let mut body = [(0, V::Null); 5];
             let (tag, len) = match gesture {
                 n::Gesture::DockSwipe {
                     axis: value,
                     phase,
                     progress,
                     velocity,
+                    inverted,
                 } => {
                     body = [
                         (1, V::Uint(axis(*value))),
                         (2, V::Uint(gesture_phase(*phase))),
                         (3, V::F64(*progress)),
                         (4, V::F64(*velocity)),
+                        (5, V::Bool(inverted.unwrap_or_default())),
                     ];
-                    (0, 4)
+                    (0, 4 + usize::from(inverted.is_some()))
                 }
                 n::Gesture::Magnify { phase, amount } => {
                     body[0] = (1, V::Uint(gesture_phase(*phase)));
@@ -505,6 +515,7 @@ pub(super) fn decode(frame: OpaqueFrame<'_>) -> v1::Result<Packet> {
                     .wheel_steps()?
                     .map(|p| -> v1::Result<_> { Ok(oink_foundation::Point::new(p.x()?, p.y()?)) })
                     .transpose()?,
+                inverted: v.inverted()?,
             }
         ),
         hot::Message::InputHeldSync(v) => decoded!(
@@ -618,6 +629,7 @@ mod tests {
                 unit: ScrollAmount::Lines,
                 phase: n::ScrollPhase::None,
                 wheel_steps: steps,
+                inverted: None,
             };
             roundtrip(input.clone());
             let forwarded = InputMsg::Forwarded {
@@ -644,6 +656,42 @@ mod tests {
     }
 
     #[test]
+    fn optional_mac_direction_survives_forwarding_without_changing_base_values() {
+        for inverted in [None, Some(false), Some(true)] {
+            for input in [
+                InputMsg::Scroll {
+                    source: n::SourceKind::Touchpad,
+                    dx: -3.,
+                    dy: 7.,
+                    unit: ScrollAmount::Reference,
+                    phase: n::ScrollPhase::Began,
+                    wheel_steps: None,
+                    inverted,
+                },
+                InputMsg::Gesture {
+                    source: n::SourceKind::Touchpad,
+                    gesture: n::Gesture::DockSwipe {
+                        axis: n::SwipeAxis::Horizontal,
+                        phase: n::GesturePhase::Ended,
+                        progress: 0.625,
+                        velocity: -1.25,
+                        inverted,
+                    },
+                },
+            ] {
+                roundtrip(InputMsg::Forwarded {
+                    origin: Boot {
+                        device_id: DeviceId([4; 32]),
+                        nonce: [5; 16],
+                    },
+                    hops: 1,
+                    msg: Box::new(roundtrip(input)),
+                });
+            }
+        }
+    }
+
+    #[test]
     fn source_pixel_scroll_preserves_delta_and_phase_on_wire() {
         for phase in [
             n::ScrollPhase::Began,
@@ -658,6 +706,7 @@ mod tests {
                 unit: ScrollAmount::Pixels,
                 phase,
                 wheel_steps: None,
+                inverted: None,
             });
         }
     }
@@ -702,6 +751,7 @@ mod tests {
                 phase: n::GesturePhase::Changed,
                 progress: 0.375,
                 velocity: -0.5,
+                inverted: None,
             },
             n::Gesture::Rotate {
                 phase: n::GesturePhase::Ended,

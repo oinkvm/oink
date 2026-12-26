@@ -648,6 +648,9 @@ impl AgentApi for RemoteApi {
     fn set_ui_preferences(&self, settings: PreferencePatch<UiPreferences>) -> ApiResult<UiPreferences> {
         self.call(Request::SetUiPreferences { settings })
     }
+    fn set_device_name(&self, name: Option<String>) -> ApiResult<()> {
+        self.call(Request::SetDeviceName { name })
+    }
     fn audio_status(&self) -> ApiResult<oink_audio::Status> {
         self.call(Request::AudioStatus)
     }
@@ -730,6 +733,15 @@ impl AgentApi for RemoteApi {
     }
     fn set_screen_remote_gain(&self, screen: ScreenKey, gain: f64) -> ApiResult<()> {
         self.call(Request::SetScreenRemoteGain { screen, gain })
+    }
+    fn set_corner_block(&self, percent: u8) -> ApiResult<()> {
+        self.call(Request::SetCornerBlock { percent })
+    }
+    fn preview_corner_block(&self, percent: Option<u8>) -> ApiResult<()> {
+        self.call(Request::PreviewCornerBlock { percent })
+    }
+    fn set_crossing_resistance(&self, level: CrossingResistance) -> ApiResult<()> {
+        self.call(Request::SetCrossingResistance { level })
     }
 
     fn set_screen_gain(&self, screen: ScreenKey, gain: f64) -> ApiResult<()> {

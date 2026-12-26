@@ -94,8 +94,9 @@ def generate(root, build, source_commit, output_root, previous=None):
                 raise ValueError('public update notes must be approved and committed before packaging')
         annotations = json.loads(path.read_bytes())
         validate_notes(annotations['notes'])
-        if not {'en','zh-Hans','ja','ko'}.issubset(annotations['notes']):
-            raise ValueError('public package notes need en/zh-Hans/ja/ko')
+        # pt-BR is optional; clients show English when a release has no Portuguese notes.
+        if not {'en','zh-Hans','zh-Hant','ja','ko'}.issubset(annotations['notes']):
+            raise ValueError('public package notes need en/zh-Hans/zh-Hant/ja/ko')
         result['notes'] = annotations['notes']
     else:
         if not SHA.fullmatch(source_commit):

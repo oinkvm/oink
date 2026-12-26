@@ -38,6 +38,7 @@ fn include_device(content: &mut ArrangementSnapshot, actual: &ArrangementSnapsho
         .disabled
         .extend(actual.disabled.iter().filter(|b| b.screen.device == device).cloned());
     model::set_screen_shared(content, device, model::screen_shared(actual, device));
+    model::set_corner_block(content, device, model::corner_block(actual, device));
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -45,6 +46,28 @@ pub struct ManualSave {
     pub profile_id: String,
     pub intended: ArrangementSnapshot,
     pub applied: bool,
+}
+
+// The saved desktop can still have a sleeping primary. Map the manual
+// placement back into that desktop, preserving unrelated saved axes.
+fn partial_translation(
+    content: &ArrangementSnapshot,
+    actual: &ArrangementSnapshot,
+    device: DeviceKey,
+) -> Option<oink_foundation::Point> {
+    let saved = content.native.iter().find(|n| n.device == device)?;
+    let live = actual.native.iter().find(|n| n.device == device)?;
+    if live.screens.len() >= saved.screens.len() {
+        return None;
+    }
+    let rect = |s: &NativeScreen| oink_foundation::Rect::new(s.origin.x, s.origin.y, s.size.w, s.size.h);
+    oink_display::layout::native_translation(live.screens.iter().filter_map(|s| {
+        saved
+            .screens
+            .iter()
+            .find(|old| old.screen == s.screen)
+            .map(|old| (rect(old), rect(s)))
+    }))
 }
 
 impl Catalog {
@@ -76,6 +99,7 @@ impl Catalog {
                 continue;
             }
             include_device(&mut content, actual, after.device);
+            let shift = partial_translation(&content, actual, after.device).unwrap_or_default();
             let saved = content
                 .placements
                 .iter_mut()
@@ -83,11 +107,11 @@ impl Catalog {
                 .expect("inserted");
             // A later factual repair is not evidence that this manual field
             // committed (notably when recovering an interrupted operation).
-            if x {
-                saved.origin.x = after.origin.x;
+            if x || (scale && shift.x != 0.0) {
+                saved.origin.x = after.origin.x + shift.x * after.scale;
             }
-            if y {
-                saved.origin.y = after.origin.y;
+            if y || (scale && shift.y != 0.0) {
+                saved.origin.y = after.origin.y + shift.y * after.scale;
             }
             if scale {
                 saved.scale = after.scale;
@@ -153,6 +177,14 @@ impl Catalog {
             if old != want && old != shared {
                 include_device(&mut content, actual, device);
                 model::set_screen_shared(&mut content, device, shared);
+                changed = true;
+            }
+        }
+        for device in actual.placements.iter().map(|p| p.device) {
+            let want = model::corner_block(intended, device);
+            if want != model::corner_block(before, device) && want == model::corner_block(actual, device) {
+                include_device(&mut content, actual, device);
+                model::set_corner_block(&mut content, device, want);
                 changed = true;
             }
         }

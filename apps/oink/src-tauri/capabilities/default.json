@@ -4,7 +4,6 @@
   "description": "Product windows: events, titlebar controls and appearance",
   "windows": [
     "main",
-    "panel",
     "about",
     "quit"
   ],

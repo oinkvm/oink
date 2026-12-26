@@ -39,6 +39,9 @@ pub(crate) struct Accumulator {
     zero_frames: u64,
     nonfinite_samples: u64,
 }
+/// Capture verification uses a lower threshold than post-gain stream idling.
+pub(crate) const SIGNAL_THRESHOLD: f32 = 1e-7;
+
 impl Accumulator {
     pub(crate) fn frame(&mut self, frame: &[f32]) -> bool {
         self.frames += 1;
@@ -47,7 +50,7 @@ impl Accumulator {
         for &sample in frame {
             zero &= sample == 0.0;
             if sample.is_finite() {
-                signal |= sample.abs() > 1e-7;
+                signal |= sample.abs() > SIGNAL_THRESHOLD;
                 let sample = f64::from(sample);
                 self.peak = self.peak.max(sample.abs());
                 self.squares += sample * sample;

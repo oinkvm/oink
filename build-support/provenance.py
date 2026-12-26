@@ -24,7 +24,8 @@ def product_source(relative):
         return False
     if path.parts[0] in ('docs', 'scripts'):
         return False
-    if path.parts[0] == 'tools' and relative != 'tools/generate-paste-menu-icons.py':
+    if (path.parts[0] == 'tools' and relative != 'tools/generate-paste-menu-icons.py'
+            and not relative.startswith('tools/oink-cleanup/')):
         return False
     if path.suffix.lower() == '.md' and path.parts[0] != 'licenses':
         return relative in PRODUCT_DOCUMENTS

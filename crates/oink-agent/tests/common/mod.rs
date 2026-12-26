@@ -250,14 +250,6 @@ pub async fn request(initiator: &Node, responder: &Node) -> (pairing::PairId, St
         .into_iter()
         .find(|r| r.id == pair_id)
         .unwrap();
-    let before_accept = initiator
-        .pairings()
-        .unwrap()
-        .sessions
-        .into_iter()
-        .find(|session| session.id == pair_id)
-        .unwrap()
-        .revision;
     let client = responder.clone();
     let accepted = tokio::task::spawn_blocking(move || client.accept_pairing(request.id, request.revision))
         .await
@@ -267,18 +259,9 @@ pub async fn request(initiator: &Node, responder: &Node) -> (pairing::PairId, St
         matches!(accepted, pairing::PairReply::Value(_)),
         "accept refused: {accepted:?}"
     );
-    // The initiator already shows its code before acceptance. The accept
-    // acknowledgement advances its revision without changing that UI phase;
-    // returning earlier races the next command's expected revision.
-    converge(&[initiator], "initiator received pairing acceptance", || {
-        initiator
-            .pairings()
-            .unwrap()
-            .sessions
-            .iter()
-            .any(|s| s.id == pair_id && s.phase == 1 && s.revision > before_accept)
-    })
-    .await;
+    // The initiator shows its code before acceptance, and Accept leaves that
+    // view and its revision unchanged. Nothing is published to wait for: later
+    // commands stay valid whether or not Accept has arrived yet.
     let code = initiator.pairing_code(pair_id.clone()).unwrap().six_digits;
     converge(&[responder], "responder ready for code", || {
         responder

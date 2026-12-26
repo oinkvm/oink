@@ -138,7 +138,23 @@ impl Node {
                     message: error.to_string(),
                 })?;
         }
-        let apply = self.apply_saved_input_owner(epoch);
+        #[cfg(target_os = "macos")]
+        if patch.get("low_latency_network").is_some() {
+            if let Some(links) = self.inner.links.get() {
+                links
+                    .network_priority()
+                    .set_enabled(self.settings().low_latency_network);
+            }
+            // A standalone local switch must not reapply input transforms,
+            // reset motion state or publish group preferences.
+            if patch.as_object().is_some_and(|fields| fields.len() == 1) {
+                self.emit(crate::api::ApiEvent::InputSettings(crate::agent_api::input_settings(
+                    self,
+                )));
+                return Ok(());
+            }
+        }
+        let apply = self.apply_saved_input_owner(epoch, false);
         let publish = self.publish_owner_preferences();
         self.apply_hotkeys(&self.effective_hotkeys());
         self.emit(crate::api::ApiEvent::InputSettings(crate::agent_api::input_settings(
@@ -269,11 +285,16 @@ impl Node {
             .publish_local_owner(preferences, pause)
             .map_err(|_| Failure::ApplyFailed)
     }
-    pub(crate) fn apply_saved_input_owner(&self, expected_emergency_sequence: u64) -> Result<(), Failure> {
+    fn apply_saved_input_owner(
+        &self,
+        expected_emergency_sequence: u64,
+        explicit_game_selection: bool,
+    ) -> Result<(), Failure> {
         let settings = self.settings();
         let input = self.input_thread().map_err(|_| Failure::ApplyFailed)?;
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         input.send(InputCommand::ApplyOwnerPreferences {
+            explicit_game_selection,
             routing: settings.routing.clone(),
             accept_contacts: settings.accept_contacts,
             input_transform: settings.input_transform.clone(),
@@ -490,8 +511,11 @@ impl Node {
             };
             let owner_changed = field(item.revision())? != expected;
             let applied = released.and(policy_apply).and(global_apply).and_then(|()| {
-                if owner_changed {
-                    self.apply_saved_input_owner(emergency_sequence)
+                // A shortcut changes this device's runtime mode without changing option 18.
+                // Fence even a same-value selection before returning the durable NoChange.
+                let explicit_game_selection = option == dto::LocalOption::GameModePreference;
+                if owner_changed || explicit_game_selection {
+                    self.apply_saved_input_owner(emergency_sequence, explicit_game_selection)
                 } else {
                     Ok(())
                 }

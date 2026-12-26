@@ -42,6 +42,16 @@ def locate(packages, platform):
     return records[0]
 
 
+CLEANUP = 'OinkCleanup.exe'
+
+
+def cleanup_asset(directory):
+    tool = directory / CLEANUP
+    if tool.is_symlink() or not tool.is_file() or not tool.stat().st_size:
+        raise ValueError(f'{CLEANUP} required')
+    return dict(name=CLEANUP, size=tool.stat().st_size, sha256=digest(tool))
+
+
 def stage(packages, output, platform, build, commit):
     path = locate(packages, platform)
     record = json.loads(path.read_text())
@@ -71,6 +81,10 @@ def stage(packages, output, platform, build, commit):
     record['artifacts'] = [a for a in record['artifacts'] if Path(a['name']).suffix in ('.dmg', '.msi', '.zip')]
     if sorted(Path(a['name']).suffix for a in record['artifacts']) != (['.dmg', '.zip'] if platform.startswith('macos') else ['.msi']):
         raise ValueError('expected Mac DMG + Sparkle ZIP, or Windows MSI')
+    if platform == 'windows':
+        # Keep the update feed and optional MSI signing record MSI-only.
+        record['cleanup'] = cleanup_asset(path.parent)
+        shutil.copy2(path.parent / CLEANUP, output / CLEANUP)
     record.update(built_commit=commit, reporting=proof)
     (output / f'release-{"macos-x64" if platform.startswith("macos") and record.get("architecture") == "x64" else platform}.json').write_text(json.dumps(record, indent=2) + '\n')
 
@@ -102,6 +116,12 @@ def assemble(downloads, output, build, commit):
                 raise ValueError('final package hash/size mismatch')
             shutil.copy2(source, output / source.name)
             artifacts.append(a)
+        if platform == 'windows':
+            tool = cleanup_asset(path.parent)
+            if record.pop('cleanup', None) != tool:
+                raise ValueError(f'{CLEANUP} hash/size mismatch')
+            shutil.copy2(path.parent / CLEANUP, output / CLEANUP)
+            artifacts.append(tool)
         records[platform] = record
     release = dict(schema=1, product=IDENTITY['name'], version=IDENTITY['version'], build=build,
                    built_commit=commit, source_tree_sha256=source_tree_sha256(), platforms=records, artifacts=artifacts)
@@ -124,6 +144,11 @@ def publish(directory, commit, notes):
     record = json.loads((directory / 'release.json').read_text())
     if record['built_commit'] != commit:
         raise ValueError('release commit differs from built commit')
+    tool = cleanup_asset(directory)
+    sums = directory / 'SHA256SUMS'
+    if ([a for a in record['artifacts'] if a['name'] == CLEANUP] != [tool] or not sums.is_file()
+            or f"{tool['sha256']}  {CLEANUP}" not in sums.read_text().splitlines()):
+        raise ValueError(f'{CLEANUP} and its checksum required')
     files = [directory / a['name'] for a in record['artifacts']] + [directory / 'release.json', directory / 'SHA256SUMS']
     subprocess.run(['gh', 'release', 'create', tag, '--draft', '--target', commit, '--title', 'Oink ' + IDENTITY['version'], '--notes-file', str(notes), *map(str, files)], check=True)
 

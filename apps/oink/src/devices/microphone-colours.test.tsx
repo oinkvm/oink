@@ -28,13 +28,13 @@ it.each(['light','dark'] as const)('%s source glyph, send badge and volume share
   expect(rows[1].querySelector('[role="slider"]')?.getAttribute('aria-valuemax')).toBe('200');
 });
 
-it.each((['light','dark'] as const).flatMap(theme=>(['device','tray'] as const).map(surface=>({theme,surface}))))('$theme $surface menu uses the accent microphone row and retains controls',async({theme,surface})=>{
+it.each(['light','dark'] as const)('%s device menu uses the accent microphone row and retains controls',async(theme)=>{
   setLanguage('en');const noop=()=>{}, microphone=vi.fn();
   render(<OinkProvider defaultTheme={theme} defaultMotion="reduced"><SideContextMenu devices={[device]} requests={[]} nearby={[]}
     onShare={noop} onMicrophone={microphone} onGameMode={noop} onPause={noop} onLeave={noop} onEditAddress={noop}
-    onShowWindow={noop} onAbout={noop} onQuit={noop} onSpeaker={noop} onAccept={noop} onReject={noop} onPair={noop} onBlock={noop}
+    onSpeaker={noop} onAccept={noop} onReject={noop} onPair={noop} onBlock={noop}
     onHideScreen={noop} onScreensHidden={noop}>
-      <button data-ctx={surface==='tray'?'tray:':'device:source'}>Open</button>
+      <button data-ctx="device:source">Open</button>
   </SideContextMenu></OinkProvider>);
   fireEvent.contextMenu(screen.getByRole('button',{name:'Open'}));
   const input=await screen.findByRole('menuitem',{name:'Input devices'});

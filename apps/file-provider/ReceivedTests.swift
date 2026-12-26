@@ -12,13 +12,18 @@ import Darwin
         try consumerPreventsMaintenance(in: root.appendingPathComponent("consumer"))
         try emptyContainers(in: root.appendingPathComponent("empty"))
         try testReceivedHierarchyAndDates(in: root.appendingPathComponent("dates"))
+        for count in [64, 128] {
+            try usageReads(in: root.appendingPathComponent("usage-\(count)"), count: count)
+        }
+        try deletingUnopenedChildren(in: root.appendingPathComponent("delete-children"))
+        try directoryPageReads(in: root.appendingPathComponent("page-reads"))
         try directoryHandoffUsesReceivedVersion(in: root.appendingPathComponent("handoff-version"))
         try pinningSurvivesOldOverlay(in: root.appendingPathComponent("pinning"))
         try localEditRejectsLateSourceHandoff(in: root.appendingPathComponent("local-edit"))
         let record=Record(id:"batch-1",parent:"batch-root",name:"fixture",directory:false,size:4,modified:nil,node:1)
         let catalog=Catalog(token:"",port:0,records:[Record(id:"batch-root",parent:NSFileProviderItemIdentifier.rootContainer.rawValue,name:"batch",directory:true,size:nil,modified:nil,node:nil),record],received_at:1000)
         try JSONEncoder().encode(catalog).write(to:root.appendingPathComponent("batch.json"))
-        try assertCacheMutation { try receivedHandoff(record,in:root,at:Date(timeIntervalSince1970:100)) }
+        _ = try assertCacheMutation { try receivedHandoff(record,in:root,at:Date(timeIntervalSince1970:100)) }
         let stored=try readReceived("batch",in:root)[record.id]!
         precondition(stored.received_at==1000,"age starts at delivery, not first fetch")
         let protected=try receivedProtected("batch",in:root);precondition(protected)
@@ -315,6 +320,144 @@ import Darwin
         precondition(Item(hidden).itemVersion.metadataVersion != Item(spare).itemVersion.metadataVersion)
         precondition(stock.scoped(to: .rootContainer).filter { !Item($0).fileSystemFlags.contains(.hidden) }.map(\.id) == [source])
     }
+    static func usageReads(in root: URL, count: Int) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let parent = Record(id: "usage-root", parent: NSFileProviderItemIdentifier.rootContainer.rawValue,
+                            name: "batch", directory: true, size: nil, modified: nil, node: nil)
+        let files = (1...count).map { n in
+            Record(id: "usage-\(n)", parent: parent.id, name: "file-\(n)", directory: false,
+                   size: UInt64(n), modified: nil, node: UInt64(n))
+        }
+        let catalog = Catalog(token: "", port: 0, records: [parent] + files, received_at: 1234)
+        try JSONEncoder().encode(catalog).write(to: root.appendingPathComponent("usage.json"))
+        let overlay = root.appendingPathComponent("usage.received")
+        let saved = Dictionary(uniqueKeysWithValues: files.map {
+            ($0.id, ReceivedEntry(record: $0, received_at: 1234, handed_off: true, materialized: true, deleted: false))
+        })
+        try JSONEncoder().encode(saved).write(to: overlay)
+        let start = RecordDecodeTestProbe.count, writes = CacheMutationTestProbe.count
+        var usage = try ReceivedUsageIndex(in: root)
+        var protection = ReceivedProtectionIndex()
+        for file in files {
+            let entry = try usage.entry(file.id)!
+            precondition(entry.record == file.withCreationDate(1234) && entry.received_at == 1234)
+            precondition(entry.materialized && entry.handed_off)
+            try usage.markMaterialized(entry)
+            let protected = try protection.contains("usage", in: root)
+            precondition(protected)
+        }
+        // Initial catalog + overlay, one usage overlay, one protection catalog + overlay.
+        precondition(RecordDecodeTestProbe.count - start == 5 * count + 2)
+        precondition(CacheMutationTestProbe.count == writes)
+
+        // Simulate changes between getUserVisibleURL and the locked merge.
+        try FileManager.default.removeItem(at: overlay)
+        let first = try usage.entry(files[0].id)!
+        let second = try usage.entry(files[1].id)!
+        precondition(!first.materialized && first.received_at == 1234)
+        let renamed = Record(id: files[0].id, parent: parent.id, name: "renamed", directory: false,
+                             size: files[0].size, modified: nil, node: files[0].node)
+        _ = try receivedModify(Item(renamed), fields: [.filename], contents: nil, in: root)
+        try receivedDelete([files[1].id], in: root)
+        try usage.markMaterialized(first)
+        try usage.markMaterialized(second)
+        let latest = try readReceived("usage", in: root)
+        precondition(latest[first.record.id]?.record.name == renamed.name && latest[first.record.id]?.materialized == true)
+        precondition(latest[second.record.id]?.deleted == true && latest[second.record.id]?.materialized == false)
+        try receivedDelete([first.record.id], in: root)
+        let after = try protection.contains("usage", in: root)
+        let fresh = try receivedProtected("usage", in: root)
+        precondition(!after && after == fresh)
+    }
+
+    static func deletingUnopenedChildren(in root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let children = (1...1024).map { index in
+            Record(id: "batch-\(index)", parent: "batch-root", name: "item-\(index)", directory: false,
+                   size: 1, modified: nil, node: UInt64(index))
+        }
+        let catalog = Catalog(token: "", port: 0, records: children, received_at: 1234)
+        try JSONEncoder().encode(catalog).write(to: root.appendingPathComponent("batch.json"))
+        try receivedHandoff(children[0], in: root)
+        let before = RecordDecodeTestProbe.count
+        try receivedDelete(children.map(\.id) + ["batch-unknown"], in: root)
+        precondition(RecordDecodeTestProbe.count - before == children.count + 1)
+        let deleted = try readReceived("batch", in: root)
+        precondition(deleted.count == children.count && deleted[children[0].id]?.handed_off == true)
+        for child in children {
+            let entry = deleted[child.id]!
+            precondition(entry.deleted && entry.record == child && entry.received_at == 1234)
+        }
+    }
+
+    static func directoryPageReads(in root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = Record(id: "sourceA", parent: NSFileProviderItemIdentifier.rootContainer.rawValue,
+                            name: "source", directory: true, size: nil, modified: 1, node: nil)
+        let directory = Record(id: "batch-1", parent: source.id, name: "folder", directory: true,
+                               size: nil, modified: 1, node: 1)
+        func child(_ n: Int, in parent: Record, name: String? = nil) -> Record {
+            Record(id: "batch-\(n)", parent: parent.id, name: name ?? "file-\(n)", directory: false,
+                   size: 1, modified: 1, node: UInt64(n))
+        }
+        func entry(_ record: Record, deleted: Bool = false) -> ReceivedEntry {
+            ReceivedEntry(record: record, received_at: 1, handed_off: true, materialized: true, deleted: deleted)
+        }
+        func save<T: Encodable>(_ value: T, _ name: String) throws {
+            try JSONEncoder().encode(value).write(to: root.appendingPathComponent(name), options: .atomic)
+        }
+        let children = (2...1025).map { child($0, in: directory) }
+        let moved = child(2000, in: source)
+        try save(Catalog(token: "", port: 0, records: [source]), "sourceA.json")
+        try save(Catalog(token: "", port: 0, records: [directory, moved] + children), "batch.json")
+        try save([source.id: entry(source)], "sourceA.received")
+        var overlay = [children[0].id: entry(children[0])]
+        try save(overlay, "batch.received")
+
+        for count in [1, 64, 1024] {
+            let page = DirectoryListing(records: Array(children.prefix(count).reversed()), next: nil, version: 9)
+            let before = RecordDecodeTestProbe.count
+            let result = try receivedDirectoryListing(page, directory: directory, in: root)
+            // Two catalogs and two overlays, independent of page size.
+            precondition(RecordDecodeTestProbe.count - before == children.count + 3 + 2)
+            precondition(result.records == page.records && result.next == nil && result.version == 9)
+        }
+
+        let imported = Record(id: "batch-local-1", parent: directory.id, name: "import", directory: false,
+                              size: 1, modified: 1, node: nil)
+        overlay[imported.id] = entry(imported)
+        overlay[moved.id] = entry(child(2000, in: directory))
+        try save(overlay, "batch.received")
+        let cursor = DirectoryCursor(version: 9, offset: 1)
+        let first = try receivedDirectoryListing(DirectoryListing(records: [children[0]], next: cursor, version: 9),
+                                                 directory: directory, in: root)
+        precondition(first.records == [children[0]] && first.next == cursor)
+        // Changes between pages must replace the view, including earlier children
+        // with an overlay that should not be appended again on the final page.
+        overlay[children[1].id] = entry(children[1], deleted: true)
+        overlay[children[2].id] = entry(child(4, in: source))
+        let renamed = child(5, in: directory, name: "edited")
+        overlay[renamed.id] = entry(renamed)
+        try save(overlay, "batch.received")
+        let last = DirectoryListing(records: Array(children.dropFirst()), next: nil, version: 9)
+        let result = try receivedDirectoryListing(last, directory: directory, in: root)
+        let expected = [renamed] + Array(children.dropFirst(4)) + [child(2000, in: directory), imported]
+        precondition(result.records == expected && result.next == nil && result.version == 9)
+
+        let link = Record(id: "batch-link", parent: directory.id, name: "link", directory: false,
+                          size: 9, modified: nil, node: 2222, symlink_target: "../target")
+        let links = DirectoryListing(records: [link], next: nil, version: 9)
+        let listed = try receivedDirectoryListing(links, directory: directory, in: root)
+        precondition(listed.records.first == link)
+        try save([source.id: entry(source, deleted: true)], "sourceA.received")
+        do {
+            _ = try receivedDirectoryListing(last, directory: directory, in: root)
+            preconditionFailure("a deleted source ancestor was ignored")
+        } catch {
+            precondition((error as NSError).code == NSFileProviderError.noSuchItem.rawValue)
+        }
+    }
+
     static func directoryHandoffUsesReceivedVersion(in root: URL) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let old = Record(id: "batch-1", parent: "batch-root", name: "empty", directory: true, size: nil, modified: nil, node: 1, version: 1)
@@ -323,6 +466,23 @@ import Darwin
         try receivedDirectoryHandoff(old, in: root)
         let received = try readReceived("batch", in: root)[old.id]!
         precondition(received.handed_off && received.record.version == 9 && received.record.children == 0)
+
+        // A previous handoff or a local move does not constitute a local rename.
+        let destination = Record(id: "batch-2", parent: old.parent, name: "target", directory: true,
+                                 size: nil, modified: nil, node: 2)
+        let moved = Record(id: old.id, parent: destination.id, name: old.name, directory: true,
+                           size: nil, modified: nil, node: old.node)
+        try JSONEncoder().encode(Catalog(token: "", port: 0, records: [current, destination], received_at: 1))
+            .write(to: root.appendingPathComponent("batch.json"))
+        _ = try receivedModify(Item(moved), fields: [.parentItemIdentifier], contents: nil, in: root)
+        let source = Record(id: old.id, parent: old.parent, name: "source-renamed", directory: true,
+                            size: nil, modified: nil, node: old.node, version: 10, children: 1)
+        try JSONEncoder().encode(Catalog(token: "", port: 0, records: [source, destination], received_at: 1))
+            .write(to: root.appendingPathComponent("batch.json"))
+        try receivedDirectoryHandoff(moved, in: root)
+        let refreshed = try receivedOverlay(source, in: root)!
+        precondition(refreshed.name == source.name && refreshed.parent == destination.id)
+        precondition(refreshed.version == source.version && refreshed.children == source.children)
     }
 
 }

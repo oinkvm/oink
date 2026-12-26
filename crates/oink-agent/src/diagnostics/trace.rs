@@ -426,6 +426,11 @@ impl Scalars {
             )
         } else if self.4 == "oink_microphone_routing" {
             f.name() == "to_device_key" && (0.0..281_474_976_710_656.0).contains(&v)
+        } else if self.2 == "oink_left_drag_diagnostics" {
+            matches!(
+                f.name(),
+                "number_available" | "eligible" | "down_number" | "drag_number"
+            )
         } else if self.2 == "oink_touchpad_diagnostics" {
             matches!(
                 f.name(),
@@ -527,6 +532,7 @@ impl Scalars {
                     | "dropped"
                     | "os_error"
                     | "os_error_known"
+                    | "datagram_bytes"
                     | "duration_ms"
                     | "choice_counter"
                     | "choice_watermark"
@@ -662,7 +668,10 @@ impl Scalars {
 }
 impl Visit for Scalars {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if matches!(self.2, "oink_windows_external_input" | "oink_touchpad_diagnostics") {
+        if matches!(
+            self.2,
+            "oink_windows_external_input" | "oink_touchpad_diagnostics" | "oink_left_drag_diagnostics"
+        ) {
             return;
         }
         // Only these audited Option<bool>/Option<u32>/CGError callsite fields use Debug.
@@ -728,7 +737,10 @@ impl Visit for Scalars {
         }
         if matches!(
             self.2,
-            "oink_overlay_diagnostics" | "oink_windows_external_input" | "oink_touchpad_diagnostics"
+            "oink_overlay_diagnostics"
+                | "oink_windows_external_input"
+                | "oink_touchpad_diagnostics"
+                | "oink_left_drag_diagnostics"
         ) {
             return;
         }
@@ -888,6 +900,7 @@ impl Visit for Scalars {
                     value,
                     "none"
                         | "host_unreachable"
+                        | "would_block"
                         | "wrong_route"
                         | "connection_mismatch"
                         | "boot_mismatch"
@@ -1110,6 +1123,7 @@ pub(crate) fn bundle_only_target(target: &str) -> bool {
             | "oink_auto_unlock_diagnostics"
             | "oink_windows_external_input"
             | "oink_touchpad_diagnostics"
+            | "oink_left_drag_diagnostics"
     )
 }
 fn safe_os_version(module: &str, value: &str) -> bool {
@@ -1225,6 +1239,7 @@ fn record_event(event: &TraceEvent<'_>, rs: &[Weak<Inner>]) {
     // Native read boundaries are DEBUG in ordinary logs but retain their exact
     // numeric request/timing evidence in the independent flight recorder.
     let detailed = m.target() == "oink_dnd_read"
+        || m.target() == "oink_left_drag_diagnostics"
         // These reviewed, bounded samples are emitted on the ordinary audio
         // reporter/permission observer. Output samples have no `concealed` field. Testing
         // only Scalars used to hide that DEBUG admission discarded every one.
@@ -1325,6 +1340,42 @@ mod tests {
         );
     }
     use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn left_drag_diagnostics_keep_signed_numbers_and_missing_state_without_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = super::super::tests::isolated(dir.path().into(), DeviceId([94; 32]), None, true).unwrap();
+        recorder.wait_recovery();
+        let subscriber = tracing_subscriber::registry().with(scoped(&recorder));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "oink_left_drag_diagnostics", number_available = false,
+                down_number = None::<i64>, eligible = true);
+            tracing::debug!(target: "oink_left_drag_diagnostics", number_available = true,
+                down_number = Some(-32459_i64), drag_number = -32459_i64, x = 123, title = "PRIVATE");
+        });
+        let rows: Vec<_> = std::iter::from_fn(|| recorder.inner.queue.load().pop())
+            .filter_map(|row| match row.event {
+                Event::Log {
+                    module, fields, labels, ..
+                } if module == "oink_left_drag_diagnostics" => {
+                    assert!(labels.is_empty());
+                    Some(fields)
+                }
+                _ => None,
+            })
+            .collect();
+        recorder.shutdown();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], [("number_available".into(), 0.), ("eligible".into(), 1.)]);
+        assert_eq!(
+            rows[1],
+            [
+                ("number_available".into(), 1.),
+                ("down_number".into(), -32459.),
+                ("drag_number".into(), -32459.)
+            ]
+        );
+    }
 
     #[test]
     fn auto_unlock_diagnostic_scalars_keep_lock_state_source_and_gate_reason() {
@@ -1987,6 +2038,9 @@ mod tests {
             tracing::warn!(target: "oink_link_diagnostics", kind = "udp_send", stage = "kernel",
                 result = "dropped", reason = "host_unreachable", os_error = 65i32, os_error_known = true,
                 destination = "203.0.113.7:47470", src_ip = "203.0.113.8", error = "PRIVATE ERROR /PRIVATE/PATH");
+            tracing::warn!(target: "oink_link_diagnostics", kind = "udp_send", stage = "kernel",
+                result = "completed", reason = "would_block", os_error = 35i32, os_error_known = true,
+                datagram_bytes = 1200usize, dropped = 3u64, elapsed_ms = 1.25);
             tracing::info!(target: "oink_link_diagnostics", stage = "/PRIVATE/PATH", reason = "PRIVATE ERROR", operation = "203.0.113.7:47470", network_path = "/PRIVATE/PATH");
         });
         let mut rows = Vec::new();
@@ -2012,11 +2066,23 @@ mod tests {
         ] {
             assert!(text.contains(field), "missing {field}");
         }
-        let send = rows.iter().find(|row| matches!(&row.event, Event::Log {labels,..} if labels.contains(&("kind".into(),"udp_send".into())))).expect("UDP send error survives projection");
+        let send = rows.iter().find(|row| matches!(&row.event, Event::Log {labels,..} if labels.contains(&("kind".into(),"udp_send".into())) && labels.contains(&("reason".into(),"host_unreachable".into())))).expect("UDP send error survives projection");
         let text = serde_json::to_string(send).unwrap();
         for field in ["kernel", "dropped", "host_unreachable", "os_error", "65"] {
             assert!(text.contains(field), "missing {field}");
         }
+        assert!(
+            rows.iter()
+                .any(|row| matches!(&row.event, Event::Log { fields, labels, .. }
+                if labels.contains(&("kind".into(), "udp_send".into()))
+                    && labels.contains(&("reason".into(), "would_block".into()))
+                    && labels.contains(&("result".into(), "completed".into()))
+                    && fields.contains(&("os_error".into(), 35.))
+                    && fields.contains(&("datagram_bytes".into(), 1200.))
+                    && fields.contains(&("dropped".into(), 3.))
+                    && fields.contains(&("elapsed_ms".into(), 1.25)))),
+            "UDP send recovery survives diagnostic projection"
+        );
         assert!(
             rows.iter().any(|row| matches!(&row.event, Event::Log { labels, .. }
             if labels.contains(&("kind".into(), "input_wait".into()))

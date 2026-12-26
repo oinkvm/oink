@@ -28,8 +28,9 @@ mod thumbnail;
 pub(crate) fn run_native_linked_promise_tests() {
     if std::env::args().any(|arg| arg == "--lazy-clipboard") {
         clipboard_files::run_native();
-    } else {
-        dnd::proxy::linked_tests::run();
+    } else if !content::run_native_late_promise_reader() && !dnd::proxy::linked_tests::run() {
+        content::run_native_late_promise();
+        dnd::proxy::linked_tests::run_late_promise();
     }
 }
 

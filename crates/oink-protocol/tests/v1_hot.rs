@@ -391,3 +391,76 @@ fn diagnostic_kind_preflight_borrows_the_event_discriminator() {
     let bytes = v1::cbor::encode_map(&raw, v1::limits::DIAGNOSTIC_SEGMENT).unwrap();
     zero_alloc(|| <DiagnosticEvent as WireDto>::preflight(&mut minicbor::Decoder::new(&bytes), 0)).unwrap();
 }
+
+#[test]
+fn captured_motion_and_packets_match_frozen_frames_and_original_validation() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1");
+    let motion = [(1, V::Uint(1)), (2, V::F64(1.0)), (3, V::F64(1.0))];
+    let mut packet = [
+        (1, V::Uint(1)),
+        (2, V::Uint(1)),
+        (3, V::Uint(1)),
+        (4, V::Uint(1)),
+        (5, V::Bool(false)),
+        (6, V::Bytes(&[])),
+    ];
+    let mut out = [0; 4096];
+    for (id, fields) in [(0x0201, &motion[..]), (0x0604, &packet[..]), (0x0618, &packet[..])] {
+        let expected = support::unhex(
+            std::fs::read_to_string(root.join(format!("{id:04x}.hex")))
+                .unwrap()
+                .trim(),
+        );
+        let len = zero_alloc(|| hot::encode_into(id, fields, &mut out, expected.len())).unwrap();
+        assert_eq!(&out[..len], expected);
+        assert_eq!(
+            hot::encode_into(id, fields, &mut out, len - 1).unwrap_err().code,
+            ErrorCode::LimitExceeded
+        );
+    }
+    // Compare the generated checks with a full receiver pass, even on errors.
+    let mut compare = |id, fields: &[(u32, V<'_>)]| {
+        let result = hot::encode_into(id, fields, &mut out, 4096);
+        let frame = OpaqueFrame::parse_prefix(&out, 4096).unwrap().unwrap();
+        assert_eq!(result, hot::Message::decode(frame).map(|_| frame.bytes().len()));
+    };
+    let identity = [(1, V::Text(ED25519)), (2, V::Bytes(&[7; 32]))];
+    let boot = [(1, V::Map(&identity)), (2, V::Bytes(&[8; 16]))];
+    let mut forwarded = [
+        motion[0],
+        motion[1],
+        motion[2],
+        (100, V::Map(&boot)),
+        (101, V::Uint(1)),
+        (102, V::Uint(u32::MAX.into())),
+    ];
+    compare(0x0201, &forwarded);
+    forwarded[4].1 = V::Uint(256);
+    compare(0x0201, &forwarded);
+    compare(0x0201, &motion[..2]);
+    for id in [0x0604, 0x0618] {
+        packet[5].1 = V::Bytes(&[0; 961]);
+        compare(id, &packet);
+        compare(id, &packet[..5]);
+    }
+}
+
+#[test]
+fn spliced_maps_keep_full_validation_even_in_unknown_fields() {
+    use hot::BorrowValue;
+    for bytes in [&[0xa0][..], &[0xa0, 0xf6][..]] {
+        let map = v1::RawMap::read_borrowed(bytes).unwrap();
+        let nested = [V::Encoded(map)];
+        let fields = [
+            (1, V::Uint(1)),
+            (2, V::F64(1.0)),
+            (3, V::F64(2.0)),
+            (900, V::Array(&nested)),
+        ];
+        let mut out = [0; 128];
+        let result = hot::encode_into(0x0201, &fields, &mut out, 128);
+        let frame = OpaqueFrame::parse_prefix(&out, 128).unwrap().unwrap();
+        assert_eq!(result, hot::Message::decode(frame).map(|_| frame.bytes().len()));
+        assert_eq!(result.is_ok(), bytes.len() == 1);
+    }
+}

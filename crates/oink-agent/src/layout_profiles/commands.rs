@@ -27,11 +27,17 @@ fn snapshot(state: &LayoutProfilesState) -> Result<ArrangementSnapshot> {
 struct ManualLayoutDelta {
     placements: Vec<(crate::api::Placement, crate::api::Placement)>,
     size_sources: Vec<(oink_display::layout::ScreenId, oink_display::layout::SizeSource)>,
+    corner_blocks: Vec<(DeviceKey, u8)>,
     topology: Option<oink_display::layout::LayoutSettings>,
 }
 impl ManualLayoutDelta {
     fn between(before: &oink_display::layout::Layout, after: &oink_display::layout::Layout) -> Self {
         let devices = after.screens.iter().map(|s| s.id.device).collect::<BTreeSet<_>>();
+        let corner_blocks = devices
+            .iter()
+            .map(|device| (DeviceKey(*device), after.corner_block(*device)))
+            .filter(|(device, percent)| before.corner_block(device.0) != *percent)
+            .collect();
         let placements = devices
             .into_iter()
             .filter_map(|device| {
@@ -53,6 +59,7 @@ impl ManualLayoutDelta {
             .collect();
         Self {
             placements,
+            corner_blocks,
             size_sources: after
                 .screens
                 .iter()
@@ -68,6 +75,10 @@ impl ManualLayoutDelta {
             .iter()
             .any(|(p, _)| layout.device_transform(p.device.0).is_none())
             || self.size_sources.iter().any(|(id, _)| layout.screen(id).is_none())
+            || self
+                .corner_blocks
+                .iter()
+                .any(|(device, _)| layout.device_transform(device.0).is_none())
         {
             return false;
         }
@@ -85,6 +96,9 @@ impl ManualLayoutDelta {
                 .find(|s| &s.id == id)
                 .expect("checked screen")
                 .size_source = *source;
+        }
+        for (device, percent) in &self.corner_blocks {
+            layout.set_corner_block(device.0, *percent);
         }
         if let Some(topology) = &self.topology {
             layout.settings = topology.clone();
@@ -135,6 +149,9 @@ impl Node {
                         .find(|p| p.device == old.device)
                         .ok_or_else(|| profile_api_error(stale()))?;
                     patch_transform(&mut p.origin, &mut p.scale, old, new);
+                }
+                for (device, percent) in &intended_delta.corner_blocks {
+                    model::set_corner_block(&mut intended, *device, *percent);
                 }
                 if let Some(topology) = intended_delta.topology {
                     intended.topology = topology;
@@ -737,19 +754,9 @@ impl Node {
         {
             let mut data = lock(&self.inner.profiles.data);
             let mut catalog = data.catalog.clone().expect("catalog initialized");
-            let old_version = catalog.version.clone();
-            Self::autosave_operation(&mut catalog, &mut operation, self.id().into())?;
-            if catalog.version != old_version {
-                let topology = self.observe_profiles()?.physical_topology;
-                if let Some(save) = &operation.manual_save {
-                    catalog
-                        .profiles
-                        .iter_mut()
-                        .find(|p| p.id == save.profile_id)
-                        .unwrap()
-                        .saved_topology = topology;
-                }
-            }
+            Self::autosave_operation(&mut catalog, &mut operation, self.id().into(), || {
+                Ok(self.observe_profiles()?.physical_topology)
+            })?;
             let mut operations = data.operations.clone();
             if let Some(old) = operations.iter_mut().find(|old| old.id == operation.id) {
                 *old = operation.clone();
@@ -766,29 +773,12 @@ impl Node {
                     data.unknown.remove(&old.id);
                 }
             }
-            let receipts = super::store::Operations {
-                operations: operations.clone(),
-                digests: data.operation_digests.clone(),
-                unknown: data
-                    .unknown
-                    .iter()
-                    .flat_map(|(id, requests)| {
-                        requests.iter().map(move |(device, request)| {
-                            use oink_protocol::v1::schema::WireDto;
-                            Ok((
-                                id.clone(),
-                                *device,
-                                request.encode(model::MAX_BYTES).map_err(wire::invalid)?,
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            };
+            let receipts = data.receipts(operations)?;
             // One atomic envelope publishes the autosaved catalog and completed
             // receipt together. Running receipts retain intent for crash recovery.
             super::store::save_with_operations(&self.inner.data_dir, &catalog, &receipts)?;
             data.catalog = Some(catalog);
-            data.operations = operations;
+            data.operations = receipts.operations;
         }
         self.inner.profiles.wake.notify_waiters();
         let state = self.profile_snapshot()?;
@@ -801,18 +791,20 @@ impl Node {
         self.emit(ApiEvent::LayoutProfiles(state));
         Ok(())
     }
+    /// True when the manual-save receipt advanced, even for a no-op delta.
     pub(super) fn autosave_operation(
         catalog: &mut model::Catalog,
         op: &mut LayoutOperation,
         writer: DeviceKey,
-    ) -> Result<()> {
+        observe: impl FnOnce() -> Result<Option<super::topology::PhysicalTopology>>,
+    ) -> Result<bool> {
         if matches!(op.status, OperationStatus::Running | OperationStatus::OutcomeUnknown) {
-            return Ok(());
+            return Ok(false);
         }
         if let (Some(save), Some(after)) = (&mut op.manual_save, &op.after)
             && !save.applied
         {
-            *catalog = catalog.autosave_manual(
+            let mut next = catalog.autosave_manual(
                 writer,
                 &save.profile_id,
                 &op.before,
@@ -820,9 +812,19 @@ impl Node {
                 after,
                 crate::layout_sync::now_ms(),
             )?;
+            if next.version != catalog.version {
+                let previous = catalog.profile(&save.profile_id)?;
+                next.profiles
+                    .iter_mut()
+                    .find(|p| p.id == save.profile_id)
+                    .expect("saved profile")
+                    .saved_topology = super::topology::manual_topology(previous, observe()?);
+                *catalog = next;
+            }
             save.applied = true;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
     fn apply_profile_plan(
         &self,
@@ -990,16 +992,32 @@ impl Node {
             .map_err(unavailable)?
             .edit_layout(
                 Box::new(move |layout| {
+                    let resistance = layout.settings.crossing_resistance;
                     layout.settings = target.topology.clone();
+                    // Set in Settings, like the corner blocks below: a canvas edit
+                    // must not revert a value that arrived while it was running.
+                    if kind != OperationKind::Load
+                        && target.topology.crossing_resistance == before.topology.crossing_resistance
+                    {
+                        layout.settings.crossing_resistance = resistance;
+                    }
                     // Offline geometry is retained drawing data. Online native geometry
                     // comes exclusively from each owner's observed ConfigFacts/layout.
                     for s in &mut layout.screens {
-                        s.device_hidden = !model::screen_shared(&target, DeviceKey(s.id.device));
-                        s.device_visibility_known = true;
+                        // Placement-only edits must not turn unknown visibility into
+                        // an explicit show, or revert a newer remote hide while the
+                        // native operation was running. Load deliberately restores it.
+                        let device = DeviceKey(s.id.device);
+                        let shared = model::screen_shared(&target, device);
+                        if kind == OperationKind::Load || shared != model::screen_shared(&before, device) {
+                            s.device_hidden = !shared;
+                            s.device_visibility_known = true;
+                        }
                         if let Some(bit) = target
                             .disabled
                             .iter()
                             .find(|bit| bit.screen.device.0 == s.id.device && bit.screen.display == s.id.display)
+                            && (kind == OperationKind::Load || !before.disabled.contains(bit))
                         {
                             s.screen_hidden = bit.disabled;
                             s.screen_visibility_known = true;
@@ -1015,6 +1033,12 @@ impl Node {
                             s.local.y = n.origin.y;
                             s.local.w = n.size.w;
                             s.local.h = n.size.h;
+                        }
+                    }
+                    for p in &target.placements {
+                        let percent = model::corner_block(&target, p.device);
+                        if kind == OperationKind::Load || percent != model::corner_block(&before, p.device) {
+                            layout.set_corner_block(p.device.0, percent);
                         }
                     }
                     for p in target.placements {

@@ -14,6 +14,7 @@ mod arrangement;
 mod dpi;
 mod edid;
 mod enumerate;
+mod modes;
 mod visibility;
 mod wallpaper;
 mod watch;
@@ -25,9 +26,7 @@ use oink_foundation::display::DisplayInfo;
 use crate::{ChangeHandler, DisplayBackend, DisplayError};
 
 pub(crate) fn backend() -> Result<Box<dyn DisplayBackend>, DisplayError> {
-    if let Err(msg) = dpi::ensure_process_per_monitor_v2() {
-        tracing::warn!("{msg}");
-    }
+    dpi::set_process_per_monitor_v2();
     Ok(Box::new(WinDisplay::default()))
 }
 
@@ -62,6 +61,7 @@ impl DisplayBackend for WinDisplay {
         }
     }
     fn initialize_visibility(&self, root: &std::path::Path) -> Result<(), DisplayError> {
+        visibility::rebuild_at_startup(root)?;
         *self.visibility_root.lock().unwrap() = Some(root.to_owned());
         Ok(())
     }
@@ -84,9 +84,12 @@ impl DisplayBackend for WinDisplay {
         }
     }
     fn reconnected_displays(&self) -> Result<Vec<String>, DisplayError> {
+        Ok(self.observe_reconnections()?.external)
+    }
+    fn observe_reconnections(&self) -> Result<crate::DisplayReconnections, DisplayError> {
         match self.visibility_root.lock().unwrap().as_deref() {
             Some(root) => visibility::returned(root),
-            None => Ok(Vec::new()),
+            None => Ok(crate::DisplayReconnections::default()),
         }
     }
     fn acknowledge_reconnected(&self, keys: &[String]) -> Result<(), DisplayError> {

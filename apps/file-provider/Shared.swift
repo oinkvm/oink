@@ -48,6 +48,13 @@ func cacheStorageChanged() {
     #endif
 }
 #if DEBUG
+// Count records, not calls: decoding a large catalog once per child is quadratic.
+enum RecordDecodeTestProbe {
+    private static let lock = NSLock()
+    private static var value = 0
+    static func record() { lock.withLock { value += 1 } }
+    static var count: Int { lock.withLock { value } }
+}
 enum CacheMutationTestProbe {
     private static let lock = NSLock()
     private static var value = 0
@@ -83,8 +90,8 @@ private func catalogFiles(in root: URL) throws -> [URL] {
 
 struct Record: Codable, Equatable {
     let id: String
-    let parent: String
-    let name: String
+    private(set) var parent: String
+    private(set) var name: String
     let directory: Bool
     let symlink_target: String?
     let exec_bits: UInt16?
@@ -109,6 +116,12 @@ struct Record: Codable, Equatable {
         Record(id: id, parent: parent, name: name, directory: directory, size: metadata.size,
                modified: metadata.modified, node: node, version: metadata.version, children: children, hidden: hidden, created: created, keep_local: keep_local, refetchable: refetchable, symlink_target: symlink_target, exec_bits: metadata.exec_bits)
     }
+    func applyingLocalPlacement(_ entry: ReceivedEntry) -> Record {
+        var result = self
+        if entry.renamed_locally == true { result.name = entry.record.name }
+        if entry.moved_locally == true { result.parent = entry.record.parent }
+        return result
+    }
     func withCreationDate(_ fallback: Int64?) -> Record {
         Record(id: id, parent: parent, name: name, directory: directory, size: size, modified: modified,
                node: node, version: version, children: children, hidden: hidden, created: created ?? fallback, keep_local: keep_local, refetchable: refetchable, symlink_target: symlink_target, exec_bits: exec_bits)
@@ -127,6 +140,9 @@ struct Record: Codable, Equatable {
     enum CodingKeys: String, CodingKey { case id, parent, name, directory, size, modified, created, node, version, children, hidden, keep_local, refetchable, symlink_target, exec_bits }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        #if DEBUG
+        RecordDecodeTestProbe.record()
+        #endif
         id = try values.decode(String.self, forKey: .id)
         parent = try values.decode(String.self, forKey: .parent)
         name = try values.decode(String.self, forKey: .name)
@@ -205,7 +221,7 @@ struct Catalog: Codable {
         token = try values.decode(String.self, forKey: .token)
         port = try values.decode(UInt16.self, forKey: .port)
         records = try values.decode([Record].self, forKey: .records)
-        for record in records { try validateReceivedSymlink(record, records: records) }
+        try validateReceivedSymlinks(records)
         urls = try values.decode([String].self, forKey: .urls)
         received_at = try values.decodeIfPresent(Double.self, forKey: .received_at)
         move_state = try values.decodeIfPresent(String.self, forKey: .move_state)
@@ -357,9 +373,10 @@ func container() throws -> URL {
     return upgrade.root
 }
 func catalogs() throws -> [Catalog] { try catalogs(in: container()) }
-private func rawCatalogs(in root:URL) throws -> [Catalog] {
+private func rawCatalogs(in root: URL, onReceipt: ((String, Double) -> Void)? = nil) throws -> [Catalog] {
     try catalogFiles(in: root).map { url in
             let catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: url))
+            if let time = catalog.received_at { onReceipt?(url.deletingPathExtension().lastPathComponent, time) }
             // Source folders have no file payload or delivery received_at. For
             // an existing undated source, its catalog's real creation time is
             // the available persistent date; do not use the enumeration clock.
@@ -1018,6 +1035,10 @@ struct ReceivedEntry: Codable {
     var deleted: Bool
     var fetching:Int? = nil
     var modified_locally:Bool? = nil
+    // Only content edits stop source reads. A move and a rename override
+    // their own fields independently; an ordinary handoff overrides neither.
+    var renamed_locally: Bool? = nil
+    var moved_locally: Bool? = nil
     var original_parent:String? = nil
     var imported_as:String? = nil
     var imported_version:Data? = nil
@@ -1050,20 +1071,64 @@ private func withReceivedLock<T>(in root:URL, _ operation:() throws -> T) throws
 func readReceived(_ key:String,in root:URL) throws -> [String:ReceivedEntry] {
     let file=receivedFile(key,in:root)
     guard FileManager.default.fileExists(atPath:file.path) else { return [:] }
+    return try decodeReceived(Data(contentsOf: file))
+}
+private func decodeReceived(_ bytes: Data) throws -> [String: ReceivedEntry] {
     // Prepared parents are intentionally materialized to warm the namespace.
     // That is not receipt of user data. Their private snapshots must never
     // override the final rename/reparent or protect a cancelled publication.
-    return try JSONDecoder().decode([String:ReceivedEntry].self,from:Data(contentsOf:file))
+    return try JSONDecoder().decode([String:ReceivedEntry].self, from: bytes)
         .filter { receivedRecordEligible($0.value.record) }
 }
 private func writeReceived(_ key:String,_ entries:[String:ReceivedEntry],in root:URL) throws {
-    try JSONEncoder().encode(entries).write(to:receivedFile(key,in:root),options:.atomic)
+    try writeReceivedBytes(JSONEncoder().encode(entries), key: key, in: root)
+}
+private func writeReceivedBytes(_ bytes: Data, key: String, in root: URL) throws {
+    try bytes.write(to: receivedFile(key, in: root), options: .atomic)
     cacheStorageChanged()
 }
-func receivedProtected(_ key:String,in root:URL) throws -> Bool {
-    let catalogURL=root.appendingPathComponent(key).appendingPathExtension("json")
-    if let catalog=try? JSONDecoder().decode(Catalog.self,from:Data(contentsOf:catalogURL)),catalog.received_at==nil {return false}
-    return try withReceived(in:root) { try readReceived(key,in:root).values.contains { !$0.deleted && ($0.record.node != nil || $0.modified_locally == true) && ($0.handed_off || $0.materialized || ($0.fetching ?? 0)>0) } }
+// Scope to one report. A system URL lookup can suspend while another process
+// changes a batch. Compare the actual bytes, not a timestamp or a file size.
+private struct ReceivedReportCache<Value> {
+    private var values: [URL: (Data, Value)] = [:]
+
+    mutating func read(_ url: URL, decode: (Data) throws -> Value) throws -> Value {
+        let bytes = try Data(contentsOf: url)
+        if let (saved, value) = values[url], saved == bytes { return value }
+        let value = try decode(bytes)
+        values[url] = (bytes, value)
+        return value
+    }
+
+    mutating func remember(_ value: Value, bytes: Data, at url: URL) {
+        values[url] = (bytes, value)
+    }
+}
+
+struct ReceivedProtectionIndex {
+    private var prepared = ReceivedReportCache<Bool>()
+    private var protected = ReceivedReportCache<Bool>()
+
+    mutating func contains(_ key: String, in root: URL) throws -> Bool {
+        let catalog = root.appendingPathComponent(key).appendingPathExtension("json")
+        let privateParent = try? prepared.read(catalog) { try JSONDecoder().decode(Catalog.self, from: $0).received_at == nil }
+        if privateParent == true { return false }
+        return try withReceived(in: root) {
+            let file = receivedFile(key, in: root)
+            guard FileManager.default.fileExists(atPath: file.path) else { return false }
+            return try protected.read(file) { bytes in
+                try decodeReceived(bytes).values.contains {
+                    !$0.deleted && ($0.record.node != nil || $0.modified_locally == true)
+                        && ($0.handed_off || $0.materialized || ($0.fetching ?? 0) > 0)
+                }
+            }
+        }
+    }
+}
+
+func receivedProtected(_ key: String, in root: URL) throws -> Bool {
+    var fresh = ReceivedProtectionIndex()
+    return try fresh.contains(key, in: root)
 }
 // Caller holds received.lock. Read each overlay once, including source-folder
 // tombstones; a late directory page cannot revive a deleted ancestor.
@@ -1076,6 +1141,10 @@ private func receivedDeleted(_ record:Record,in root:URL) throws -> Bool {
     let raw=try rawCatalogs(in:root).flatMap {$0.records}
     let entries=try receivedEntries(raw+[record],in:root)
     let records=Dictionary(raw.map {($0.id,$0)},uniquingKeysWith: {_,new in new})
+    return receivedDeleted(record, records: records, entries: entries)
+}
+
+private func receivedDeleted(_ record: Record, records: [String: Record], entries: [String: ReceivedEntry]) -> Bool {
     var id=record.id;var visited=Set<String>()
     while visited.insert(id).inserted {
         if entries[id]?.deleted==true {return true}
@@ -1101,8 +1170,9 @@ func receivedDirectoryHandoff(_ requested: Record, in root: URL) throws {
     guard let current = try rawCatalogs(in: root).flatMap({ $0.records }).first(where: { $0.id == requested.id }) else { throw NSFileProviderError(.noSuchItem) }
     try receivedHandoff(current, in: root)
 }
-func receivedHandoff(_ record:Record,in root:URL,at date:Date=Date()) throws {
-    try withReceived(in:root) {
+@discardableResult
+func receivedHandoff(_ record: Record, in root: URL, at date: Date = Date()) throws -> Record {
+    let committed = try withReceived(in: root) {
         let key=receivedKey(record.id)
         var entries=try readReceived(key,in:root)
         if try receivedDeleted(record,in:root) { throw NSFileProviderError(.noSuchItem) }
@@ -1111,19 +1181,35 @@ func receivedHandoff(_ record:Record,in root:URL,at date:Date=Date()) throws {
         // Decide under the same cross-process lock as the edit; handing the old
         // source URL to File Provider would replace the user's final local copy.
         guard entry.modified_locally != true else { throw NSFileProviderError(.versionNoLongerAvailable) }
-        entry.record=record;entry.handed_off=true;entry.fetching=max(0,(entry.fetching ?? 0)-1);entries[record.id]=entry
-        try writeReceived(key,entries,in:root)
+        // The source listing or fetch may predate a local move or rename.
+        // Use the placement committed under this lock, including in the item
+        // returned to File Provider, while retaining the fresh source metadata.
+        entry.record = record.applyingLocalPlacement(entry)
+        entry.handed_off = true
+        entry.fetching = max(0, (entry.fetching ?? 0) - 1)
+        entries[record.id] = entry
+        try writeReceived(key, entries, in: root)
+        return entry.record
     }
     notifyReceived("received-complete", record: record, in: root)
+    return committed
 }
 func receivedDelete(_ ids:[String],in root:URL) throws {
     try withReceived(in:root) {
-        let raw=try rawCatalogs(in: root).flatMap { $0.records }
+        var times: [String: Double] = [:]
+        let raw = try rawCatalogs(in: root, onReceipt: { times[$0] = $1 })
+        // Match the original first(where:) when two catalogs contain the same ID.
+        let records = Dictionary(raw.lazy.flatMap { $0.records }.map { ($0.id, $0) },
+                                 uniquingKeysWith: { first, _ in first })
         for (key,group) in Dictionary(grouping:ids,by:receivedKey) {
             var entries=try readReceived(key,in:root)
             for id in group {
                 if var entry=entries[id] { entry.deleted=true;entries[id]=entry }
-                else if let record=raw.first(where:{$0.id==id}) { entries[id]=ReceivedEntry(record:record,received_at:receivedTime(id,in:root),handed_off:false,materialized:false,deleted:true) }
+                else if let record = records[id] {
+                    let time = times[key] ?? Date().timeIntervalSince1970 * 1000
+                    entries[id] = ReceivedEntry(record: record, received_at: time, handed_off: false,
+                                                materialized: false, deleted: true)
+                }
             }
             try writeReceived(key,entries,in:root)
         }
@@ -1225,22 +1311,30 @@ func receivedSourceFailure(_ error: Error, for id: String, in root: URL) throws 
 }
 func receivedDirectoryListing(_ listing: DirectoryListing, directory: Record, in root: URL) throws -> DirectoryListing {
     try withReceived(in: root) {
-        if try receivedDeleted(directory, in: root) { throw NSFileProviderError(.noSuchItem) }
-        if try receivedLocallyModified(directory, in: root) { throw NSFileProviderError(.versionNoLongerAvailable) }
+        // The bridge may have published children during the request. Take one fresh
+        // view after it returns, including overlays from *other* batches (a deleted
+        // source folder hides all its descendants). Never reuse it across pages.
         let raw = try rawCatalogs(in: root).flatMap { $0.records }
-        for record in listing.records { try validateReceivedSymlink(record, records: raw + listing.records) }
-        let entries = try receivedEntries(raw + listing.records, in: root)
+        let entries = try receivedEntries(raw + listing.records + [directory], in: root)
+        let byID = Dictionary(raw.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        if receivedDeleted(directory, records: byID, entries: entries) { throw NSFileProviderError(.noSuchItem) }
+        if entries[directory.id]?.modified_locally == true { throw NSFileProviderError(.versionNoLongerAvailable) }
+
+        try validateReceivedSymlinks(listing.records, persisted: raw)
         var records: [Record] = []
         for source in listing.records {
-            let record = (entries[source.id]?.record ?? source).receiptPolicy(source,local:entries[source.id]?.modified_locally == true)
-            if record.parent == directory.id, try !receivedDeleted(record, in: root) { records.append(record) }
+            let entry = entries[source.id]
+            let record = (entry?.record ?? source).receiptPolicy(source, local: entry?.modified_locally == true)
+            if record.parent == directory.id, !receivedDeleted(record, records: byID, entries: entries) {
+                records.append(record)
+            }
         }
         if listing.next == nil {
-            // Add imports and nodes reparented here once, on the final page.
-            let ids = Set(records.map(\.id))
+            // Raw children from earlier pages must not reappear as local imports.
+            var ids = Set(records.map(\.id))
+            for record in raw where record.parent == directory.id { ids.insert(record.id) }
             records += entries.values.filter { entry in
                 entry.record.parent == directory.id && !entry.deleted && !ids.contains(entry.record.id)
-                    && !raw.contains { $0.id == entry.record.id && $0.parent == directory.id }
             }.map(\.record).sorted { $0.id < $1.id }
         }
         return DirectoryListing(records: records, next: listing.next, version: listing.version)
@@ -1285,6 +1379,8 @@ func receivedModify(_ item:NSFileProviderItem,fields:NSFileProviderItemFields,co
         }
         var entry = saved ?? ReceivedEntry(record:record,received_at:receivedTime(id,in:root),handed_off:false,materialized:false,deleted:false)
         if parent == trash && old.parent != trash { entry.original_parent = old.parent }
+        if name != old.name { entry.renamed_locally = true }
+        if parent != old.parent { entry.moved_locally = true }
         entry.record = record
         if changedContents { entry.handed_off = true; entry.materialized = true; entry.modified_locally = true }
         entries[id] = entry
@@ -1395,29 +1491,76 @@ func receivedLocalBytes(_ metadata: stat, record: Record) -> UInt64 {
     metadata.st_flags & UInt32(SF_DATALESS) != 0 || record.directory || record.symlink_target != nil
         ? 0 : UInt64(max(0,metadata.st_blocks))*512
 }
+// Match the first record in the enumeration. Recheck the overlay under
+// the write lock and never delay the protection of a newly materialized copy.
+struct ReceivedUsageIndex {
+    private let root: URL
+    private let records: [String: Record]
+    private var overlays = ReceivedReportCache<[String: ReceivedEntry]>()
+    private var dates = ReceivedReportCache<Double?>()
+
+    init(in root: URL) throws {
+        self.root = root
+        let batches = try catalogs(in: root)
+        records = Dictionary(batches.lazy.flatMap { $0.records }.map { ($0.id, $0) },
+                             uniquingKeysWith: { first, _ in first })
+    }
+
+    private mutating func entries(_ key: String) throws -> [String: ReceivedEntry] {
+        let file = receivedFile(key, in: root)
+        guard FileManager.default.fileExists(atPath: file.path) else { return [:] }
+        return try overlays.read(file, decode: decodeReceived)
+    }
+
+    private mutating func receiptTime(_ key: String) -> Double {
+        let fallback = Date().timeIntervalSince1970 * 1000
+        let url = root.appendingPathComponent(key).appendingPathExtension("json")
+        let time = try? dates.read(url) { try JSONDecoder().decode(Catalog.self, from: $0).received_at }
+        return time ?? fallback
+    }
+
+    mutating func entry(_ id: String) throws -> ReceivedEntry? {
+        guard let record = records[id], receivedRecordEligible(record), !isReceivedContainer(record) else { return nil }
+        let key = receivedKey(id)
+        if var current = try entries(key)[id] {
+            guard !current.deleted else { return nil }
+            current.record = record
+            return current
+        }
+        return ReceivedEntry(record: record, received_at: receiptTime(key), handed_off: false,
+                             materialized: false, deleted: false)
+    }
+
+    mutating func markMaterialized(_ entry: ReceivedEntry) throws {
+        let id = entry.record.id, key = receivedKey(id)
+        try withReceived(in: root) {
+            var values = try entries(key)
+            var current = values[id] ?? entry
+            guard !current.deleted && !current.materialized else { return }
+            current.materialized = true
+            values[id] = current
+            let bytes = try JSONEncoder().encode(values)
+            try writeReceivedBytes(bytes, key: key, in: root)
+            overlays.remember(values, bytes: bytes, at: receivedFile(key, in: root))
+        }
+    }
+}
+
 // Enumerating/statting metadata must never read a dataless file's contents.
 func receivedUsage(manager:NSFileProviderManager,root:URL,days:UInt64,clear:Bool) async throws -> [String:Any] {
     let observer=MaterializedObserver(manager.enumeratorForMaterializedItems())
     defer {observer.enumerator.invalidate()}
     let items=try await observer.read()
     var bytes:UInt64=0;var incomplete=false;var removed=0
-    let records=try catalogs(in:root).flatMap {$0.records}
+    var index = try ReceivedUsageIndex(in: root)
     for item in items {
-        let id=item.itemIdentifier.rawValue
-        guard let record=records.first(where:{$0.id==id}), receivedRecordEligible(record),!isReceivedContainer(record) else {continue}
-        var entry=try readReceived(receivedKey(id),in:root)[id] ?? ReceivedEntry(record:record,received_at:receivedTime(id,in:root),handed_off:false,materialized:false,deleted:false)
-        entry.record=record
-        guard !entry.deleted else {continue}
+        guard let entry = try index.entry(item.itemIdentifier.rawValue) else { continue }
         do {
             let url=try await manager.getUserVisibleURL(for:item.itemIdentifier)
             var meta=stat();guard lstat(url.path,&meta)==0 else {throw CocoaError(.fileReadUnknown)}
             guard meta.st_flags & UInt32(SF_DATALESS)==0 else {continue}
             if !entry.record.directory {guard meta.st_mode & S_IFMT == (entry.record.symlink_target != nil ? S_IFLNK : S_IFREG),UInt64(max(0,meta.st_size))==entry.record.size else {incomplete=true;continue}}
-            try withReceived(in:root) {
-                let key=receivedKey(id);var values=try readReceived(key,in:root)
-                var current=values[id] ?? entry
-                if !current.deleted && !current.materialized {current.materialized=true;values[id]=current;try writeReceived(key,values,in:root)}
-            }
+            try index.markMaterialized(entry)
             let size=receivedLocalBytes(meta,record:entry.record)
             bytes += size
             let due=days>0 && Date().timeIntervalSince1970*1000-entry.received_at >= Double(days)*86_400_000
@@ -1471,12 +1614,25 @@ func safeSymlinkTarget(_ target: String, parentDepth: Int) -> Bool {
     return depth > 0
 }
 
+private func validateReceivedSymlinks(_ records: [Record], persisted: [Record] = []) throws {
+    guard records.contains(where: { $0.symlink_target != nil }) else { return }
+    // Preserve first(where:) semantics: an existing ancestor wins over a page record.
+    let ancestors = Dictionary((persisted + records).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    for record in records where record.symlink_target != nil {
+        try validateReceivedSymlink(record, lookup: { ancestors[$0] })
+    }
+}
+
 func validateReceivedSymlink(_ record: Record, records: [Record]) throws {
+    try validateReceivedSymlink(record, lookup: { id in records.first { $0.id == id } })
+}
+
+private func validateReceivedSymlink(_ record: Record, lookup: (String) -> Record?) throws {
     guard let target = record.symlink_target else { return }
     var parent = record.parent
     var depth = 0
     var seen = Set<String>()
-    while let ancestor = records.first(where: { $0.id == parent }), ancestor.node != nil {
+    while let ancestor = lookup(parent), ancestor.node != nil {
         guard ancestor.directory, seen.insert(ancestor.id).inserted, depth < 256 else { throw CocoaError(.fileReadCorruptFile) }
         depth += 1; parent = ancestor.parent
     }

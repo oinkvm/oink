@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { projectScreenRect } from './renderGeometry';
+import { alignEdges, paintEdges, pixelGrid, projectScreenRect } from './renderGeometry';
 
 describe('screen raster bounds', () => {
     it.each([1, 1.25, 1.5, 2, 3])('keeps shared horizontal and vertical edges flush at %sx', dpr => {
@@ -34,5 +34,14 @@ describe('screen raster bounds', () => {
         expect(a.x + a.w).toBe(b.x);
         for (const edge of [a.x + origin.x, a.y + origin.y, b.x + b.w + origin.x, a.y + a.h + origin.y])
             expect(edge * 2).toBe(Math.round(edge * 2));
+    });
+
+    it('keeps coinciding edges on one physical pixel when rounding noise straddles two', () => {
+        // Both bottoms are 900; at this camera they lie exactly between two pixels.
+        const grid = pixelGrid({ ox: 0, oy: .25, zoom: 1 }, 2);
+        const [a, b] = alignEdges([{ x: 0, y: 0, w: 1400, h: 900 }, { x: 1400, y: -300.00000000001, w: 700, h: 1200.0000000000002 }])
+            .map(edges => paintEdges(edges, grid));
+        expect(a.y + a.h).toBe(b.y + b.h);
+        expect(a.x + a.w).toBe(b.x);
     });
 });

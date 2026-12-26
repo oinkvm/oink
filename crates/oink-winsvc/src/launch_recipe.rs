@@ -79,7 +79,9 @@ pub(crate) fn dispatch<T>(
 ) -> io::Result<T> {
     use crate::backend_launch::BackendLaunch;
     let (environment, directory, target) = match message {
-        BackendLaunch::Start { environment, directory } => (environment, directory, Target::Backend),
+        BackendLaunch::Start { environment, directory } | BackendLaunch::StartWithStage { environment, directory } => {
+            (environment, directory, Target::Backend)
+        }
         BackendLaunch::Reopen { environment, directory } => (environment, directory, Target::Reopen),
         _ => {
             return Err(io::Error::new(

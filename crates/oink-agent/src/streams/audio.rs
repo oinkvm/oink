@@ -9,6 +9,8 @@ pub const KINDS: &[StreamKind] = &[StreamKind::Audio];
 /// One exit this device sends to.
 #[derive(Debug)]
 pub struct ForwardTo {
+    #[cfg(target_os = "macos")]
+    pub(crate) priority: std::sync::Arc<oink_network::link::AudioPriority>,
     pub peer: DeviceId,
     pub stream_id: u64,
     pub format: StreamFormat,
@@ -32,12 +34,16 @@ pub struct ForwardFrom {
 /// Control publishes identity once; callback only borrows this atomic gate.
 #[derive(Debug)]
 pub struct ReceiveAdmission {
+    #[cfg(target_os = "macos")]
+    pub(crate) priority: std::sync::Arc<oink_network::link::AudioPriority>,
     active: std::sync::atomic::AtomicBool,
     playing: std::sync::atomic::AtomicBool,
 }
 impl Default for ReceiveAdmission {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            priority: Default::default(),
             active: true.into(),
             playing: true.into(),
         }
@@ -46,6 +52,16 @@ impl Default for ReceiveAdmission {
 fn publish_receive_table(target: &oink_foundation::snapshot::Snapshot<ForwardTable>, mut next: ForwardTable) {
     use std::sync::{Arc, atomic::Ordering};
     let old = target.load();
+    #[cfg(target_os = "macos")]
+    for dest in &mut next.to {
+        if let Some(previous) = old
+            .to
+            .iter()
+            .find(|p| p.peer == dest.peer && p.stream_id == dest.stream_id && p.format == dest.format)
+        {
+            dest.priority = previous.priority.clone();
+        }
+    }
     for source in &mut next.from {
         if let Some(previous) = old.from.iter().find(|p| {
             p.peer == source.peer
@@ -56,6 +72,15 @@ fn publish_receive_table(target: &oink_foundation::snapshot::Snapshot<ForwardTab
             source.admission = previous.admission.clone();
         }
         source.admission.playing.store(source.playing, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        if !source.playing
+            || !old
+                .from
+                .iter()
+                .any(|p| p.playing && Arc::ptr_eq(&p.admission, &source.admission))
+        {
+            source.admission.priority.pause();
+        }
     }
     for previous in &old.from {
         if !next.from.iter().any(|p| Arc::ptr_eq(&p.admission, &previous.admission)) {
@@ -86,9 +111,15 @@ use oink_network::link::{
 };
 use oink_protocol::{
     frame::{StreamCode, StreamKind},
-    v1::{self, Message, admission, frame::OpaqueFrame},
+    v1::{
+        self, Message, admission,
+        frame::{FrameHeader, OpaqueFrame},
+    },
 };
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Instant,
+};
 
 #[derive(Debug)]
 struct Peer {
@@ -116,7 +147,6 @@ pub struct AudioStreams {
     media_wake: std::sync::Arc<std::sync::atomic::AtomicBool>,
     peers: HashMap<DeviceId, Peer>,
     paused: bool,
-    low: Vec<InboundLow>,
     closed: Vec<(DeviceId, StreamId)>,
     source: Option<(DeviceId, Prepared)>,
     pending_opening: HashMap<DeviceId, Vec<Message>>,
@@ -141,7 +171,6 @@ impl AudioStreams {
             media_wake: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             peers: HashMap::new(),
             paused: applied.paused,
-            low: Vec::new(),
             closed: Vec::new(),
             source: None,
             pending_opening: HashMap::new(),
@@ -294,21 +323,38 @@ impl AudioStreams {
         }
     }
 
-    fn post(&mut self, peer: DeviceId, message: &Message, now: Instant) -> Result<(), PostError> {
-        if !Self::valid(message) {
-            return Err(PostError::TooLarge);
+    fn encode(message: &Message) -> Result<(FrameHeader, Vec<u8>), PostError> {
+        #[cfg(all(test, debug_assertions))]
+        if matches!(message, Message::AudioState(_)) {
+            heartbeat_state_tests::ENCODINGS.with(|count| count.set(count.get() + 1));
         }
-        let agreement = self.config.peer_agreement(peer).ok_or(PostError::Closed)?;
         let bytes = v1::frame::encode(message, v1::limits::RELIABLE_FRAME).map_err(|_| PostError::TooLarge)?;
         let frame = OpaqueFrame::parse_exact(&bytes, v1::limits::RELIABLE_FRAME).map_err(|_| PostError::TooLarge)?;
+        Ok((frame.header, bytes))
+    }
+
+    fn admit(&self, peer: DeviceId, agreement: &admission::Agreement, header: FrameHeader) -> Result<(), PostError> {
         let direct = self
             .links
             .links()
             .by_peer(peer)
             .is_some_and(|link| matches!(link.path, oink_network::link::LinkPath::Direct));
-        Self::context(&agreement, direct)
-            .admit(frame.header)
-            .map_err(|_| PostError::Closed)?;
+        Self::context(agreement, direct)
+            .admit(header)
+            .map_err(|_| PostError::Closed)
+    }
+
+    fn post(&mut self, peer: DeviceId, message: &Message, now: Instant) -> Result<(), PostError> {
+        if !Self::valid(message) {
+            return Err(PostError::TooLarge);
+        }
+        let agreement = self.config.peer_agreement(peer).ok_or(PostError::Closed)?;
+        let (header, bytes) = Self::encode(message)?;
+        self.admit(peer, &agreement, header)?;
+        self.post_bytes(peer, bytes, now)
+    }
+
+    fn post_bytes(&mut self, peer: DeviceId, bytes: Vec<u8>, now: Instant) -> Result<(), PostError> {
         let state = self.peers.get_mut(&peer).ok_or(PostError::Closed)?;
         let result = state.tx.as_ref().ok_or(PostError::Closed)?.post(bytes);
         let failure = match result {
@@ -323,31 +369,57 @@ impl AudioStreams {
         result
     }
 
-    /// Memory-only M0 snapshot; the network writes it on each fourth Pulse.
-    pub fn set_heartbeat_state(&self, peer: DeviceId, message: &Message) -> Result<(), PostError> {
-        let agreement = self.config.peer_agreement(peer).ok_or(PostError::Closed)?;
-        let bytes = v1::frame::encode(message, v1::limits::RELIABLE_FRAME).map_err(|_| PostError::TooLarge)?;
-        let frame = OpaqueFrame::parse_exact(&bytes, v1::limits::RELIABLE_FRAME).map_err(|_| PostError::TooLarge)?;
-        let direct = self
-            .links
-            .links()
-            .by_peer(peer)
-            .is_some_and(|link| matches!(link.path, oink_network::link::LinkPath::Direct));
-        Self::context(&agreement, direct)
-            .admit(frame.header)
-            .map_err(|_| PostError::Closed)?;
-        self.peers
-            .get(&peer)
-            .and_then(|p| p.tx.as_ref())
-            .ok_or(PostError::Closed)?
-            .set_heartbeat_messages(vec![bytes])
+    /// The state includes fresh counters even when no immediate post is due.
+    /// Share only this publication's encoding. Each stream owns its queued bytes.
+    pub fn publish_state(&mut self, peers: &BTreeSet<DeviceId>, state: &oink_audio::DeviceAudioState, immediate: bool) {
+        if peers.is_empty() {
+            return;
+        }
+        let frame = Self::encode(&Message::AudioState(state.to_wire().expect("bounded audio state")));
+        let admitted = |streams: &Self, peer, header| {
+            streams
+                .config
+                .peer_agreement(peer)
+                .is_some_and(|agreement| streams.admit(peer, &agreement, header).is_ok())
+        };
+        if immediate {
+            for &peer in peers {
+                let now = Instant::now();
+                self.want_stream(peer, now);
+                if let Ok((header, bytes)) = &frame
+                    && admitted(self, peer, *header)
+                {
+                    let _ = self.post_bytes(peer, bytes.clone(), now);
+                }
+            }
+        }
+        // Immediate posts invalidate old snapshots. Refresh afterwards, including
+        // streams opened above, and recheck each connection's current agreement.
+        let Ok((header, mut bytes)) = frame else { return };
+        for (index, &peer) in peers.iter().enumerate() {
+            if admitted(self, peer, header)
+                && let Some(tx) = self.peers.get(&peer).and_then(|p| p.tx.as_ref())
+            {
+                // In the common one-peer heartbeat case, transfer the original allocation.
+                let snapshot = if index + 1 == peers.len() {
+                    std::mem::take(&mut bytes)
+                } else {
+                    bytes.clone()
+                };
+                let _ = tx.set_heartbeat_messages(vec![snapshot]);
+            }
+        }
     }
 
-    pub fn send(&mut self, peer: DeviceId, message: &Message, now: Instant) -> Result<(), PostError> {
+    fn want_stream(&mut self, peer: DeviceId, now: Instant) {
         if let Some(state) = self.peers.get_mut(&peer) {
             state.wanted = true;
         }
         self.advance(peer, now);
+    }
+
+    pub fn send(&mut self, peer: DeviceId, message: &Message, now: Instant) -> Result<(), PostError> {
+        self.want_stream(peer, now);
         self.post(peer, message, now)
     }
 
@@ -426,10 +498,6 @@ impl AudioStreams {
     pub fn take_closed(&mut self) -> Vec<(DeviceId, StreamId)> {
         std::mem::take(&mut self.closed)
     }
-    /// Each operation is served in its own task, including while locally paused.
-    pub fn take_low(&mut self) -> Vec<InboundLow> {
-        std::mem::take(&mut self.low)
-    }
 }
 
 impl StreamModule for AudioStreams {
@@ -467,7 +535,6 @@ impl StreamModule for AudioStreams {
         if let Some(tx) = state.tx {
             self.closed.push((peer, tx.id()));
         }
-        self.low.retain(|op| op.stream.link() != link);
         self.publish_forward();
     }
     fn inbound(&mut self, stream: InboundStream) {
@@ -602,6 +669,14 @@ impl ForwardTable {
                 if let Ok(len) =
                     oink_audio::media::encode_kind(kind, packet, destination.stream_id, started, &mut bytes)
                 {
+                    // Before the realtime handoff. Encoded silence is still
+                    // traffic until the encoder emits its normal Sleep event.
+                    #[cfg(target_os = "macos")]
+                    if packet.sleep {
+                        destination.priority.sleep(packet.burst);
+                    } else {
+                        destination.priority.media(packet.burst);
+                    }
                     sent |= destination.packets.post(&bytes[..len]).is_ok();
                 }
             }
@@ -652,6 +727,12 @@ impl AudioStreams {
             MediaKind::Speaker => self.forward.load(),
             MediaKind::Microphone => self.microphone_forward.load(),
         };
+        #[cfg(target_os = "macos")]
+        if closed {
+            for dest in &table.to {
+                dest.priority.sleep(burst);
+            }
+        }
         let destinations: Vec<_> = table
             .to
             .iter()
@@ -784,6 +865,8 @@ impl AudioStreams {
                 && let Some(packets) = &state.packets_tx
             {
                 microphone.to.push(ForwardTo {
+                    #[cfg(target_os = "macos")]
+                    priority: Default::default(),
                     peer: *peer,
                     stream_id: *stream_id,
                     format: *format,
@@ -813,6 +896,8 @@ impl AudioStreams {
             && let Some(packets) = self.peers.get(peer).and_then(|p| p.packets_tx.as_ref())
         {
             table.to.push(ForwardTo {
+                #[cfg(target_os = "macos")]
+                priority: Default::default(),
                 peer: *peer,
                 stream_id: prepared.stream_id(),
                 format: prepared.profile,
@@ -821,11 +906,28 @@ impl AudioStreams {
             });
         }
         publish_receive_table(&self.forward, table);
+        #[cfg(target_os = "macos")]
+        {
+            let mut routes = Vec::new();
+            for table in [self.forward.load(), self.microphone_forward.load()] {
+                routes.extend(table.to.iter().map(|d| d.priority.clone()));
+                routes.extend(
+                    table
+                        .from
+                        .iter()
+                        .filter(|s| s.playing)
+                        .map(|s| s.admission.priority.clone()),
+                );
+            }
+            self.links.network_priority().set_audio_routes(routes);
+        }
     }
 }
 
 impl Drop for AudioStreams {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.links.network_priority().set_audio_routes(Vec::new());
         publish_receive_table(&self.forward, ForwardTable::default());
         publish_receive_table(&self.microphone_forward, ForwardTable::default());
         for peer in self.peers.values_mut() {
@@ -880,6 +982,8 @@ impl MediaReader {
         let admission = source.map_or_else(
             || {
                 std::sync::Arc::new(ReceiveAdmission {
+                    #[cfg(target_os = "macos")]
+                    priority: Default::default(),
                     active: false.into(),
                     playing: false.into(),
                 })
@@ -925,6 +1029,10 @@ impl MediaReader {
             return;
         }
         if expected.is_none_or(|(old, asleep, _)| (old, asleep) != (burst, sleeping)) {
+            #[cfg(target_os = "macos")]
+            if sleeping {
+                self.admission.priority.sleep(burst);
+            }
             *expected = Some((burst, sleeping, now));
         }
     }
@@ -1020,6 +1128,10 @@ impl MediaReader {
             match oink_audio::media::decode_kind(self.kind, &bytes[..len], stream_id, format) {
                 Ok(oink_audio::media::Media::Sleep { burst, sequence }) => {
                     self.bursts.sleep(burst, sequence);
+                    #[cfg(target_os = "macos")]
+                    if self.bursts.generation() == burst && self.bursts.asleep(arrived) {
+                        self.admission.priority.sleep(burst);
+                    }
                 }
                 Ok(oink_audio::media::Media::Packet {
                     burst,
@@ -1033,6 +1145,8 @@ impl MediaReader {
                     if !self.bursts.media(burst, sequence, arrived) {
                         continue;
                     }
+                    #[cfg(target_os = "macos")]
+                    self.admission.priority.media(burst);
                     if !silent {
                         self.activity_pending.store(true, Ordering::Release);
                         if self.kind == MediaKind::Speaker {
@@ -1095,6 +1209,8 @@ mod direct_media_tests {
     fn table_to(packets: Arc<dyn MediaSender>, generation: u64) -> ForwardTable {
         ForwardTable {
             to: vec![ForwardTo {
+                #[cfg(target_os = "macos")]
+                priority: Default::default(),
                 peer: PEER,
                 stream_id: generation,
                 format: StreamFormat::Pcm16_2p5ms,
@@ -1118,6 +1234,49 @@ mod direct_media_tests {
             }],
         }
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn network_priority_tracks_actual_media_in_both_directions_until_sleep() {
+        for kind in [MediaKind::Speaker, MediaKind::Microphone] {
+            let (send, recv) = datagram_pair(
+                LinkId(1),
+                StreamTag {
+                    kind: StreamKind::Audio,
+                    ordinal: 1,
+                },
+                QueueSpec {
+                    messages: 16,
+                    bytes: 16384,
+                },
+            );
+            let source = Arc::new(Snapshot::new(table_to(send.clone(), 5)));
+            let sink = Arc::new(Snapshot::new(table_from(recv.clone(), true)));
+            let tx = source.load().to[0].priority.clone();
+            let rx = sink.load().from[0].admission.priority.clone();
+            let write = ForwardTable::source_writer_kind(source.clone(), Instant::now(), kind);
+            let reader = MediaReader::new_kind(sink.clone(), PEER, None, kind);
+            assert!(!tx.active() && !rx.active());
+            assert!(write(&packet(1)));
+            assert!(tx.active() && !rx.active());
+            assert!(reader.read().1.is_some());
+            assert!(rx.active());
+            publish_receive_table(&source, table_to(send, 5));
+            let mut sleep = packet(1);
+            sleep.sleep = true;
+            assert!(write(&sleep));
+            assert!(!tx.active() && rx.active());
+            assert!(reader.read().1.is_none());
+            assert!(!rx.active());
+            let mut wake = packet(1);
+            wake.burst = 2;
+            assert!(write(&wake));
+            assert!(reader.read().1.is_some());
+            assert!(tx.active() && rx.active());
+            publish_receive_table(&sink, table_from(recv, false));
+            assert!(!rx.active());
+        }
+    }
+
     #[test]
     fn media_health_detects_blackholes_after_sleep_and_fences_old_streams() {
         use std::time::Duration;
@@ -1504,6 +1663,72 @@ mod pull_tests;
 mod heartbeat_state_tests {
     use super::*;
     use crate::streams::lifecycle_tests::{Fixture, message};
+    thread_local! {
+        pub(super) static ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn sample_state(counter: u64) -> oink_audio::DeviceAudioState {
+        let Message::AudioState(dto) = message(StreamKind::Audio, counter) else {
+            unreachable!()
+        };
+        oink_audio::DeviceAudioState::from_wire(dto).unwrap()
+    }
+
+    #[tokio::test]
+    async fn state_encoding_is_shared_but_each_stream_gets_fresh_bytes() {
+        let fixture = Fixture::<AudioStreams>::start_members(3).await;
+        let (links, config) = fixture.context(0);
+        let mut streams = AudioStreams::new(links, config);
+        let mut peers = BTreeSet::new();
+        let mut state = sample_state(1);
+        state.outputs.push(oink_audio::OutputLatency {
+            output: "synthetic".into(),
+            reported_latency_ms: Some(5.0),
+        });
+        for count in 0..=2 {
+            if count != 0 {
+                let peer = fixture.context(count).0.id();
+                let link = streams.links.links().by_peer(peer).unwrap().link;
+                streams.link_ready(link, peer);
+                peers.insert(peer);
+                state.receivers.push(oink_audio::ReceiverReport {
+                    source: peer,
+                    received: 7,
+                    concealed: 1,
+                    late: 0,
+                    buffered_ms: 5.0,
+                });
+            }
+            for immediate in [true, false] {
+                state.sent += 1;
+                ENCODINGS.with(|value| value.set(0));
+                streams.publish_state(&peers, &state, immediate);
+                assert_eq!(ENCODINGS.with(|value| value.get()), usize::from(count != 0));
+                for peer in &peers {
+                    let old = Message::AudioState(state.to_wire().unwrap());
+                    let expected = v1::frame::encode(&old, v1::limits::RELIABLE_FRAME).unwrap();
+                    let tx = streams.peers[peer].tx.as_ref().unwrap();
+                    assert_eq!(oink_network::link::testing::heartbeat_messages(tx), [expected]);
+                }
+            }
+        }
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn state_is_not_registered_without_negotiated_state_support() {
+        let fixture = Fixture::<AudioStreams>::start_profile(2, Some("oink.audio.state/1")).await;
+        let (links, config) = fixture.context(0);
+        let peer = fixture.context(1).0.id();
+        let link = links.links().by_peer(peer).unwrap().link;
+        let mut streams = AudioStreams::new(links, config);
+        streams.link_ready(link, peer);
+        streams.publish_state(&BTreeSet::from([peer]), &sample_state(2), true);
+        let tx = streams.peers[&peer].tx.as_ref().unwrap();
+        assert!(oink_network::link::testing::heartbeat_messages(tx).is_empty());
+        fixture.stop().await;
+    }
+
     #[tokio::test]
     async fn latest_m0_snapshot_is_registered_and_actual_changes_still_post_immediately() {
         let fixture = Fixture::<AudioStreams>::start().await;
@@ -1517,8 +1742,9 @@ mod heartbeat_state_tests {
             .unwrap();
         let initial_id = streams.peers[&peer].tx.as_ref().unwrap().id();
         for counter in [2, 3] {
-            let state = message(StreamKind::Audio, counter);
-            streams.set_heartbeat_state(peer, &state).unwrap();
+            let current = sample_state(counter);
+            streams.publish_state(&BTreeSet::from([peer]), &current, false);
+            let state = Message::AudioState(current.to_wire().unwrap());
             let tx = streams.peers[&peer].tx.as_ref().unwrap();
             let latest = oink_network::link::testing::heartbeat_messages(tx);
             assert_eq!(latest, [v1::frame::encode(&state, v1::limits::RELIABLE_FRAME).unwrap()]);

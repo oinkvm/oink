@@ -19,6 +19,8 @@ export interface Screen extends Rect {
     paused?: boolean;
     device?: string;
     groupSize?: number;
+    /** Percent of half of each edge where the pointer cannot leave the device. */
+    cornerBlock?: number;
 }
 export type Corner = 'nw' | 'ne' | 'sw' | 'se';
 export const CORNERS: Corner[] = ['nw', 'ne', 'sw', 'se'];

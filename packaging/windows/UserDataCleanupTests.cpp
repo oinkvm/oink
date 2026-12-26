@@ -179,10 +179,11 @@ int wmain() {
         [&](const std::wstring& path, const wchar_t* op, DWORD error) { failed_path = path; operation = op; reported = error; }));
     assert(failed_path == local + L"\\Cache\\CloudFiles" && operation == L"CfUnregisterSyncRoot HRESULT" && reported == static_cast<DWORD>(E_ACCESSDENIED));
     assert(std::filesystem::exists(local + L"\\device.key"));
-    assert(user_cleanup::profile(home, L"Oink", unregister_ok));
-    assert(!std::filesystem::exists(local) && !std::filesystem::exists(roaming));
+    assert(!user_cleanup::profile(home, L"Oink", unregister_ok));
+    assert(std::filesystem::exists(local + L"\\WebView2\\hardlink"));
+    assert(!std::filesystem::exists(local + L"\\device.key") && !std::filesystem::exists(roaming));
     assert(std::filesystem::exists(home + L"\\AppData\\Local\\OtherProduct"));
-    assert(user_cleanup::profile(home, L"Oink", unregister_ok));
+    assert(!user_cleanup::profile(home, L"Oink", unregister_ok));
     assert((GetFileAttributesW(outside.c_str()) & FILE_ATTRIBUTE_READONLY) != 0);
     assert(SetFileAttributesW(outside.c_str(), FILE_ATTRIBUTE_NORMAL));
     assert(calls == 2); // Absent roots do not call the driver.

@@ -26,7 +26,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 function view() { return <OinkProvider defaultMotion="reduced"><ScreenPointerGains/></OinkProvider>; }
-it.each(['en', 'zh-Hans', 'ja', 'ko'] as const)('shows only owned screens and a default gain without writing on load in %s', language => {
+it.each(['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'pt-BR'] as const)('shows only owned screens and a default gain without writing on load in %s', language => {
   setLanguage(language);
   const result = render(view());
   const sliders = result.getAllByRole('slider');

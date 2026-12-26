@@ -23,7 +23,7 @@ function menu(props: Partial<SideContextMenuProps> & { target: string }) {
   render(<OinkProvider defaultMotion="reduced"><SideContextMenu
     devices={[remote]} requests={[]} nearby={[]}
     onGameMode={noop} onPause={noop} onLeave={noop} onEditAddress={noop}
-    onShowWindow={noop} onAbout={noop} onQuit={noop} onSpeaker={noop}
+    onSpeaker={noop}
     onAccept={noop} onReject={noop} onPair={noop} onBlock={noop} {...handlers} {...props}
   ><button data-ctx={props.target}>Target</button></SideContextMenu></OinkProvider>);
   fireEvent.contextMenu(screen.getByRole('button', { name: 'Target' }));

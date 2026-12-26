@@ -14,6 +14,7 @@ import { cameraStore } from './arrange/cameraStore';
 import { overlaps } from './arrange/geometry';
 import { profileHarness } from './arrange/profileHarness';
 import { setLanguage } from './i18n';
+import { setPackageDrag } from './window/PackageDrop';
 
 const backend = vi.hoisted(() => ({ harness: null as null | ReturnType<typeof import('./arrange/profileHarness').profileHarness> }));
 vi.mock('./api/store', async original => ({ ...await original<typeof import('./api/store')>(), start: vi.fn() }));
@@ -52,7 +53,7 @@ beforeEach(() => {
   agent.adopt('boot', { platform: 'macos', version: '0.1.0', build: null, backend: 'agent' });
   agent.adopt('cards', cards);
 });
-afterEach(() => { backend.harness?.stop(); toast.dismiss(); cleanup(); agent.reset(); localStorage.clear(); });
+afterEach(() => { backend.harness?.stop(); toast.dismiss(); cleanup(); setPackageDrag(false); agent.reset(); localStorage.clear(); });
 
 function setup(sync = false) {
   const h = backend.harness = profileHarness({ snapshot: layoutProfilesFixtureSnapshot(), devices: devices(sync) });
@@ -330,6 +331,43 @@ describe('a system-arranged computer on the canvas', () => {
     expect(h.fixture.state().snapshot!.native.find(n => n.device === A)!.screens.find(s => s.screen.display === 'side')!.origin).toEqual({ x: 1200, y: 0 });
   });
 
+  it('ends the preview when the dragged device leaves and targets the next screen', async () => {
+    const owners = devices(true);
+    const peer = owners.find(d => d.device === B)!;
+    peer.sync_system_arrangement = peer.can_edit_screens = true;
+    const h = backend.harness = profileHarness({ snapshot: layoutProfilesFixtureSnapshot(), devices: owners });
+    agent.adopt('layout', h.fixture.layout());
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      render(<App/>);
+      const side = within(document.querySelector<HTMLElement>('.arr')!).getAllByRole('button', { name: /^Beta,/ })[1];
+      await act(async () => {
+        fireEvent.pointerDown(side, { button: 0, clientX: 600, clientY: 300 });
+        fireEvent.pointerMove(side, { clientX: 600, clientY: 340 });
+      });
+      const frames = () => h.of('preview_layout_projection');
+      const preview = frames().at(-1)!.params!;
+      expect(preview.ended).toBe(false);
+      expect(preview.arrangement).toBeDefined();
+      edit(h, next => {
+        next.placements = next.placements.filter(p => p.device !== B);
+        next.native = next.native.filter(n => n.device !== B);
+        next.disabled = next.disabled.filter(d => d.screen.device !== B);
+        next.screen_shared = next.screen_shared?.filter(d => d.device !== B);
+      });
+      expect(side.isConnected).toBe(false);
+      expect.soft(frames().at(-1)!.params!.ended).toBe(true);
+      const count = frames().length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect.soft(frames()).toHaveLength(count);
+      expect(h.of('commit_arrangement')).toHaveLength(0);
+
+      await act(async () => { fireEvent.pointerDown(alpha()[1], { button: 0, clientX: 600, clientY: 300 }); });
+      expect(h.of('preview_system_arrangement').at(-1)!.params!.moved_screen).toEqual({ device: A, display: 'side' });
+      fireEvent.pointerCancel(alpha()[1]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('compacts the whole computer after a native drag and undoes both in one step', async () => {
     const h = setup(true);
     const before = structuredClone(h.fixture.state().snapshot!);
@@ -453,6 +491,33 @@ describe('a system-arranged computer on the canvas', () => {
     await h.settle();
     expect(h.fixture.state().snapshot!.placements).toEqual(before.placements);
     expect(button('Undo').hasAttribute('disabled')).toBe(true);
+  });
+
+  it.each([
+    { page: 'settings', ctrlKey: false },
+    { page: 'settings', ctrlKey: true },
+    { page: 'package drop', ctrlKey: false },
+  ])('only edits from body when the canvas is uncovered ($page, Ctrl=$ctrlKey)', async ({ page, ctrlKey }) => {
+    const h = setup();
+    const { container } = render(<App/>);
+    select(alpha()[1]);
+    const toggle = () => fireEvent.click(container.querySelector('[data-action="settings"]')!);
+    if (page === 'settings') {
+      toggle();
+      fireEvent.click(container.querySelector('.setp__inner')!);
+    } else act(() => setPackageDrag(true));
+    expect(document.activeElement).toBe(document.body);
+    const arrow = () => fireEvent.keyDown(document.body, { key: 'ArrowDown', ctrlKey });
+    expect.soft(arrow()).toBe(true);
+    await h.settle();
+    expect.soft(h.of('commit_arrangement')).toHaveLength(0);
+
+    if (page === 'settings') toggle();
+    else act(() => setPackageDrag(false));
+    fireEvent.click(container.querySelector('.disp__canvas')!);
+    expect(arrow()).toBe(false);
+    await h.settle();
+    expect(h.of('commit_arrangement')).toHaveLength(1);
   });
 
   it('nudges a selected screen from the keyboard through the same preview and commit', async () => {

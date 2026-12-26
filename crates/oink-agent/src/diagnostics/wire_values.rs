@@ -136,6 +136,7 @@ impl Value for Gesture {
                 phase,
                 progress,
                 velocity,
+                ..
             } => (
                 K::DockSwipe,
                 dto::<w::DiagDockSwipe>([

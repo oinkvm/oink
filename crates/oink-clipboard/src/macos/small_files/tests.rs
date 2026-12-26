@@ -603,7 +603,7 @@ fn native_item_declares_file_type_before_demand_and_preserves_companions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_remote_and_manual_receive_share_cache_and_reach_stored() {
-    use crate::content::{Provider, Registry, Remote, grants::SourceGrants, linked::RegistryLink, namespace::Local};
+    use crate::content::{Registry, Remote, grants::SourceGrants, linked::RegistryLink, namespace::Local};
     use crate::model::Demand;
     use oink_foundation::{DeviceId, clipboard::ClipPlatform};
     for manual in [false, true] {
@@ -627,16 +627,20 @@ async fn real_remote_and_manual_receive_share_cache_and_reach_stored() {
         // tests separately cover the shared file/companion/inline budget.
         inventory.items.clear();
         let _lease = registry.register(source).unwrap();
+        let link = Arc::new(RegistryLink::new(registry));
         let remote = Remote::new(
             receiver.path(),
             crate::store::BatchId::random().unwrap(),
             inventory.clone(),
             ClipPlatform::Mac,
-            Arc::new(RegistryLink(registry)),
+            link.clone(),
             Demand::Clipboard,
         )
         .unwrap();
-        let namespace = remote.namespace().unwrap();
+        let namespace = crate::policy::SharingPolicy::new(true)
+            .provider(Arc::new(remote.clone()))
+            .namespace()
+            .unwrap();
         let cache = receiver.path().join("small");
         let policy = SmallFiles::new(cache.clone(), namespace.clone(), inventory.roots, Arc::new(|| Ok(())));
         assert!(namespace.source_link().is_none());
@@ -674,6 +678,24 @@ async fn real_remote_and_manual_receive_share_cache_and_reach_stored() {
                 .unwrap()
                 .unwrap();
         assert_eq!(fs::read(path(&url)).unwrap(), b"actual remote file");
+        {
+            use crate::model::ContentMsg;
+            let requests = link.requests.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|m| matches!(m, ContentMsg::CloudLinkSelect { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|m| matches!(m, ContentMsg::CloudLinkRead { .. }))
+                    .count(),
+                1
+            );
+        }
         let mut progress = remote.progress();
         tokio::time::timeout(
             Duration::from_secs(2),

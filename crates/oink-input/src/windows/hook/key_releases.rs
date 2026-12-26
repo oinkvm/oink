@@ -1,4 +1,4 @@
-//! Releases observed while the native state or routing owner is borrowed.
+//! Dispatch observed UPs, retaining their order across native reentry.
 use super::*;
 use std::collections::VecDeque;
 use windows::Win32::{
@@ -8,6 +8,7 @@ use windows::Win32::{
 
 pub(super) const MESSAGE: u32 = WM_APP + 8;
 struct Release {
+    press: Option<local_releases::Press>,
     message: u32,
     info: KBDLLHOOKSTRUCT,
     instant: Instant,
@@ -17,36 +18,53 @@ thread_local! {
     static PENDING: RefCell<VecDeque<Release>> = const { RefCell::new(VecDeque::new()) };
 }
 
-pub(super) fn defer(message: u32, info: &KBDLLHOOKSTRUCT) {
+impl Release {
+    fn dispatch(self) -> bool {
+        if self.press.is_some_and(|press| !press.still_current()) {
+            return false;
+        }
+        let _source_time = crate::source_time::CaptureScope::new(self.source_time);
+        // prepare_key retires the native press before calling the handler.
+        // No callback can retire a newer generation on return.
+        let prepared = with_state(|state| state.prepare_key(self.message, &self.info, self.instant));
+        let available = prepared.is_some();
+        finish(prepared);
+        available
+    }
+}
+
+pub(super) fn submit(message: u32, info: &KBDLLHOOKSTRUCT, press: Option<local_releases::Press>) {
     if !matches!(message, WM_KEYUP | WM_SYSKEYUP) || info.vkCode >= 256 || keyboard_scancode(info).is_none() {
         return;
     }
-    // An LL hook can reenter during a native mode/foreground operation while
-    // State or the capture owner is borrowed. The original UP must pass then,
-    // but forgetting it leaves a hotkey's Dropped press alive after returning
-    // home (and consumes the next complete press). Keep the exact observed UP
-    // and finish its route at the first safe turn, in either capture mode.
-    // Do not clear Dropped on focus change: a still-held key's repeats must not
-    // trigger a second hotkey. Do not replay the already-passed OS input.
-    // This is a Windows callback-reentry boundary, not an injected-input policy:
-    // both physical and opted-in external releases enter here; own/external-local
-    // input was filtered first. Native callback reentry and the affected tail
-    // were reproduced through the Windows 11 hook entrance in recording tests.
+    let release = Release {
+        press,
+        message,
+        info: *info,
+        instant: Instant::now(),
+        source_time: crate::source_time::capture_time(),
+    };
+    if crate::capture_loop::callback_available() && with_state(|_| ()).is_some() {
+        release.dispatch();
+        return;
+    }
+    // Native mode changes may pump LL callbacks while State or the owner
+    // is borrowed. Preserve the observed UP and its generation, never replay
+    // it into Windows. Both hardware and replacement releases use this FIFO.
     let mut queued = false;
     let wake = PENDING.with_borrow_mut(|pending| {
-        // At most one unresolved release per Win32 VK (256 slots). Duplicate
-        // UPs add no ownership and cannot consume unbounded memory on reentry.
-        if pending.iter().any(|release| release.info.vkCode == info.vkCode) {
+        // Bound duplicates by active generation. Neutral VK_CONTROL can
+        // represent either side. Only untracked hardware needs the VK fallback.
+        if pending.iter().any(|old| match (old.press, press) {
+            (Some(a), Some(b)) => a.generation == b.generation,
+            (None, None) => hold_vk(&old.info) == hold_vk(info),
+            _ => false,
+        }) {
             return false;
         }
         let wake = pending.is_empty();
         queued = true;
-        pending.push_back(Release {
-            message,
-            info: *info,
-            instant: Instant::now(),
-            source_time: crate::source_time::capture_time(),
-        });
+        pending.push_back(release);
         wake
     });
     keyboard_trace::release(keyboard_trace::Stage::Deferred, info, queued);
@@ -69,13 +87,9 @@ pub(super) fn drain() {
         return;
     }
     while let Some(release) = PENDING.with_borrow_mut(VecDeque::pop_front) {
-        let _source_time = crate::source_time::CaptureScope::new(release.source_time);
-        let prepared = with_state(|state| state.prepare_key(release.message, &release.info, release.instant));
-        // Only retire the original route/held ledgers. The native UP already
-        // passed through the nested callback; no second OS event is posted.
-        let available = prepared.is_some();
-        finish(prepared);
-        keyboard_trace::release(keyboard_trace::Stage::Drained, &release.info, available);
+        let info = release.info;
+        let available = release.dispatch();
+        keyboard_trace::release(keyboard_trace::Stage::Drained, &info, available);
     }
 }
 

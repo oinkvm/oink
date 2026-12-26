@@ -231,6 +231,10 @@ def candidate(state, output, cache, tag):
     output.mkdir(parents=True, exist_ok=False)
     for name, raw in feed_site.files(state / 'site/mac').items():
         feed.write(output / 'site/mac' / name, raw)
+    # Build new appcasts from the complete qualified ZIP history, including
+    # items hidden from the old client. The final signer filters both channels.
+    for path in reg['platforms']['mac'].get('archives', {}):
+        feed.write(output / 'site' / path, (state / 'records' / path).read_bytes())
     stable = annotations['channel'] == 'stable'
     sys.path.insert(0, str(feed.ROOT / 'packaging/macos'))
     signer = prepare(cache) / 'bin/sign_update'

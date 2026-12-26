@@ -1,5 +1,6 @@
 //! Only typed local crash summaries and an allowlisted Apple .ips projection cross this boundary.
-//! Paths, symbol text, image/thread names, registers and exception messages are never copied.
+//! Paths, symbol text, registers and exception messages are never copied; threads and
+//! modules keep a listed name (`oink_telemetry::names`).
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(target_os = "macos")]
@@ -11,6 +12,8 @@ pub struct Report {
     timestamp_ms: Option<i64>,
     exception_class: oink_telemetry::ExceptionClass,
     faulting_thread: Option<u64>,
+    #[serde(default)]
+    thread_name: Option<oink_telemetry::ThreadName>,
     #[serde(default)]
     exception_code: Option<u32>,
     #[serde(default)]
@@ -33,7 +36,8 @@ impl Report {
             C::Resource => w::DiagExceptionClass::Resource,
             C::Guard => w::DiagExceptionClass::Guard,
             C::Unhandled => w::DiagExceptionClass::Unhandled,
-            C::Unknown => w::DiagExceptionClass::Indeterminate,
+            // The peer protocol has no value for a stack overflow.
+            C::StackOverflow | C::Unknown => w::DiagExceptionClass::Indeterminate,
         };
         dto::<w::DiagCrashSummary>([
             ("available", self.available.wire()?),
@@ -50,6 +54,7 @@ impl Report {
             "timestamp_ms": self.timestamp_ms,
             "exception_class": self.exception_class,
             "faulting_thread": self.faulting_thread,
+            "thread_name": self.thread_name,
             "exception_code": self.exception_code,
             "frames": self.frames,
             "association": if self.previous_instance { "previous_instance" } else if self.available { "not_correlated_with_trigger" } else { "unavailable" },
@@ -70,6 +75,7 @@ pub(super) fn latest_for(directory: &std::path::Path, previous: Option<&str>) ->
             exception_class: summary.crash.exception_class,
             exception_code: summary.crash.exception_code,
             faulting_thread: Some(u64::from(summary.faulting_thread)),
+            thread_name: summary.crash.thread.clone(),
             frames: summary.crash.frames().copied().collect(),
             previous_instance: previous == Some(summary.instance.as_str()),
         };
@@ -106,6 +112,7 @@ fn missing() -> Report {
         timestamp_ms: None,
         exception_class: oink_telemetry::ExceptionClass::Unknown,
         faulting_thread: None,
+        thread_name: None,
         exception_code: None,
         frames: Vec::new(),
         previous_instance: false,
@@ -183,6 +190,7 @@ fn parse(bytes: &[u8]) -> Option<Report> {
         timestamp_ms,
         exception_class,
         faulting_thread: report.get("faultingThread").and_then(Value::as_u64),
+        thread_name: oink_crash::macos::thread_name(&report),
         frames: crate::telemetry::packaged_manifest()
             .1
             .as_ref()

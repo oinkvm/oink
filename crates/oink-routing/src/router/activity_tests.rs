@@ -90,6 +90,7 @@ fn captured_physical_input_and_peer_activity_refresh_but_idle_time_does_not() {
         !r.out.iter().any(|o| matches!(o, Output::ResetUserIdle)),
         "passed local input already reaches CGS"
     );
+    r.fresh_join = false;
     r.holder = PEER;
     r.out.clear();
     r.on_local_event(&event, 1_000_000);
@@ -145,6 +146,7 @@ fn contact_event(len: u8, physical: bool) -> CapturedEvent {
 fn contact_only_input_refreshes_local_and_group_idle_before_early_return() {
     let mut r = router();
     r.cfg.os = Os::MacOS;
+    r.fresh_join = false;
     r.holder = PEER;
     let contact = contact_event(1, true);
     r.on_local_event(&contact, 0);

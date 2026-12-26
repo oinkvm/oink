@@ -35,7 +35,7 @@ it('keeps an unmanaged Windows copy disabled and links vendor terms',async()=>{
  expect(open).toHaveBeenCalledWith('https://www.vb-cable.com');
 });
 
-it.each(['zh-Hans','en','ja','ko'] as const)('keeps vendor licensing in one secondary sentence in %s', language=>{
+it.each(['zh-Hans','zh-Hant','en','ja','ko','pt-BR'] as const)('keeps vendor licensing in one secondary sentence in %s', language=>{
  setLanguage(language);
  render(<VirtualMicrophoneDescription windows/>);
  const link=screen.getByRole('link');
@@ -51,7 +51,7 @@ it.each(['unsupported','not_installed'] as const)('respects supported installati
  await waitFor(()=>expect(screen.getByRole('button',{name:'Install'}).hasAttribute('disabled')).toBe(state==='unsupported'));
 });
 
-it.each(['en','zh-Hans','ja','ko'] as const)('explains the unmanaged VB-CABLE installation in %s',async language=>{
+it.each(['en','zh-Hans','zh-Hant','ja','ko','pt-BR'] as const)('explains the unmanaged VB-CABLE installation in %s',async language=>{
  setLanguage(language);
  vi.spyOn(api,'microphonePluginStatus').mockResolvedValue(status(true,false));
  render(<OinkProvider><VirtualMicrophone windows active/></OinkProvider>);
@@ -59,7 +59,7 @@ it.each(['en','zh-Hans','ja','ko'] as const)('explains the unmanaged VB-CABLE in
  await waitFor(()=>expect(button.hasAttribute('disabled')).toBe(true));
  // The wrapper receives hover because the uninstall button is intentionally disabled.
  fireEvent.pointerEnter(button.parentElement!,{pointerType:'mouse'});
- const copy={en:'VB-CABLE is installed but is not managed by Oink','zh-Hans':'VB-CABLE 已安装，但不由 Oink 管理',ja:'VB-CABLE はインストールされていますが、Oink では管理されていません',ko:'VB-CABLE이 설치되어 있지만 Oink에서 관리하지 않습니다'};
+ const copy={en:'VB-CABLE is installed but is not managed by Oink','zh-Hans':'VB-CABLE 已安装，但不由 Oink 管理','zh-Hant':'已安裝 VB-CABLE，但不是由 Oink 管理',ja:'VB-CABLE はインストールされていますが、Oink では管理されていません',ko:'VB-CABLE이 설치되어 있지만 Oink에서 관리하지 않습니다','pt-BR':'O VB-CABLE está instalado, mas não é gerenciado pelo Oink'};
  await waitFor(()=>expect(screen.getByRole('tooltip').textContent).toBe(copy[language]));
 });
 
@@ -236,7 +236,7 @@ it.each([[true,'Uninstall'],[false,'Install']] as const)('offers no Windows rest
  expect(screen.queryByRole('button',{name:'Restart'})).toBeNull();
  expect(document.body.textContent).not.toMatch(/restart/i);
 });
-it.each(['zh-Hans','en','ja','ko'] as const)('has no fixed restart sentence in the Windows description in %s',language=>{
+it.each(['zh-Hans','zh-Hant','en','ja','ko','pt-BR'] as const)('has no fixed restart sentence in the Windows description in %s',language=>{
  setLanguage(language);
  render(<VirtualMicrophoneDescription windows/>);
  expect(document.body.textContent).not.toMatch(/重启|restart|再起動|다시 시작/i);

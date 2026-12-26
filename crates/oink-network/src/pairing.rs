@@ -561,12 +561,11 @@ impl Sessions {
                 if s.view.direction != Direction::Outgoing {
                     return Err(protocol(v1::ErrorCode::StateConflict.into()));
                 }
-                if s.accepted {
-                    return Ok(Vec::new());
-                }
+                // Accept enables PAKE internally. The initiator still sees the
+                // same ShowCode view, so a Cancel from that view stays valid
+                // even when Accept reaches the owner first.
                 self.active.get_mut(&id).unwrap().accepted = true;
-                self.changed(id);
-                Ok(vec![Effect::Changed])
+                Ok(Vec::new())
             }
             Message::ConfigPairDeclined(declined) => {
                 let p = declined.reason().map_err(protocol)?;
@@ -1036,7 +1035,7 @@ mod tests {
     fn one(effects: Vec<Effect>) -> Message {
         sent(effects).into_iter().next().unwrap()
     }
-    fn connect(i: &mut Sessions, r: &mut Sessions, n: u8, now: Instant) -> PairId {
+    fn pending(i: &mut Sessions, r: &mut Sessions, n: u8, now: Instant) -> PairId {
         let Message::ConfigPairRequest(req) =
             one(i.start(context(i.local, r.local, n), r.local, transcript()).unwrap())
         else {
@@ -1045,9 +1044,67 @@ mod tests {
         let id = wire::read_pair(&req.pair_id().unwrap()).unwrap();
         let reply = one(r.request(req, i.local, transcript(), false, now).unwrap());
         i.receive(r.local, reply, now).unwrap();
+        id
+    }
+    fn connect(i: &mut Sessions, r: &mut Sessions, n: u8, now: Instant) -> PairId {
+        let id = pending(i, r, n, now);
         let reply = one(r.accept(id, r.view(id).unwrap().revision).unwrap());
         i.receive(r.local, reply, now).unwrap();
         id
+    }
+    #[test]
+    fn decline_ends_the_pending_request_without_acceptance() {
+        let now = Instant::now();
+        let mut a = Sessions::new(boot(1));
+        let mut b = Sessions::new(boot(2));
+        let id = pending(&mut a, &mut b, 1, now);
+        let before = a.view(id).unwrap().clone();
+        let decline = one(b.decline(id, b.view(id).unwrap().revision).unwrap());
+        // Hold the response after the receiver has already declined.
+        assert!(b.snapshot().requests.is_empty());
+        assert_eq!(a.view(id), Some(&before));
+        assert!(!a.active[&id].accepted);
+        let ack = one(a.receive(b.local, decline, now).unwrap());
+        let ended = a.view(id).unwrap();
+        assert_eq!(ended.phase, Phase::Ended);
+        assert_eq!(
+            ended.terminal.as_ref().unwrap().code().unwrap(),
+            dto::PairCode::Declined
+        );
+        assert!(b.receive(a.local, ack, now).unwrap().is_empty());
+    }
+    #[test]
+    fn cancel_from_displayed_code_wins_on_both_sides_of_accept_delivery() {
+        for deliver_first in [true, false] {
+            let now = Instant::now();
+            let mut a = Sessions::new(boot(1));
+            let mut b = Sessions::new(boot(2));
+            let id = pending(&mut a, &mut b, 1, now);
+            let revision = a.view(id).unwrap().revision;
+            let accept = one(b.accept(id, b.view(id).unwrap().revision).unwrap());
+            // B is already entering the code in both schedules. Only the
+            // delivery of its Accept relative to A's Cancel changes.
+            assert_eq!(b.view(id).unwrap().phase, Phase::EnterCode);
+            if deliver_first {
+                a.receive(b.local, accept.clone(), now).unwrap();
+                assert!(a.active[&id].accepted);
+            }
+            let cancel = one(a.cancel(id, revision).unwrap());
+            if !deliver_first {
+                let late = one(a.receive(b.local, accept, now).unwrap());
+                assert!(matches!(late, Message::ConfigPairEnded(_)));
+            }
+            let ack = one(b.receive(a.local, cancel, now).unwrap());
+            assert!(a.receive(b.local, ack, now).unwrap().is_empty());
+            for (owner, expected) in [
+                (&a, dto::PairCode::CancelledLocally),
+                (&b, dto::PairCode::CancelledByPeer),
+            ] {
+                let view = owner.view(id).unwrap();
+                assert_eq!(view.phase, Phase::Ended);
+                assert_eq!(view.terminal.as_ref().unwrap().code().unwrap(), expected);
+            }
+        }
     }
     #[test]
     fn waiting_has_no_deadline_and_crossed_requests_remain_independent() {

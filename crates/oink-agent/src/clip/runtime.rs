@@ -155,19 +155,25 @@ impl Task {
         let wake = self.streams.wake();
         let mut serving = tokio::task::JoinSet::new();
         let mut maintaining = tokio::task::JoinSet::new();
-        let mut maintenance = tokio::time::interval(Duration::from_secs(1));
-        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let grants = group.source_grants();
+        let mut probe = false;
+        let expiry = async {
+            if let Some(store) = &grants {
+                store.run_expiry().await;
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::pin!(expiry);
         let data = self.data_dir.clone();
         let backend = self.backend.clone();
-        let registry = self.shared.native.clone();
         let _ = tokio::task::spawn_blocking(move || {
             oink_clipboard::store::recover(&data);
             backend.initialize_store(data);
-            let _ = registry.check_clipboard(backend.as_ref());
         })
         .await;
         self.streams.pause_changed(!self.active());
         self.capture();
+        let mut configured = 0;
         let mut published = None;
         loop {
             let observation = (
@@ -200,17 +206,7 @@ impl Task {
                 _=tokio::time::sleep_until(deadline.into())=>{},
                 _=serving.join_next(),if !serving.is_empty()=>{},
                 _=maintaining.join_next(),if !maintaining.is_empty()=>{},
-                _=maintenance.tick(),if maintaining.is_empty()=>{
-                    let registry = self.shared.native.clone();
-                    let backend = self.backend.clone();
-                    // Metadata-only even while sharing/watch is paused. Native
-                    // identity and durable cleanup never run on the actor.
-                    maintaining.spawn_blocking(move || {
-                        if let Err(error) = registry.check_clipboard(backend.as_ref()) {
-                            tracing::debug!(kind = ?error.kind(), "source clipboard retention check deferred");
-                        }
-                    });
-                },
+                _=&mut expiry=>{},
                 change=changes.next()=>match change {
                     Some(ConfigChange::State{..})=>handle.config_state_changed(&node),
                     Some(ConfigChange::Facts{device,capabilities_changed})=>self.streams.facts_changed(device,capabilities_changed),
@@ -232,10 +228,24 @@ impl Task {
                         );
                         self.captured(before,result,key,identity);
                     },
-                    Some(Input::Applied{id,ticket,publication})=>self.applied(id,ticket,publication),
-                    Some(Input::LocalChange(count))=>if self.active(){self.observe(count);},
+                    Some(Input::Applied{id,ticket,publication})=>{
+                        self.applied(id,ticket,publication);
+                        probe = true;
+                    },
+                    Some(Input::LocalChange(count))=>if self.active(){
+                        self.observe(count);
+                        probe = true;
+                    },
                     Some(Input::Reconfigure(generation))=>if generation == self.shared.generation.load(Ordering::Acquire) {
                         self.reconfigure();
+                        configured = generation;
+                        if !self.active() && let Some(store) = &grants {
+                            // No watch while paused. End this clipboard owner
+                            // now; independent Drop deadlines remain armed.
+                            if let Err(error) = store.observe_clipboard(None) {
+                                tracing::warn!(kind=?error.kind(), "source clipboard release failed");
+                            }
+                        }
                     },
                     Some(Input::FetchFiles)=>self.fetch(),
                     Some(Input::CancelFiles)=>{self.cancel_native_write();self.fetch_requested=None;self.cancelled=self.current_id();if let Some(mut status)=handle.transfer(){status.phase=FileTransferPhase::Cancelled;self.set_transfer(Some(status));}},
@@ -245,6 +255,18 @@ impl Task {
                     Some(Input::Barrier(reply))=>{let _=reply.send(());},
                     Some(Input::Stop(reply))=>{let _=reply.send(());break;},None=>break,
                 },
+            }
+            if probe && maintaining.is_empty() {
+                probe = false;
+                if grants.as_ref().is_some_and(|store| store.has_clipboard_cache()) {
+                    let registry = self.shared.native.clone();
+                    let backend = self.backend.clone();
+                    maintaining.spawn_blocking(move || {
+                        if let Err(error) = registry.check_clipboard(backend.as_ref()) {
+                            tracing::debug!(kind=?error.kind(), "source clipboard identity unavailable");
+                        }
+                    });
+                }
             }
             for (peer, stream) in self.streams.take_closed() {
                 if self
@@ -258,7 +280,13 @@ impl Task {
                     // FileLinks retires it on owner pause or peer restart.
                 }
             }
-            let messages = self.streams.poll(Instant::now());
+            // The handle can already be active before Reconfigure starts the
+            // resume capture. Then, while the worker runs, Ordering has no
+            // quiet-window deadline to keep a competing write from overwriting
+            // the source we are about to announce. Both commands wake this loop.
+            let ready = configured == self.shared.generation.load(Ordering::Acquire)
+                && (self.capture.is_none() || !self.sending());
+            let messages = self.streams.poll_with_delivery(Instant::now(), ready);
             for (peer, message) in messages {
                 let Message::ClipboardOffer(offer) = message else {
                     continue;

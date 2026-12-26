@@ -50,6 +50,8 @@ class PublicRelease(unittest.TestCase):
             notarized=True, notarization={k:dict(status='Accepted',stapled=True) for k in ['app','dmg']},
             launch_smoke=dict(status='passed',signed=True,seconds=10),
             artifacts=[dict(name=name,size=f.stat().st_size,sha256=digest(f))])
+        if platform == 'windows':
+            (path / 'OinkCleanup.exe').write_bytes(b'standalone')
         if platform.startswith('macos'):
             archive = path / name.replace('.dmg', '.zip')
             archive.write_bytes(b'Stapled Sparkle archive')
@@ -74,12 +76,18 @@ class PublicRelease(unittest.TestCase):
                 assets=R.assemble(p/'download',p/'final',28,COMMIT)
             finally:
                 os.chdir(previous)
-            self.assertEqual({x.suffix for x in assets},{'.dmg','.zip','.msi','.json',''})
-            self.assertEqual(len(list((p/'final').iterdir())),7)
+            self.assertEqual({x.suffix for x in assets},{'.dmg','.zip','.msi','.exe','.json',''})
+            self.assertEqual(len(list((p/'final').iterdir())),8)
+            self.assertIn(p/'final/OinkCleanup.exe', assets)
+            self.assertIn(f"{digest(p/'final/OinkCleanup.exe')}  OinkCleanup.exe", (p/'final/SHA256SUMS').read_text())
             self.assertFalse((p/'final/update.json').exists())
             release=json.loads((p/'final/release.json').read_text())
             self.assertEqual({a['name'] for a in release['artifacts']},
-                             {a.name for a in assets if a.suffix in ('.dmg','.zip','.msi')})
+                             {a.name for a in assets if a.suffix in ('.dmg','.zip','.msi','.exe')})
+            self.assertEqual(len(release['platforms']['windows']['artifacts']), 1)
+            (p/'download/windows/OinkCleanup.exe').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'hash'):
+                R.assemble(p/'download',p/'bad',28,COMMIT)
             self.assertNotIn('update.json', (p/'final/SHA256SUMS').read_text())
             for line in (p/'final/SHA256SUMS').read_text().splitlines():
                 sha,name=line.split('  ');self.assertEqual(sha,digest(p/'final'/name))
@@ -96,13 +104,38 @@ class PublicRelease(unittest.TestCase):
             record['notarized']=True;(directory/'release.json').write_text(json.dumps(record));(directory/record['artifacts'][0]['name']).write_bytes(b'bad')
             with self.assertRaisesRegex(ValueError,'hash'):R.stage(p/'packages',p/'out','macos',28,COMMIT)
 
+    @patch.object(R, 'source_tree_sha256', return_value=TREE)
+    def test_windows_requires_cleanup_from_the_same_package(self, _hash):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            package, _ = self.package(p/'packages', 'windows')
+            (package/'OinkCleanup.exe').unlink()
+            with self.assertRaisesRegex(ValueError, 'OinkCleanup'):
+                R.stage(p/'packages', p/'out', 'windows', 28, COMMIT)
+        workflow = (ROOT/'.github/workflows/release.yml').read_text()
+        self.assertLess(workflow.index('tools/oink-cleanup/build.py'), workflow.index('public_release.py stage'))
+
     def test_publish_is_draft_targeted_and_refuses_different_existing_tag(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp);(p/'release.json').write_text(json.dumps(dict(built_commit=COMMIT,artifacts=[dict(name='x.dmg'),dict(name='x.msi')])))
             with patch.object(R.subprocess,'check_output',return_value=''),patch.object(R.subprocess,'run') as run:
+                with self.assertRaisesRegex(ValueError, 'OinkCleanup'):
+                    R.publish(p, COMMIT, Path('notes.txt'))
+                run.assert_not_called()
+                tool = p/'OinkCleanup.exe'
+                tool.write_bytes(b'standalone')
+                record = json.loads((p/'release.json').read_text())
+                record['artifacts'].append(dict(name=tool.name, size=tool.stat().st_size, sha256=digest(tool)))
+                (p/'release.json').write_text(json.dumps(record))
+                (p/'SHA256SUMS').write_text(f'{digest(tool)}  {tool.name}\n')
                 R.publish(p,COMMIT,Path('notes.txt'));cmd=run.call_args.args[0]
                 self.assertIn('--draft',cmd);self.assertEqual(cmd[cmd.index('--target')+1],COMMIT)
-                self.assertEqual(len(cmd[-4:]),4)
+                self.assertIn(str(tool), cmd)
+                self.assertIn(str(p/'SHA256SUMS'), cmd)
+                (p/'SHA256SUMS').write_text('')
+                with self.assertRaisesRegex(ValueError, 'OinkCleanup'):
+                    R.publish(p, COMMIT, Path('notes.txt'))
+                run.assert_called_once()
             with patch.object(R.subprocess,'check_output',return_value='c'*40+'\trefs/tags/v0.1.0\n'),patch.object(R.subprocess,'run') as run:
                 with self.assertRaisesRegex(ValueError,'different'):R.publish(p,COMMIT,Path('notes.txt'))
                 run.assert_not_called()

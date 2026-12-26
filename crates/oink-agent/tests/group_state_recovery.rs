@@ -11,7 +11,7 @@ use oink_agent::{
 use oink_input::InputBackend;
 use oink_test_support::input::FakeInput;
 use std::{
-    net::{TcpListener, UdpSocket},
+    net::{Ipv4Addr, TcpListener, UdpSocket},
     sync::Arc,
 };
 
@@ -24,20 +24,15 @@ fn unreadable_group_keeps_ipc_and_reset_starts_sharing_in_same_node() {
     let dir = tempfile::tempdir().unwrap();
     let bad = b"{ incomplete group state";
     std::fs::write(dir.path().join(STATE_FILE), bad).unwrap();
-    // Discovery is adjacent to QUIC. Reserve a random pair for this fixture;
-    // a fixed machine-wide range makes parallel cargo invocations race.
-    let (reserved, beacon) = loop {
-        let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let Some(beacon) = UdpSocket::bind(("127.0.0.1", port + 1)).ok() else {
-            continue;
-        };
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            break (socket, beacon);
-        }
-    };
-    let port = reserved.local_addr().unwrap().port();
-    drop((reserved, beacon));
+    // The node must leave these ports alone, so they are released before it
+    // starts. The reservation stays below the ephemeral range and keeps its file
+    // lease: neither bind(:0) in another program nor a parallel test takes them.
+    let port = oink_network::test_ports::reserve(Ipv4Addr::LOCALHOST.into());
+    drop((
+        oink_network::test_ports::take_udp((Ipv4Addr::LOCALHOST, port).into()).unwrap(),
+        oink_network::test_ports::take_udp((Ipv4Addr::LOCALHOST, port + 1).into()).unwrap(),
+        oink_network::test_ports::take_tcp((Ipv4Addr::LOCALHOST, port).into()).unwrap(),
+    ));
     let input = Arc::new(FakeInput::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut config = oink_test_support::network_config(dir.path().into(), "recovery", port);

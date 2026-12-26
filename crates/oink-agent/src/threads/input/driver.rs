@@ -1,7 +1,12 @@
 use super::*;
 mod cursor;
+mod sync_lock;
 use crate::streams::input::{Adapter, RouterAdapter, wire};
-use crate::threads::{MainCommand, inject::InjectItem, notices::Notices};
+use crate::threads::{
+    MainCommand,
+    inject::{InjectItem, QueuedModes},
+    notices::Notices,
+};
 use oink_foundation::handoff_timing::{self, Event as TimingEvent, Stage as TimingStage, Token as TimingToken};
 use oink_foundation::input::{CaptureMode, CaptureTime, CapturedEvent, Disposition, InjectEvent};
 use oink_input::capture_loop::{CaptureLoop, Wake};
@@ -20,16 +25,45 @@ enum ModeDispatch {
     Callback = 1,
     ClipCheck = 2,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputOrigin {
+    Other,
+    PointerShortcut,
+    LocalMotion,
+}
 #[derive(Default)]
 struct Pair {
+    local_fence: Option<(u64, u64)>,
+    remote_fence: Option<(u64, Instant)>,
+    wait_lock_ack: bool,
+    legacy_barrier: Option<u64>,
     first_motion_epoch: Option<u64>,
     admission: Option<wire::PeerAdmission>,
     outbound: Option<(SendStream, Option<DatagramSend>)>,
     inbound: Option<(RecvStream, Option<DatagramRecv>)>,
+    lookahead: Option<(Vec<u8>, Instant)>,
     opening: usize,
     attached: bool,
+    peer_paused: bool,
     releasing: bool,
     os: Option<Os>,
+}
+impl Pair {
+    // The network owner closes queues before the ordinary close notice arrives.
+    fn closed_stream(&self) -> Option<(Which, StreamCode)> {
+        if self.inbound.as_ref().is_some_and(|(stream, _)| stream.is_closed()) {
+            return Some((Which::Inbound, StreamCode::None));
+        }
+        let (stream, _) = self.outbound.as_ref()?;
+        stream.is_closed().then(|| {
+            let code = if stream.is_cancelled() {
+                StreamCode::Cancelled
+            } else {
+                StreamCode::None
+            };
+            (Which::Outbound, code)
+        })
+    }
 }
 struct Motion {
     at: Instant,
@@ -55,6 +89,8 @@ struct PendingOwnerApply {
     reply: super::OwnerApplyReply,
 }
 pub(super) struct Driver {
+    #[cfg(test)]
+    heartbeat_refreshes: usize,
     backlog_sequence: u64,
     backlog_check: Instant,
     resume_hotkey: Option<oink_input::capture_loop::ResumeHotkey>,
@@ -96,6 +132,8 @@ pub(super) struct Driver {
     session_locked: Option<bool>,
     auto_unlock: crate::auto_unlock::EntryGate,
     sync_unlock: crate::auto_unlock::sync::SyncGate,
+    unlock_valid: Arc<std::sync::atomic::AtomicBool>,
+    lock_pending: Option<(DeviceId, crate::auto_unlock::lock::Permit)>,
     recent_remote_input: Option<(DeviceId, Instant)>,
     /// Admission bit of the queued local password transaction; `Some(source)`
     /// for a sync transaction, which only its own source's loss revokes.
@@ -155,6 +193,7 @@ impl Driver {
                 );
             }
             if let Some((stream, motion)) = &pair.inbound {
+                include(pair.lookahead.as_ref().map(|(_, at)| *at), "reliable lookahead");
                 include(stream.oldest_pending(), "reliable receive");
                 include(
                     motion.as_ref().and_then(DatagramRecv::oldest_pending),
@@ -206,6 +245,9 @@ impl Driver {
         config.capture_reports_key_repeat = snapshots.capture_reports_key_repeat;
         let online = BTreeSet::from([local]);
         let mut router = Router::new(config, Arc::new(layout.topology.with_online(online.clone())));
+        if environment.login_desktop || environment.require_unlocked_session {
+            router.keyboard_session_locked(Some(true));
+        }
         router.set_local_input_transform(snapshots.local_input_transform.clone());
         router.enable_system_clip_recheck(os == Os::Windows);
         router.set_volume_notifications_probe(Arc::new(oink_audio::device_notifications::recent_windows_notifications));
@@ -215,6 +257,8 @@ impl Driver {
         let modifier_backend = native.clone();
         router.set_modifier_release_probe(Arc::new(move |mask| modifier_backend.reconcile_passed_modifiers(mask)));
         router.set_local_feel(native.feel_profile());
+        #[cfg(target_os = "macos")]
+        router.set_mac_scroll_probe(oink_input::mac_natural_scroll);
         let trail = super::trail::Trail::new();
         trail.duration(settings.cursor_trail_duration_ms);
         let _ = main.send(MainCommand::TrailDuration(settings.cursor_trail_duration_ms));
@@ -231,6 +275,8 @@ impl Driver {
             router.set_input_suspended(true);
         }
         Self {
+            #[cfg(test)]
+            heartbeat_refreshes: 0,
             backlog_sequence: 0,
             backlog_check: now,
             resume_hotkey: None,
@@ -272,6 +318,8 @@ impl Driver {
             session_locked: None,
             auto_unlock: Default::default(),
             sync_unlock: Default::default(),
+            unlock_valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            lock_pending: None,
             recent_remote_input: None,
             local_unlock_admission: None,
             capture_initialized: false,
@@ -299,6 +347,28 @@ impl Driver {
     fn micros(&self) -> u64 {
         self.now.saturating_duration_since(self.start).as_micros() as u64
     }
+    fn sync_keyboard_session(&mut self) {
+        let locked = if self.environment.login_desktop
+            || (self.environment.require_unlocked_session && self.session_locked.is_none())
+        {
+            Some(true)
+        } else {
+            self.session_locked
+        };
+        self.adapter.router_mut().keyboard_session_locked(locked);
+    }
+    fn begin_group_join(&mut self) {
+        // The adapter owns attachment, not just Router's peer table. Fence any
+        // still attached pairs before replacing the routing incarnation. The
+        // existing release completion replays the current opening if still live.
+        // Wake replaces the routing instance, not a surviving authenticated
+        // stream. Its peer-issued ticket and unlock barriers still belong to
+        // that stream. Only our own ticket must be renewed on reattachment.
+        for peer in self.pairs.keys().copied().collect::<Vec<_>>() {
+            self.release_input(peer);
+        }
+        self.adapter.router_mut().begin_group_join();
+    }
     fn refresh(&mut self) {
         self.adapter
             .router_mut()
@@ -310,7 +380,16 @@ impl Driver {
             // reconnect availability. Repeated absence in its snapshots is not
             // a removal: recalling here would broadcast a newer local claim and
             // pull the whole group's pointer to this otherwise idle member.
-            if focus != self.local && self.layout.devices.contains(&focus) && !layout.devices.contains(&focus) {
+            if layout.group != self.layout.group {
+                for pair in self.pairs.values_mut() {
+                    pair.clear_lock_session();
+                }
+                self.begin_group_join();
+            } else if focus != self.local
+                && !self.adapter.router().fresh_join_pending()
+                && self.layout.devices.contains(&focus)
+                && !layout.devices.contains(&focus)
+            {
                 self.adapter.router_mut().return_pointer_home();
             }
             // Periodic facts may republish an identical snapshot. Reinstalling it
@@ -381,7 +460,18 @@ impl Driver {
             if environment.displays_asleep && !self.environment.displays_asleep {
                 self.adapter.router_mut().on_displays_asleep();
             }
+            if !environment.system_sleeping
+                && (self.environment.system_sleeping || environment.system_wake != self.environment.system_wake)
+            {
+                self.begin_group_join();
+            }
             if environment.system_sleeping != self.environment.system_sleeping {
+                self.revoke_lock();
+                if environment.system_sleeping {
+                    for pair in self.pairs.values_mut() {
+                        pair.local_fence = None;
+                    }
+                }
                 self.adapter
                     .router_mut()
                     .set_input_suspended(self.paused || environment.system_sleeping);
@@ -523,10 +613,9 @@ impl Driver {
         let router = self.adapter.router();
         if !self.status_dirty
             && status.contact_diagnostics == Some(router.contact_diagnostic_state())
-            && status.update_held_input == router.update_input_held()
-            && status.update_remote_control == router.update_remote_control(self.micros())
             && status.update_locked == (self.session_locked != Some(false) || self.environment.secure_input)
             && status.update_suspended == (self.environment.system_sleeping || self.environment.displays_asleep)
+            && status.owner_game_mode == Some(router.owner_game_mode())
             && status.pointer_focus == router.has_pointer_focus()
             && status.dnd_active == (router.dnd_state_name() != "idle")
             && status.dnd_host_pending == router.dnd_host_pending()
@@ -572,8 +661,6 @@ impl Driver {
         peers.sort_by_key(|peer| peer.peer);
         let status = InputStatus {
             contact_diagnostics: Some(router.contact_diagnostic_state()),
-            update_held_input: router.update_input_held(),
-            update_remote_control: router.update_remote_control(self.micros()),
             update_locked: self.session_locked != Some(false) || self.environment.secure_input,
             update_suspended: self.environment.system_sleeping || self.environment.displays_asleep,
             focus: Some(self.adapter.router().focus().holder),
@@ -588,6 +675,7 @@ impl Driver {
             mouse_mode: self.adapter.router().config().settings.mouse_mode,
             keyboard_mode: self.adapter.router().config().settings.keyboard_mode,
             screen_local_input: self.adapter.router().screen_local_input(),
+            owner_game_mode: Some(router.owner_game_mode()),
             game_status: Some(self.adapter.router().game_mode()),
             pointer_focus: self.adapter.router().has_pointer_focus(),
             dnd_active: self.adapter.router().dnd_state_name() != "idle",
@@ -609,8 +697,18 @@ impl Driver {
         }
     }
     fn detach(&mut self, peer: DeviceId) {
+        // A stream may close while native releases from wake are pending.
+        if let Some(pair) = self.pairs.get_mut(&peer) {
+            pair.clear_lock_session();
+        }
+        self.release_input(peer);
+    }
+    fn release_input(&mut self, peer: DeviceId) {
         self.auto_unlock.cancel();
         self.sync_unlock.disconnected(peer);
+        if self.lock_pending.as_ref().is_some_and(|(source, _)| *source == peer) {
+            self.revoke_lock();
+        }
         if let Some((allowed, source)) = &self.local_unlock_admission
             && source.is_none_or(|source| source == peer)
         {
@@ -622,9 +720,13 @@ impl Driver {
         let Some(pair) = self.pairs.get_mut(&peer) else {
             return;
         };
+        if self.cursor.pending.as_ref().is_some_and(|p| p.peer == peer) {
+            self.cursor.pending = None;
+        }
         if !pair.attached {
             return;
         }
+        pair.local_fence = None;
         pair.attached = false;
         pair.releasing = true;
         if let Some(trace) = &self.inject.trace {
@@ -644,7 +746,13 @@ impl Driver {
             return;
         }
         let pair = &self.pairs[&peer];
-        if self.paused || pair.releasing || pair.attached || pair.outbound.is_none() || pair.inbound.is_none() {
+        if self.paused
+            || pair.peer_paused
+            || pair.releasing
+            || pair.attached
+            || pair.outbound.is_none()
+            || pair.inbound.is_none()
+        {
             return;
         }
         let Some(admission) = pair.admission.as_ref() else {
@@ -658,6 +766,11 @@ impl Driver {
         else {
             return;
         };
+        // Attaching immediately replays the inbound stream's cached FocusState.
+        if let Some((which, code)) = pair.closed_stream() {
+            self.fault(peer, which, false, code);
+            return;
+        }
         self.adapter.attach(admission, &state, pair.os.unwrap_or(Os::Other));
         if self.adapter.attached(peer) {
             self.pairs.get_mut(&peer).unwrap().attached = true;
@@ -667,6 +780,11 @@ impl Driver {
             self.status_dirty = true;
             self.sync_layout(false);
             self.outputs(None);
+            if let Some(locked) = self.session_locked {
+                let pair = &self.pairs[&peer];
+                let wait = locked && (pair.wait_lock_ack || pair.legacy_barrier.is_some());
+                self.issue_lock_fence(peer, wait);
+            }
         }
     }
     fn fault(&mut self, peer: DeviceId, which: Which, full: bool, code: StreamCode) {
@@ -761,6 +879,11 @@ impl Driver {
         self.command(queued.command);
     }
     fn command(&mut self, command: InputCommand) {
+        let origin = if matches!(command, InputCommand::MovePointerTo(_)) {
+            OutputOrigin::PointerShortcut
+        } else {
+            OutputOrigin::Other
+        };
         if self.stopping {
             return;
         }
@@ -796,6 +919,7 @@ impl Driver {
                 self.owner_fence(reply, failures, true, None);
             }
             InputCommand::ApplyOwnerPreferences {
+                explicit_game_selection,
                 expected_emergency_sequence,
                 mut routing,
                 input_transform,
@@ -814,6 +938,9 @@ impl Driver {
                 routing.accept_contacts = accept_contacts;
                 self.snapshots.settings.publish(routing);
                 self.refresh();
+                if explicit_game_selection {
+                    self.adapter.router_mut().restore_game_preference();
+                }
                 self.adapter.router_mut().set_local_input_transform(input_transform);
                 self.owner_fence(reply, failures, false, disabling.then_some(expected_emergency_sequence));
             }
@@ -846,6 +973,7 @@ impl Driver {
                     let _ = reply.send(Err(vec![Blocker::OwnerMissing]));
                     return;
                 }
+                self.revoke_lock();
                 self.update_hold = Some((generation, Instant::now() + Duration::from_secs(30)));
                 // Reuse the ordinary pause teardown out of band so a pending
                 // native drag/source continuation cannot hold the release fence.
@@ -902,6 +1030,7 @@ impl Driver {
                     // A local pause cancels a pending sync challenge before its
                     // sessions close: that is the user's choice, not a lost source.
                     self.sync_unlock.cancel();
+                    self.revoke_lock();
                     self.declarations.clear();
                     self.trail.pause();
                     for peer in self.pairs.keys().copied().collect::<Vec<_>>() {
@@ -951,6 +1080,7 @@ impl Driver {
                 if changed {
                     self.detach(peer);
                     if let Some(pair) = self.pairs.get_mut(&peer) {
+                        pair.peer_paused = false;
                         pair.outbound = None;
                         pair.inbound = None;
                         pair.opening = 0;
@@ -973,6 +1103,7 @@ impl Driver {
                         pair.outbound = None;
                         pair.inbound = None;
                         pair.admission = None;
+                        pair.peer_paused = false;
                         pair.opening = 0;
                     }
                     self.adapter.clear_received(peer);
@@ -992,13 +1123,18 @@ impl Driver {
                 }
             }
             InputCommand::SessionLocked(locked) => {
+                // A repeated unlocked sample may be an unlock notification or
+                // coalesced lock/unlock. Retire the previous ticket either way.
+                if self.session_locked != locked || locked == Some(false) {
+                    self.lock_state_changed(locked);
+                }
                 if self.session_locked != locked {
                     self.cursor_invalidate();
                 }
                 self.auto_unlock
                     .observe(locked, self.adapter.router().focus().holder, self.local);
                 self.session_locked = locked;
-                self.adapter.router_mut().keyboard_session_locked(locked);
+                self.sync_keyboard_session();
             }
             InputCommand::GameMode(mode) => self.adapter.router_mut().set_game_mode(mode),
             InputCommand::LocalFeel(feel) => self.adapter.router_mut().set_local_feel(feel),
@@ -1025,6 +1161,7 @@ impl Driver {
             }
             InputCommand::PeerFacts {
                 boot,
+                paused,
                 os,
                 displays,
                 transform,
@@ -1037,11 +1174,26 @@ impl Driver {
                 {
                     // Attachment replays this cache after the input opening completes.
                     // Facts may arrive first, so retain their OS for that later attach.
-                    self.pairs.get_mut(&boot.device_id).unwrap().os = Some(os);
+                    let pair = self.pairs.get_mut(&boot.device_id).unwrap();
+                    pair.os = Some(os);
+                    let was_paused = std::mem::replace(&mut pair.peer_paused, paused);
                     let now = self.micros();
                     self.adapter.router_mut().set_peer_os(boot.device_id, os, now);
                     self.adapter.router_mut().set_peer_displays(boot.device_id, displays);
                     self.adapter.router_mut().set_peer_input_transform(boot, transform);
+                    // A cutover keeps the drained relay reader until the first
+                    // direct write. If the writer pauses first, no RESET can
+                    // reach that reader. Retire its opening on the matching
+                    // Boot's pause edge so resume cannot replay it. A new I0
+                    // can precede the resume facts, so keep it across duplicate
+                    // pause observations and gate attachment until both arrive.
+                    if paused != was_paused {
+                        if paused {
+                            self.fault(boot.device_id, Which::Inbound, false, StreamCode::Cancelled);
+                        } else {
+                            self.attach(boot.device_id);
+                        }
+                    }
                 }
             }
             InputCommand::DiagnosticsSnapshot => {
@@ -1160,6 +1312,7 @@ impl Driver {
                     motion.set_wake(wake.clone());
                 }
                 let pair = self.pairs.entry(peer).or_default();
+                pair.lookahead = None;
                 pair.inbound = Some((input, motion));
                 pair.opening = 0;
                 pair.os = Some(peer_os);
@@ -1315,7 +1468,10 @@ impl Driver {
                     }
                     // Focus-independent: the source confirmed it is unlocked on
                     // this session and must still be attached.
-                    super::LocalUnlockAdmission::Sync(source) => (self.adapter.attached(source), Some(source)),
+                    super::LocalUnlockAdmission::Sync(source) => (
+                        self.adapter.attached(source) && !self.block_old_unlock(source),
+                        Some(source),
+                    ),
                 };
                 if !self.paused && self.update_hold.is_none() && self.session_locked == Some(true) && admitted {
                     self.local_unlock_admission = Some((job.admission(), source));
@@ -1325,9 +1481,10 @@ impl Driver {
                     job.reject();
                 }
             }
+            InputCommand::SyncLockBroadcast { at } => self.broadcast_lock(at),
             InputCommand::SyncUnlockBroadcast { epoch } => self.broadcast_sync_unlock(epoch),
             InputCommand::SyncUnlockQuery { source, reply } => {
-                if self.paused || self.update_hold.is_some() {
+                if self.paused || self.update_hold.is_some() || self.block_old_unlock(source) {
                     let _ = reply.try_send(crate::auto_unlock::sync::SourceAnswer::Cancelled);
                 } else if !self.adapter.attached(source) {
                     let _ = reply.try_send(crate::auto_unlock::sync::SourceAnswer::Disconnected);
@@ -1372,7 +1529,7 @@ impl Driver {
         if self.update_hold.is_some() {
             self.adapter.router_mut().set_input_suspended(true);
         }
-        self.outputs(None);
+        self.outputs_with_origin(None, ModeDispatch::Queued, origin);
     }
     fn current_inbound(&self, peer: DeviceId, stream: StreamId) -> bool {
         self.pairs
@@ -1464,7 +1621,7 @@ impl Driver {
     }
     fn read(&mut self) -> bool {
         if self.cursor.pending.is_some() {
-            return false;
+            return self.read_pending_motion();
         }
         let mut progressed = false;
         // Reuse the visit buffer: inbound motion polling must not allocate a
@@ -1478,11 +1635,13 @@ impl Driver {
             if self.cursor.pending.is_some() || self.inject.available() < 4096 {
                 break;
             }
-            let received = self
-                .pairs
-                .get_mut(&peer)
-                .and_then(|p| p.inbound.as_mut())
-                .map(|p| p.0.take_timed());
+            let received = self.pairs.get_mut(&peer).and_then(|pair| {
+                let stream = &mut pair.inbound.as_mut()?.0;
+                Some(match pair.lookahead.take() {
+                    Some(next) => Ok(Some(next)),
+                    None => stream.take_timed(),
+                })
+            });
             match received {
                 Some(Ok(Some((bytes, arrived)))) => {
                     progressed = true;
@@ -1604,12 +1763,8 @@ impl Driver {
                 | Message::TimedInput { .. }
                 | Message::Control(ControlMsg::FocusEnter { .. } | ControlMsg::MovePointerEnter { .. })
         );
-        if remote_input && self.adapter.attached(peer) && source != self.local {
-            self.recent_remote_input = Some((source, arrived));
-            if self.auto_unlock.authorized(source, arrived) {
-                let age_ms = arrived.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                let _ = self.main.send(MainCommand::UnlockRemoteInput { source, age_ms });
-            }
+        if remote_input && self.adapter.attached(peer) {
+            self.remote_activity(source, arrived);
         }
         // Only admitted group sources get estimator state. Raw identities/times
         // never enter diagnostics; every source uses its own unsynchronised clock.
@@ -1640,6 +1795,15 @@ impl Driver {
             }
         }
     }
+    fn remote_activity(&mut self, source: DeviceId, arrived: Instant) {
+        if source != self.local {
+            self.recent_remote_input = Some((source, arrived));
+            if self.auto_unlock.authorized(source, arrived) {
+                let age_ms = arrived.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                let _ = self.main.send(MainCommand::UnlockRemoteInput { source, age_ms });
+            }
+        }
+    }
     fn record_jitter(&mut self, peer: DeviceId, source: DeviceId, time: CaptureTime, arrived: Instant, lossy: bool) {
         let (ingress, dispatch) = self.jitter_sources.entry((peer, source, lossy)).or_default();
         let a = arrived.saturating_duration_since(self.start).as_micros() as u64;
@@ -1662,9 +1826,10 @@ impl Driver {
             return;
         };
         if self.session_locked != Some(locked) {
+            self.lock_state_changed(Some(locked));
             self.cursor_invalidate();
             self.session_locked = Some(locked);
-            self.adapter.router_mut().keyboard_session_locked(Some(locked));
+            self.sync_keyboard_session();
         }
         let holder = self.adapter.router().focus().holder;
         self.auto_unlock.observe(Some(locked), holder, self.local);
@@ -1751,6 +1916,16 @@ impl Driver {
         }
         if attached && !self.paused {
             match &message {
+                Message::Control(ControlMsg::FocusState { .. }) => {
+                    if let Some((which, code)) = self.pairs[&peer].closed_stream() {
+                        self.fault(peer, which, false, code);
+                        if which == Which::Inbound {
+                            return;
+                        }
+                        // A live reader still owns this state for a replacement
+                        // writer. The detached adapter only caches it.
+                    }
+                }
                 Message::Control(ControlMsg::UnlockQuery { epoch }) => {
                     crate::auto_unlock::record_flow_diagnostic(4, *epoch, 1);
                     if let Some((stream, _)) = self.pairs[&peer].inbound.as_ref() {
@@ -1762,16 +1937,30 @@ impl Driver {
                     }
                     return;
                 }
+                Message::Control(
+                    control @ (ControlMsg::LockFence { .. } | ControlMsg::LockAck { .. } | ControlMsg::SyncLock { .. }),
+                ) => {
+                    self.receive_lock_control(peer, control);
+                    return;
+                }
                 Message::Control(ControlMsg::SyncUnlock { epoch }) => {
                     let boot = self.pairs[&peer].admission.as_ref().map(|a| a.boot);
                     if let Some(boot) = boot
                         && self.sync_unlock.admit(peer, boot, *epoch)
+                        && !self.block_old_unlock(peer)
                     {
                         let _ = self.main.send(MainCommand::SyncUnlock {
+                            valid: self.unlock_valid.clone(),
                             source: peer,
                             epoch: *epoch,
                         });
                     }
+                    return;
+                }
+                Message::Control(ControlMsg::UnlockReply { epoch, .. })
+                    if self.pairs[&peer].legacy_barrier == Some(*epoch) =>
+                {
+                    self.pairs.get_mut(&peer).unwrap().legacy_barrier = None;
                     return;
                 }
                 Message::Control(ControlMsg::UnlockReply { epoch, unlocked })
@@ -1800,6 +1989,7 @@ impl Driver {
                             .filter(|(source, _)| *source == peer)
                             .map(|(_, at)| at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
                         let _ = self.main.send(MainCommand::UnlockAttempt {
+                            valid: self.unlock_valid.clone(),
                             epoch: *epoch,
                             source: peer,
                             initial_input_age_ms: age_ms,
@@ -1845,6 +2035,9 @@ impl Driver {
                 let (source_status, result) = match incoming_source {
                     None => (1, Err(crate::auto_unlock::EntryRejection::Source)),
                     Some(source) if source == self.local => (2, Err(crate::auto_unlock::EntryRejection::Source)),
+                    Some(source) if self.block_old_unlock(peer) || self.block_old_unlock(source) => {
+                        (3, Err(crate::auto_unlock::EntryRejection::Stale))
+                    }
                     Some(source) if !self.adapter.attached(source) => {
                         (3, Err(crate::auto_unlock::EntryRejection::NotAttached))
                     }
@@ -1871,6 +2064,9 @@ impl Driver {
         self.outputs_at(from, ModeDispatch::Queued);
     }
     fn outputs_at(&mut self, from: Option<DeviceId>, dispatch: ModeDispatch) {
+        self.outputs_with_origin(from, dispatch, OutputOrigin::Other);
+    }
+    fn outputs_with_origin(&mut self, from: Option<DeviceId>, dispatch: ModeDispatch, origin: OutputOrigin) {
         if (self.paused || self.update_hold.is_some() || self.session_locked != Some(true))
             && let Some((allowed, _)) = &self.local_unlock_admission
         {
@@ -1945,12 +2141,14 @@ impl Driver {
             // Router recognizes the hotkey before returning its cleanup batch. Publish
             // offline before handing any of that batch's native releases to injection.
             self.paused = true;
+            self.revoke_lock();
             self.inject.backend().set_input_paused(true);
             self.inject.suspend();
             self.declarations.clear();
             self.motion = None;
             self.trail.pause();
             for (peer, pair) in &mut self.pairs {
+                pair.clear_lock_session();
                 pair.outbound = None;
                 if pair.attached {
                     pair.attached = false;
@@ -1969,7 +2167,27 @@ impl Driver {
             self.adapter.router_mut().set_input_suspended(true);
             outputs.extend(self.adapter.router_mut().drain_outputs());
         }
+        // Before posting even the first focus entry. A received packet's
+        // transport ACK can already be in flight when we learn its source.
+        #[cfg(target_os = "macos")]
+        self.snapshots
+            .priority
+            .set_input(!self.paused && self.update_hold.is_none() && self.adapter.router().forwarding_input());
+        // A plain local delta changes cursor coordinates, which are not in the
+        // heartbeat. Keep all stateful callbacks, polls and reliable posts on
+        // the refresh path, including a safety transition or closed writer.
+        if origin == OutputOrigin::LocalMotion
+            && outputs.is_empty()
+            && self
+                .pairs
+                .values()
+                .all(|pair| pair.outbound.as_ref().is_none_or(|(stream, _)| !stream.is_closed()))
+            && self.inject.backend().input_safety().accepts(self.input_safety)
+        {
+            return;
+        }
         let immediate_modes = dispatch != ModeDispatch::Queued && self.snapshots.mode_switch_in_callback;
+        let mut queued_modes = QueuedModes::default();
         // Record only mode boundaries. An ordinary motion does not read the trace switch.
         for output in &outputs {
             if immediate_modes && let Some(trace) = &self.inject.trace {
@@ -2006,6 +2224,10 @@ impl Driver {
                 // hand_off emits Send before SetMode. Apply the native transition before
                 // publishing FocusEnter, on the capture owner (callback or clip recheck).
                 self.inject.mode_in_callback(self.input_safety, item);
+            } else {
+                // Send can re-enter outputs via fault → detach. Number modes now,
+                // but retain their FIFO positions relative to injection and DnD.
+                self.inject.reserve_mode(&mut queued_modes, &item);
             }
         }
         for output in outputs {
@@ -2063,10 +2285,18 @@ impl Driver {
                     )
                 }
                 Output::SetMode(_) | Output::RestoreLocal { .. } if immediate_modes => {}
-                Output::SetMode(mode) => self.inject.push_in_epoch(self.input_safety, InjectItem::SetMode(mode)),
-                Output::RestoreLocal { at } => self
-                    .inject
-                    .push_in_epoch(self.input_safety, InjectItem::RestoreLocal { at }),
+                Output::SetMode(mode) => self.inject.push_reserved_mode(
+                    self.input_safety,
+                    &mut queued_modes,
+                    InjectItem::SetMode(mode),
+                    origin == OutputOrigin::PointerShortcut && matches!(mode, CaptureMode::Remote { .. }),
+                ),
+                Output::RestoreLocal { at } => self.inject.push_reserved_mode(
+                    self.input_safety,
+                    &mut queued_modes,
+                    InjectItem::RestoreLocal { at },
+                    false,
+                ),
                 Output::Dnd(command) => {
                     // The ordinary worker may start immediately. Publish the
                     // owner's readiness/revocation before releasing its command.
@@ -2410,7 +2640,7 @@ impl Driver {
                     }),
             )
             .chain(self.cursor.pending.as_ref().and_then(|p| p.retry))
-            .chain(self.cursor.pending.as_ref().map(|p| p.at + cursor::MAX_WAIT))
+            .chain(self.cursor.read_deadline())
             .chain(self.motion.as_ref().map(|_| self.budget.ready_at(self.now)))
             .min()
     }
@@ -2509,6 +2739,10 @@ impl Driver {
         let Some(admission) = pair.admission.as_ref() else {
             return;
         };
+        #[cfg(test)]
+        {
+            self.heartbeat_refreshes += 1;
+        }
         let mut records = Vec::new();
         let mut observed = Vec::new();
         if !self.paused && !self.stopping {
@@ -2584,28 +2818,6 @@ impl CaptureLoop for Driver {
             .observe_injected_disable_release(code, pressed, now);
     }
 
-    fn release_local_key(&mut self, event: &CapturedEvent) -> bool {
-        if !self.inject.backend().input_safety().accepts(self.input_safety) {
-            return false;
-        }
-        self.now = Instant::now();
-        let now = self.micros();
-        self.adapter.at(now);
-        let captured = self.inject.trace.as_ref().and_then(|trace| trace.begin_capture());
-        if !self.adapter.router_mut().release_local_passed_key(event, now) {
-            return false;
-        }
-        if let Some(trace) = &self.inject.trace {
-            trace.finish_capture(event, captured, Disposition::Pass);
-        }
-        // The native hook still owns retirement of its press. Only wake the
-        // next safe turn; do not pump native mode/injection work inside here.
-        if let Some(wake) = self.shared.wake.get() {
-            wake();
-        }
-        true
-    }
-
     fn paused_hotkey(&self) -> Option<oink_input::capture_loop::ResumeHotkey> {
         self.resume_hotkey.filter(|_| self.paused && !self.stopping)
     }
@@ -2675,6 +2887,10 @@ impl CaptureLoop for Driver {
         self.adapter.router().keyboard_key_blocked(code)
     }
     fn set_wake(&mut self, wake: Wake) {
+        #[cfg(windows)]
+        self.adapter
+            .router_mut()
+            .set_injected_key_observer(oink_input::capture_loop::observe_injected_key);
         self.inject.backend().watch_input_safety(&wake);
         let _ = self.shared.wake.set(wake.clone());
         self.inject.set_wake(wake);
@@ -2710,22 +2926,31 @@ impl CaptureLoop for Driver {
         let _ = self.main.send(MainCommand::InputStatusChanged);
         self.wake_if_earlier();
     }
+    fn local_touch(&mut self, at: oink_foundation::Point, down: bool) {
+        if self.paused || !self.inject.backend().input_safety().accepts(self.input_safety) {
+            return;
+        }
+        self.now = Instant::now();
+        self.adapter.at(self.micros());
+        self.adapter.router_mut().observe_local_touch(at, down);
+        self.outputs_at(None, ModeDispatch::Callback);
+        self.publish();
+        self.wake_if_earlier();
+    }
+
     fn event(&mut self, event: &CapturedEvent) -> Disposition {
         if !self.inject.backend().input_safety().accepts(self.input_safety) {
             return Disposition::Pass;
         }
-        if event.physical {
-            oink_foundation::maintenance::process().user_input();
-        }
         let source_time = oink_input::source_time::capture_time();
         let captured = self.inject.trace.as_ref().and_then(|trace| trace.begin_capture());
         self.now = Instant::now();
-        if matches!(
+        let motion = matches!(
             event.event,
             oink_foundation::input::InputEvent::PointerDelta { .. }
                 | oink_foundation::input::InputEvent::RawPointerDelta { .. }
-        ) && self.inject.discard_source_motion()
-        {
+        );
+        if motion && self.inject.discard_source_motion() {
             // Local physical motion must obey the same short section as incoming
             // injected motion. macOS may already have updated its cursor before
             // the tap, so positioned Down remains necessary there as on Windows.
@@ -2748,6 +2973,15 @@ impl CaptureLoop for Driver {
             let enabled = self.inject.backend().caps_lock_switches_input_source();
             self.adapter.router_mut().set_mac_caps_switch(enabled.unwrap_or(false));
         }
+        let router = self.adapter.router();
+        let claim = router.focus_claim();
+        let local_motion = motion
+            && !self.pairs.is_empty()
+            && claim.1 == self.local
+            && router.has_pointer_focus()
+            && !router.fresh_join_pending()
+            && !router.dnd_pointer_active()
+            && !router.pointer_buttons_held();
         let disposition = self.adapter.router_mut().on_local_event(event, now);
         if let Some(trace) = &self.inject.trace {
             trace.finish_capture_path(
@@ -2757,8 +2991,17 @@ impl CaptureLoop for Driver {
                 Some(self.adapter.router().contacts_path()),
             );
         }
+        let origin = if local_motion
+            && disposition == Disposition::Pass
+            && self.adapter.router().has_pointer_focus()
+            && self.adapter.router().focus_claim() == claim
+        {
+            OutputOrigin::LocalMotion
+        } else {
+            OutputOrigin::Other
+        };
         self.input_time = Some(source_time);
-        self.outputs_at(None, ModeDispatch::Callback);
+        self.outputs_with_origin(None, ModeDispatch::Callback, origin);
         self.input_time = None;
         self.trail_pointer();
         self.publish();
@@ -2905,6 +3148,9 @@ impl CaptureLoop for Driver {
 }
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.revoke_lock();
+        #[cfg(target_os = "macos")]
+        self.snapshots.priority.set_input(false);
         self.shared.stopped.store(true, Ordering::Release);
         self.notices.closed.store(true, Ordering::Release);
         self.notices.changed.notify_one();

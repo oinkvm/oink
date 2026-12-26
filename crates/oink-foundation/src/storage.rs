@@ -6,6 +6,50 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Preserve the damaged contents of a rebuildable store before publishing its
+/// replacement. The caller must own writes to the store.
+pub fn preserve_invalid(path: &Path, cause: &impl std::fmt::Display) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let prefix = format!("{name}.invalid-");
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup = path.with_file_name(format!("{prefix}{timestamp}"));
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    std::fs::rename(path, &backup)?;
+    tracing::warn!(path = %path.display(), backup = %backup.display(), %cause, "preserved damaged local state");
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let prune = || -> io::Result<()> {
+        for entry in std::fs::read_dir(parent)? {
+            let entry = entry?;
+            if entry.path() != backup
+                && entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(&prefix))
+                    .is_some_and(|suffix| suffix.parse::<u128>().is_ok())
+                && entry.file_type()?.is_file()
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = prune() {
+        tracing::warn!(%error, path = %path.display(), "could not prune previous damaged local state");
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod windows;
 #[cfg(any(windows, test))]

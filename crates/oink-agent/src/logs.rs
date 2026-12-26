@@ -524,12 +524,22 @@ mod tests {
     }
 }
 
+#[cfg(target_os = "macos")]
+static CAPTURE: OnceLock<Mutex<Option<oink_crash::objc::Capture>>> = OnceLock::new();
+
+/// Storage failure is not a request to erase previous captures.
+#[cfg(target_os = "macos")]
+pub(crate) fn suspend_native_exception_capture() {
+    if let Some(slot) = CAPTURE.get() {
+        slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 /// Observe before native unwinding destroys the throwing frames. Raw NSException
 /// text is kept in a bounded local sidecar, outside ordinary logs/ZIPs/telemetry.
 /// This follows local diagnostic recording, independently of upload consent.
 #[cfg(target_os = "macos")]
 pub(crate) fn set_native_exception_capture(enabled: bool) {
-    static CAPTURE: OnceLock<Mutex<Option<oink_crash::objc::Capture>>> = OnceLock::new();
     let mut slot = CAPTURE
         .get_or_init(Default::default)
         .lock()

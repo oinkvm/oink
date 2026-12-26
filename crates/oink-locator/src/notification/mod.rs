@@ -1,7 +1,7 @@
 //! Backend-owned desktop toasts. The queue and rasterizer never query input or
 //! create native windows; only the optional surface worker touches the desktop.
 use oink_foundation::{Point, Rect, display::DisplayInfo};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod color;
@@ -85,12 +85,14 @@ impl Frame {
 #[derive(Clone, Debug)]
 struct Entry {
     id: u64,
-    toast: Toast,
+    toast: Arc<Toast>,
     born: Instant,
     leaving: Option<Instant>,
     button: interaction::ButtonAnimation,
+    // A worker uses one font. Snapshots share line breaks until geometry changes.
+    layout: Arc<OnceLock<raster::Layout>>,
 }
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Queue {
     entries: Vec<Entry>,
     next: u64,
@@ -100,10 +102,11 @@ impl Queue {
         self.next += 1;
         self.entries.push(Entry {
             id: self.next,
-            toast,
+            toast: Arc::new(toast),
             born: now,
             leaving: None,
             button: interaction::ButtonAnimation::default(),
+            layout: Arc::default(),
         });
         self.next
     }
@@ -116,10 +119,11 @@ impl Queue {
             toast.scale = entry.toast.scale;
             *entry = Entry {
                 id: self.next,
-                toast,
+                toast: Arc::new(toast),
                 born: now,
                 leaving: None,
                 button: interaction::ButtonAnimation::default(),
+                layout: Arc::default(),
             };
             self.next
         } else {
@@ -134,12 +138,20 @@ impl Queue {
                 Some(&entry.toast.display.key),
                 entry.toast.display.bounds.center(),
             ) {
-                entry.toast.display = display.clone();
-                entry.toast.scale = displays
+                let scale = displays
                     .iter()
                     .find(|(d, _)| d.key == display.key)
                     .expect("selected display")
                     .1;
+                if entry.toast.scale != scale
+                    || entry.toast.display.bounds.w != display.bounds.w
+                    || entry.toast.display.pixels_per_unit() != display.pixels_per_unit()
+                {
+                    entry.layout = Arc::default();
+                }
+                let toast = Arc::make_mut(&mut entry.toast);
+                toast.display = display.clone();
+                toast.scale = scale;
             }
         }
     }
@@ -149,9 +161,10 @@ impl Queue {
             if !scale.is_finite() || scale < 0.5 {
                 continue;
             }
-            if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-                changed |= e.toast.scale != scale;
-                e.toast.scale = scale;
+            if let Some(e) = self.entries.iter_mut().find(|e| e.id == id && e.toast.scale != scale) {
+                changed = true;
+                e.layout = Arc::default();
+                Arc::make_mut(&mut e.toast).scale = scale;
             }
         }
         changed
@@ -205,7 +218,9 @@ impl Queue {
                 let scale = e.toast.scale.max(0.5);
                 let width = (360.0 * scale).min((d.bounds.w - 32.0 * scale).max(1.0));
                 let density = d.pixels_per_unit();
-                let layout = raster::layout(&e.toast, width, scale * density, text);
+                let layout = e
+                    .layout
+                    .get_or_init(|| raster::layout(&e.toast, width, scale * density, text));
                 let height = (layout.height * scale * density).ceil() / density;
                 let offset = offsets.entry(d.key.clone()).or_insert(INSET * scale);
                 let y = d.bounds.y + *offset;
@@ -238,7 +253,7 @@ impl Queue {
                 let (mut pixels, w, h) = raster::paint(
                     &e.toast,
                     style,
-                    &layout,
+                    layout,
                     scale * density * shrink,
                     text,
                     e.button.sample(now, reduced),
@@ -433,14 +448,14 @@ impl NotificationOverlay {
                         });
                     // Draw the settled endpoint once even if the worker wakes
                     // after a transition's deadline (including a delayed frame).
-                    let frames = if changed
+                    let render = if changed
                         || animated
                         || was_animated
                         || state.revision != last_revision
                         || !events.is_empty()
                         || state.queue.entries.iter().any(|e| e.leaving.is_some())
                     {
-                        Some(state.queue.frames(now, state.style, reduced, &*text))
+                        Some((state.queue.clone(), state.style))
                     } else {
                         None
                     };
@@ -448,7 +463,9 @@ impl NotificationOverlay {
                     // Expiry/removal can change the frame even without a caller update.
                     last_revision = state.revision;
                     drop(state);
-                    if let Some(frames) = frames {
+                    // Native font work and pixel drawing must not block enqueue or replacement.
+                    if let Some((queue, style)) = render {
+                        let frames = queue.frames(now, style, reduced, &*text);
                         visible = !frames.is_empty();
                         surface.present(frames);
                     }
@@ -609,6 +626,51 @@ mod tests {
         // A disconnected display routes to a surviving display and adopts its DPI.
         q.set_displays(&[(display("replacement", -1000.), 1.5)]);
         assert!(frames(&q).iter().all(|f| f.width == 540));
+    }
+
+    #[test]
+    fn animation_reuses_wrapping_until_scale_or_contents_change() {
+        use crate::text::{Mask, StrokeText, TextRaster};
+        use std::cell::Cell;
+        #[derive(Debug, Default)]
+        struct Counts {
+            measured: Cell<usize>,
+            drawn: Cell<usize>,
+        }
+        impl TextRaster for Counts {
+            fn measure(&self, text: &str, cap: f64, bold: bool) -> f64 {
+                self.measured.set(self.measured.get() + 1);
+                StrokeText.measure(text, cap, bold)
+            }
+            fn line(&self, text: &str, cap: f64, bold: bool) -> Mask {
+                self.drawn.set(self.drawn.get() + 1);
+                StrokeText.line(text, cap, bold)
+            }
+        }
+        let font = Counts::default();
+        let mut queue = Queue::default();
+        let now = Instant::now();
+        let mut notice = toast(true);
+        notice.description = "A long line of text that wraps across several lines.".repeat(2);
+        let id = queue.push(notice, now);
+        let frame = |q: &Queue, ms| {
+            q.clone()
+                .frames(now + Duration::from_millis(ms), Style::default(), false, &font)
+        };
+        frame(&queue, 0);
+        let measured = font.measured.get();
+        let drawn = font.drawn.get();
+        assert!(measured > drawn && drawn > 0);
+        frame(&queue, 80);
+        assert_eq!(font.measured.get(), measured);
+        assert_eq!(font.drawn.get(), drawn * 2);
+        queue.apply_scales(vec![(id, 1.5)]);
+        frame(&queue, 100);
+        assert!(font.measured.get() > measured);
+        let measured = font.measured.get();
+        queue.replace(id, toast(true), now);
+        frame(&queue, 120);
+        assert!(font.measured.get() > measured);
     }
 
     #[test]

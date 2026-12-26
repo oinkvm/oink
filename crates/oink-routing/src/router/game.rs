@@ -65,6 +65,19 @@ impl Router {
         self.game.owner.active
     }
 
+    /// Effective setting for this device's menus, even when another device has focus.
+    pub fn owner_game_mode(&self) -> GameMode {
+        self.game.owner.mode
+    }
+
+    /// An explicit owner edit can reselect an unchanged saved preference. Ordinary
+    /// settings refreshes and focus handoffs must leave shortcut overrides intact.
+    pub fn restore_game_preference(&mut self) {
+        if self.owner_game_mode() != self.cfg.settings.game_mode_preference {
+            self.apply_game_preference();
+        }
+    }
+
     pub fn game_mode(&self) -> GameModeStatus {
         GameModeStatus {
             holder: self.holder,
@@ -205,7 +218,7 @@ impl Router {
             self.game.generation = self.game.authority_generation;
             self.game.tx = (0, 0., 0.);
             self.game.rx.clear();
-            self.resistance = None;
+            self.forget_edge_pressure();
             if active {
                 self.gap_cancel();
                 self.dnd_abort("game mode");
@@ -707,6 +720,34 @@ mod connection_tests {
         assert!(!r.game_mode().active);
         r.set_fully_paused(false);
         assert!(r.game_mode().active);
+    }
+
+    #[test]
+    fn explicit_auto_reselection_while_away_restores_only_the_local_owner() {
+        let (mut a, mut b) = pair();
+        a.set_pointer_captured(true);
+        assert!(a.game_mode().active);
+        a.toggle_game_mode();
+        assert_eq!(a.owner_game_mode(), GameMode::Off);
+        assert!(!a.game_mode().active);
+
+        b.return_pointer_home();
+        deliver(&mut b, &mut a);
+        b.set_game_mode(GameMode::On);
+        deliver(&mut b, &mut a);
+        let holder = a.game_mode();
+        assert_eq!(holder.holder, b.me());
+        assert_eq!(holder.mode, GameMode::On);
+        a.set_settings(a.config().settings.clone());
+        assert_eq!(a.owner_game_mode(), GameMode::Off);
+        a.restore_game_preference();
+        assert_eq!(a.owner_game_mode(), GameMode::Auto);
+        assert_eq!(a.game_mode(), holder);
+
+        a.return_pointer_home();
+        assert_eq!(a.game_mode().mode, GameMode::Auto);
+        a.set_pointer_captured(true);
+        assert!(a.game_mode().active);
     }
 
     #[test]

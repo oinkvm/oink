@@ -1,5 +1,6 @@
 //! Bounded descriptor attachments. One source identity and one assembly deadline
 //! cover both the reliable prefix and the Low remainder.
+use super::frame_len;
 use oink_network::link::StreamId;
 use oink_protocol::v1::{
     self, Message, RawMap, RawValue as V, dto, limits,
@@ -194,7 +195,7 @@ pub(crate) fn split(id: u64, message: Message) -> v1::Result<(Message, Option<Me
         header = header.with_inventory(inventory.clone())?;
     }
     let message = header.message();
-    if v1::frame::encode(&message, limits::RELIABLE_FRAME).is_ok() {
+    if frame_len(&message, limits::RELIABLE_FRAME).is_ok() {
         return Ok((message, None));
     }
     inventory = oink_clipboard::wire::descriptor_inventory(&inventory)?;
@@ -203,7 +204,7 @@ pub(crate) fn split(id: u64, message: Message) -> v1::Result<(Message, Option<Me
     let (prefix, tail) = inventory_parts(&inventory, low)?;
     let count = low + tail.items()?.0.len() + tail.roots()?.0.len();
     let first = head(id, &header.with_inventory(prefix)?, count - low)?;
-    v1::frame::encode(&first, limits::RELIABLE_FRAME)?;
+    frame_len(&first, limits::RELIABLE_FRAME)?;
     let second = Message::AttachmentItems(dto::AttachmentItems::from_raw(
         [
             (1, V::Uint(id)),
@@ -214,7 +215,7 @@ pub(crate) fn split(id: u64, message: Message) -> v1::Result<(Message, Option<Me
         ]
         .into(),
     )?);
-    v1::frame::encode(&second, limits::LOW_FRAME)?;
+    frame_len(&second, limits::LOW_FRAME)?;
     Ok((first, Some(second)))
 }
 fn result(
@@ -375,7 +376,7 @@ impl Assemblies {
         } else {
             limits::LOW_FRAME
         };
-        let size = v1::frame::encode(&message, limit)?.len();
+        let size = frame_len(&message, limit)?;
         let prefix = header
             .as_ref()
             .map(|h| h.inventory().and_then(|i| Ok(i.items()?.0.len() + i.roots()?.0.len())))
@@ -537,6 +538,23 @@ mod tests {
             panic!()
         };
         result.outcome().unwrap()
+    }
+    #[test]
+    fn frame_budget_matches_encoding_at_and_beyond_the_limit() {
+        let small = offer_with_items(1);
+        let (single, none) = split(1, small.clone()).unwrap();
+        assert_eq!(single, small);
+        assert!(none.is_none());
+        let (head, tail) = split(256, offer()).unwrap();
+        for message in [single, head, tail.unwrap()] {
+            let len = v1::frame::encode(&message, limits::LOW_FRAME).unwrap().len();
+            for limit in [0, len - 1, len, len + 1, limits::RELIABLE_FRAME, limits::LOW_FRAME] {
+                assert_eq!(
+                    frame_len(&message, limit),
+                    v1::frame::encode(&message, limit).map(|frame| frame.len())
+                );
+            }
+        }
     }
     #[test]
     fn split_work_is_linear_and_prefix_is_maximal() {

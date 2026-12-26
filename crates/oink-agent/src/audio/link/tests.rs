@@ -22,6 +22,7 @@ struct State {
     capture_error: Option<String>,
     local_controls_changed: bool,
     default_output_changed: bool,
+    format_change_pending: bool,
     capture_restart: Option<String>,
     capture_restart_hook: Option<Box<dyn FnOnce() + Send>>,
     capture_finish_hook: Option<Box<dyn FnOnce() + Send>>,
@@ -101,7 +102,39 @@ impl RestoreProbe {
     }
 }
 
+// Mirrors the platform handover: the journal-backed mute moves to the next
+// capture untouched; dropping it is the real pause-and-restore.
+struct HeldProbe(Option<RestoreProbe>);
+impl Drop for HeldProbe {
+    fn drop(&mut self) {
+        if let Some(probe) = &mut self.0 {
+            probe.journal.recover(&probe.backend, false).unwrap();
+        }
+    }
+}
+impl HeldMute for HeldProbe {
+    fn sample_rate(&self) -> Result<u32, String> {
+        Platform(self.0.as_ref().unwrap().backend.state.clone()).capture_sample_rate()
+    }
+    fn finish(self: Box<Self>) -> Option<String> {
+        None
+    }
+    fn takeover(&self) -> Option<oink_audio::ForwardingOffReason> {
+        let state = lock(&self.0.as_ref()?.backend.state);
+        if state.local_controls_changed {
+            Some(oink_audio::ForwardingOffReason::LocalVolumeChanged)
+        } else {
+            state
+                .default_output_changed
+                .then_some(oink_audio::ForwardingOffReason::DefaultOutputChanged)
+        }
+    }
+}
+
 impl CaptureStream for Capture {
+    fn format_change_pending(&self) -> bool {
+        lock(&self.0).format_change_pending
+    }
     fn omitted_silent_frames(&self) -> u64 {
         lock(&self.0).omitted_silent_frames
     }
@@ -111,6 +144,14 @@ impl CaptureStream for Capture {
             hook();
         }
         lock(&self.0).cleanup_error.clone()
+    }
+    fn finish_keep_mute(&mut self) -> (Option<String>, Option<Box<dyn HeldMute>>) {
+        let cleanup = self.finish();
+        let held = self
+            .1
+            .take()
+            .map(|probe| Box::new(HeldProbe(Some(probe))) as Box<dyn HeldMute>);
+        (cleanup, held)
     }
     fn default_output_changed(&self) -> bool {
         lock(&self.0).default_output_changed
@@ -166,7 +207,12 @@ impl AudioPlatform for Platform {
         encoder: oink_audio::source::Encoder,
         muted: bool,
         _: CaptureScope,
+        held: Option<Box<dyn HeldMute>>,
     ) -> Result<Box<dyn CaptureStream>, String> {
+        // An unmuted capture ends a held mute before it starts.
+        let held = held
+            .and_then(|held| (held as Box<dyn std::any::Any + Send>).downcast::<HeldProbe>().ok())
+            .filter(|_| muted);
         let mut state = lock(&self.0);
         state.muted.push(muted);
         if let Some(error) = &state.capture_init_error {
@@ -174,7 +220,11 @@ impl AudioPlatform for Platform {
         }
         state.encoder = Some(encoder);
         state.events.push("capture");
-        let probe = (state.restore_probe && muted).then(|| RestoreProbe::new(self.0.clone()));
+        let probe = match held {
+            // Adopt the probe; the emptied handle restores nothing on drop.
+            Some(mut held) => held.0.take(),
+            None => (state.restore_probe && muted).then(|| RestoreProbe::new(self.0.clone())),
+        };
         Ok(Box::new(Capture(self.0.clone(), probe)))
     }
 
@@ -249,11 +299,15 @@ impl AudioPlatform for Platform {
 }
 struct TestPlayback(Arc<Mutex<State>>);
 impl PlaybackStream for TestPlayback {
-    fn realtime_source(&mut self, config: dsp::Config) -> Result<Option<oink_audio::sink::Source>, String> {
+    fn realtime_source(
+        &mut self,
+        config: dsp::Config,
+        kind: oink_audio::media::Kind,
+    ) -> Result<Option<oink_audio::sink::Source>, String> {
         lock(&self.0)
             .playback_core
             .as_ref()
-            .map(|core| lock(core).source(config))
+            .map(|core| lock(core).source_for(config, kind))
             .transpose()
     }
     fn error(&self) -> Option<String> {
@@ -606,6 +660,143 @@ async fn exit_change_with_live_capture_does_not_pause_or_restore() {
 }
 
 #[tokio::test]
+async fn successful_device_refresh_clears_only_the_query_fault_and_keeps_the_route() {
+    let mut running = Running::start(true).await;
+    let source = &mut running.owners[0];
+    let snapshot = |service_generation| {
+        Ok(DeviceSnapshot {
+            service_generation,
+            outputs: vec![OutputDevice {
+                id: "synthetic-output".into(),
+                name: "Synthetic".into(),
+                is_default: true,
+            }],
+            latencies: vec![],
+            capture: "synthetic".into(),
+        })
+    };
+    let generation = source.selected.unwrap().generation;
+    let exit = source.resolution.owner();
+    source.accept_devices(Err("transient device property read".into()));
+    assert_eq!(source.problem(), Some(Problem::new(dto::UserFacingCode::BackendFailed)));
+    assert_eq!(source.devices[0].outputs[0].id, "synthetic-output");
+    assert!(source.capture.is_some());
+    source.accept_devices(snapshot(Some(99)));
+    assert!(source.discovery_error.is_some(), "obsolete service result");
+    source.accept_devices(snapshot(None));
+    assert_eq!(source.problem(), None);
+    assert_eq!(source.selected.unwrap().generation, generation);
+    assert_eq!(source.resolution.owner(), exit);
+    source.fail_source("unrelated capture fault".into());
+    source.accept_devices(Err("query failed again".into()));
+    source.accept_devices(snapshot(None));
+    assert!(source.discovery_error.is_none());
+    assert_eq!(source.error.as_deref(), Some("unrelated capture fault"));
+    assert_eq!(
+        source.problem(),
+        Some(Problem::new(dto::UserFacingCode::CaptureUnavailable))
+    );
+    running.stop().await;
+}
+
+fn start_rate_change(running: &mut Running) {
+    running.supply(0, 0.1);
+    {
+        let mut state = lock(&running.platforms[0].0);
+        state.capture_restart = Some("physical rate 48000 -> 44100".into());
+        state.capture_rate = Some(44_100);
+    }
+    running.owners[0].tick_source();
+    assert!(running.owners[0].capture.is_none());
+    assert!(running.owners[0].held_mute.is_some());
+    assert!(running.owners[0].source_muted());
+}
+
+#[tokio::test]
+async fn capture_replacement_uses_latest_rate_and_never_pauses_or_releases_mute() {
+    for final_rate in [44_100, 48_000] {
+        let mut running = Running::start_probed().await;
+        let exit = running.owners[0].resolution.owner();
+        let generation = running.owners[0].selected.unwrap().generation;
+        let opens = lock(&running.platforms[0].0).muted.len();
+        // Even a slow HAL teardown must win over the generic no-frame watchdog.
+        lock(&running.platforms[0].0).format_change_pending = true;
+        running.owners[0].tick_source_at(Instant::now() + Duration::from_secs(2));
+        assert!(running.owners[0].capture.is_some());
+        lock(&running.platforms[0].0).format_change_pending = false;
+        start_rate_change(&mut running);
+        // The first offer is already on its way. A quick switch back must
+        // supersede that offer before any replacement capture is opened.
+        lock(&running.platforms[0].0).capture_rate = Some(final_rate);
+        running.until(Running::prepared_route_ready).await;
+        let owner = &running.owners[0];
+        assert_ne!(owner.selected.unwrap().generation, generation);
+        assert_eq!(
+            owner.selected.unwrap().format,
+            StreamFormat::Pcm24 {
+                sample_rate: final_rate
+            }
+        );
+        assert_eq!(owner.resolution.owner(), exit);
+        assert!(owner.held_mute.is_none() && owner.source_muted());
+        let sent = owner.sent.load(Ordering::Relaxed);
+        running.supply(0, 0.1);
+        assert!(running.owners[0].sent.load(Ordering::Relaxed) > sent);
+        {
+            let state = lock(&running.platforms[0].0);
+            assert_eq!(state.muted.len(), opens + 1);
+            assert!(!state.events.contains(&"pause"));
+            assert!(!state.events.contains(&"probe-restore"));
+        }
+        running.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn stop_takeover_or_missing_device_during_replacement_ends_the_lease_once() {
+    for outcome in 0..4 {
+        let mut running = Running::start_probed().await;
+        start_rate_change(&mut running);
+        let platform = &running.platforms[0].0;
+        match outcome {
+            0 => {
+                let mut settings = running.owners[0].settings.clone();
+                settings.forwarding_enabled = false;
+                running.owners[0].install_settings(settings).unwrap();
+            }
+            1 | 2 => {
+                lock(platform).default_output_changed = outcome == 1;
+                lock(platform).local_controls_changed = outcome == 2;
+                running.owners[0].tick_source();
+                assert!(!running.owners[0].settings.forwarding_enabled);
+                assert_eq!(
+                    running.owners[0].forwarding_off_reason,
+                    Some(if outcome == 1 {
+                        oink_audio::ForwardingOffReason::DefaultOutputChanged
+                    } else {
+                        oink_audio::ForwardingOffReason::LocalVolumeChanged
+                    })
+                );
+            }
+            _ => {
+                lock(platform).capture_init_error = Some("original output disappeared".into());
+                running.until(|r| r.owners[0].source_failed).await;
+            }
+        }
+        assert!(running.owners[0].capture.is_none());
+        assert!(running.owners[0].held_mute.is_none());
+        running.owners[0].stop_source();
+        let events = lock(&running.platforms[0].0).events.clone();
+        let restores: Vec<_> = events
+            .into_iter()
+            .filter(|e| ["pause", "probe-restore"].contains(e))
+            .collect();
+        assert_eq!(restores, ["pause", "probe-restore"], "outcome {outcome}");
+        running.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn local_settings_off_restores_with_pause_once_and_in_order() {
     let mut running = Running::start_probed().await;
     running.supply(0, 0.1);
@@ -765,7 +956,7 @@ async fn volume_keys_follow_focus_forwarding_mode(local_keyboard: bool) {
     let mut config = RouterConfig::new(focus, "focus", Os::current());
     config.capture_reports_key_repeat = true;
     let mut router = Router::new(config, Arc::new(SimpleLayout::default()));
-    let keyboard = Router::new(
+    let mut keyboard = Router::new(
         RouterConfig::new(exit, "keyboard", Os::Other),
         Arc::new(SimpleLayout::default()),
     );
@@ -789,9 +980,16 @@ async fn volume_keys_follow_focus_forwarding_mode(local_keyboard: bool) {
         time_us: 1,
         cursor: None,
     };
-    // Establish local focus through the normal first physical input path.
-    router.on_local_event(&event(KeyCode::keyboard(4), true), 1);
-    router.on_local_event(&event(KeyCode::keyboard(4), false), 2);
+    // A keyboard alone cannot establish group focus. Explicitly recall
+    // the pointer, leaving the remote keyboard's own pointer independent.
+    router.return_pointer_home();
+    assert!(keyboard.attach_input(focus, router.routing_session(), true, true, Default::default(), 0));
+    for message in router.input_opening(true) {
+        assert!(keyboard.input_message(focus.device_id, message, 0));
+    }
+    assert!(keyboard.fresh_join_pending());
+    assert_eq!(keyboard.focus().holder, focus.device_id);
+    keyboard.drain_outputs();
     assert_eq!(router.focus().holder, focus.device_id);
     router.drain_outputs();
 
@@ -827,11 +1025,14 @@ async fn volume_keys_follow_focus_forwarding_mode(local_keyboard: bool) {
                             "forwarding={forwarding}, keep_local={keep_local}, code={code:?}"
                         );
                     } else {
-                        assert!(router.input_message(
-                            exit.device_id,
-                            Packet::Input(InputMsg::Key { code, pressed }),
-                            3
-                        ));
+                        assert_eq!(keyboard.on_local_event(&event(code, pressed), 3), Disposition::Swallow);
+                        for output in keyboard.drain_outputs() {
+                            if let Output::Send { to, msg, .. } = output {
+                                assert_eq!(to, focus.device_id);
+                                assert!(router.input_message(exit.device_id, msg, 3));
+                            }
+                        }
+                        assert!(keyboard.fresh_join_pending());
                     }
                     let mut injected = Vec::new();
                     let mut routed = 0;
@@ -1728,6 +1929,8 @@ async fn queued_sleeping_opus_remote_exit() -> Running {
     );
     outgoing.publish(ForwardTable {
         to: vec![ForwardTo {
+            #[cfg(target_os = "macos")]
+            priority: Default::default(),
             packets: Arc::new(tx),
             peer: to.peer,
             stream_id: to.stream_id,

@@ -105,6 +105,12 @@ pub trait LayoutQuery: Send + Sync {
     fn gap_topology(&self) -> Option<&oink_display::layout::Topology> {
         None
     }
+    /// The group's resistance on every edge to another device.
+    fn crossing_resistance(&self) -> oink_display::layout::CrossingResistance {
+        self.gap_topology()
+            .map(|t| t.settings().crossing_resistance)
+            .unwrap_or_default()
+    }
 
     /// 本机全局坐标 → 视平面 plane。屏幕未知时 `None`。
     fn to_plane(&self, pos: &ScreenPos) -> Option<Point>;

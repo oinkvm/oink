@@ -36,6 +36,7 @@ fn user_profile_installs_everything_and_prelogin_only_network_routing_display_in
 fn prelogin_offer_keeps_the_v1_baseline_and_drops_components_it_does_not_install() {
     let user = Node::offer_profile_for(Profile::User);
     assert_eq!(user.capabilities, Node::offer_profile().capabilities);
+    assert!(user.capabilities.iter().any(|c| c == "oink.sync-lock/1"));
     let offer = Node::offer_profile_for(Profile::Prelogin);
     for required in oink_protocol::v1::registry::BASELINE.iter().chain(&[
         "oink.relay/1",
@@ -51,6 +52,7 @@ fn prelogin_offer_keeps_the_v1_baseline_and_drops_components_it_does_not_install
         .chain(oink_audio::negotiation::CAPABILITIES)
         .chain(&[
             "oink.pairing/1",
+            "oink.sync-lock/1",
             "oink.wallpaper/1",
             "oink.layout.projection/1",
             "oink.layout.profiles/3",
@@ -94,4 +96,28 @@ async fn prelogin_node_runs_without_content_audio_companions_or_reports() {
     assert!(node.inner.prelogin_export.get().is_none());
     assert!(!home.path().join("reports").exists());
     node.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_user_startup_recovers_a_truncated_or_oversize_identity() {
+    for bytes in [Vec::new(), vec![0xff, 0xfe, 0x80], vec![1; 31], vec![2; 33]] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("device.key");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Node::prepare_profile(options(home.path()), false, Profile::Prelogin).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let node = Node::prepare(options(home.path())).unwrap();
+        assert_eq!(
+            oink_network::identity::Identity::load_existing(home.path())
+                .unwrap()
+                .id(),
+            node.id()
+        );
+        let backup = std::fs::read_dir(home.path())
+            .unwrap()
+            .flatten()
+            .find(|f| f.file_name().to_string_lossy().starts_with("device.key.invalid-"))
+            .unwrap();
+        assert_eq!(std::fs::read(backup.path()).unwrap(), bytes);
+    }
 }

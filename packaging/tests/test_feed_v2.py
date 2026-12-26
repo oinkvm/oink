@@ -99,6 +99,25 @@ class ManifestTests(unittest.TestCase):
     def check(self, raw, channel='beta', **kwargs):
         return feed_v2.verify_manifest(raw, 'windows', EPOCH['epoch'], PUB, 'x64', channel, 'oinkvm/oink', at=NOW, **kwargs)
 
+    def test_manual_check_marker_is_reserved_and_cannot_leak_via_a_manual_rule(self):
+        obj = self.payload(releases=[release(308001)[1], release(309001)[1]])
+        marked = obj['releases'][1]
+        marked['minimumUpdaterSchema'] = 1002
+        for target in ('latest', 309001):
+            obj['rules'][0]['target'] = target
+            with self.assertRaisesRegex(ValueError, 'manual_rule_visibility'):
+                self.check(envelope(obj))
+        obj['rules'][0]['target'] = 308001
+        self.assertEqual(self.check(envelope(obj)), obj)
+        obj['rules'][0].update(kind='critical', target='latest')
+        self.assertEqual(self.check(envelope(obj)), obj)
+        with self.assertRaisesRegex(ValueError, 'release_metadata'):
+            feed_v2.validate_release(marked, 'windows', EPOCH['epoch'], 'oinkvm/oink')
+        for value in (0, 1000, 1004, 2002, True):
+            marked['minimumUpdaterSchema'] = value
+            with self.assertRaisesRegex(ValueError, 'release_metadata'):
+                self.check(envelope(obj))
+
     def test_rfc8032_round_trip_with_exact_payload_shape(self):
         # The Rust test-feed feature trusts this same public RFC 8032 key.
         self.assertEqual(PUB, '11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=')
@@ -223,6 +242,127 @@ class StateTests(unittest.TestCase):
                                                       arch, channel)).read_bytes()
             result[channel] = feed.loads(base64.b64decode(feed.loads(raw)['payload']))
         return result
+
+    def visibility_file(self):
+        path = self.root / 'manual-check-builds.json'
+        policy = patch.object(feed, 'MANUAL_CHECK_FILE', path)
+        policy.start()
+        self.addCleanup(policy.stop)
+        return path
+
+    def test_invalid_visibility_list_fails_before_reservation(self):
+        self.windows_state()
+        policy = self.visibility_file()
+        for invalid in ([True], [308001], [310000], ['309001'], [309001, 309001], [2**31], {}):
+            feed.write(policy, invalid)
+            with self.assertRaisesRegex(ValueError, 'manual_check_builds'):
+                feed_v2.allocate(self.state, 'windows', self.config, rules.load(), NOW)
+
+    def test_manual_check_switch_cannot_change_the_actual_minimum(self):
+        self.windows_state()
+        policy = self.visibility_file()
+        feed.write(policy, [309009])
+        self.record(309009, 'stable')
+        feed_v2.allocate(self.state, 'windows', self.config, rules.load(), NOW, 309009)
+        feed_v2.sign_plans(self.state, 'windows', self.config)
+        reg = feed.registry(self.state)
+        for name, raw in feed_site.files(self.state / 'site/windows').items():
+            reg['platforms']['windows']['files']['windows/' + name] = feed.digest(raw)
+        feed.write(self.state / 'registry.json', reg)
+        path = self.state / 'site/windows/releases/309009/release.json'
+        record = feed.read(path)
+        feed.write(policy, [])
+        for minimum, error in [(1, 'renewal_catalog_changed'), (1002, 'release_metadata')]:
+            record['release']['minimumUpdaterSchema'] = minimum
+            raw = feed.encode(record)
+            feed.write(path, raw)
+            feed.write(self.state / 'records' / (feed.digest(raw) + '.json'), raw)
+            with self.assertRaisesRegex(ValueError, error):
+                feed_v2.allocate(self.state, 'windows', self.config, rules.load(), NOW)
+
+    @staticmethod
+    def sign_xml(path, *args):
+        xml = path.read_bytes()
+        signature = feed.sign(xml, EPOCH['epoch'], PUB)
+        feed.write(path, xml + f'<!-- sparkle-signatures:\nedSignature: {signature}\nlength: {len(xml)}\n-->\n'.encode())
+
+    def test_mac_filter_keeps_older_zip_and_rejects_hidden_items_even_with_valid_signatures(self):
+        import mac_release
+        policy = self.visibility_file()
+        feed.write(policy, [309009])
+        self.install('mac', 308001)
+        path = test_feed_site.MAC_PATH
+        public = self.state / 'site' / path
+        before = public.read_bytes()
+        latest = self.mac(309009)
+        mac_release.write_appcast(public, before, latest, 'fixture', NOTES)
+        self.sign_xml(public)
+        original = public.read_bytes()
+        slot = feed.registry(self.state)['platforms']['mac']
+        feed_v2.appcast_visibility.publish(self.state, slot, self.sign_xml)
+        self.assertEqual(feed_site.appcast(public.read_bytes(), self.config, 'beta'),
+                         feed_site.appcast(before, self.config, 'beta'))
+        feed.write(self.root / 'catalog.json', {path: latest})
+        with patch.dict(os.environ, {'OINK_UPDATE_QUALIFIED_BUILD': '309009'}):
+            feed_site.candidate(self.state, 'mac', self.root / 'filtered', self.root / 'catalog.json')
+            feed.write(public, original)
+            with self.assertRaisesRegex(ValueError, 'v1_visibility'):
+                feed_site.candidate(self.state, 'mac', self.root / 'unfiltered', self.root / 'catalog.json')
+
+    def test_windows_manual_publication_and_both_visibility_changes_without_repackaging(self):
+        self.windows_state()
+        policy = self.visibility_file()
+        deployed = self.signing_checkout(self.state, "original")
+        digest, v1, v2 = self.record(309009, 'stable')
+        reg = feed.registry(self.state)
+        for slot in reg['feeds'][EPOCH['epoch']].values():
+            slot['records'].append(digest)
+        feed.write(self.state / 'registry.json', reg)
+        for revision, hidden in enumerate((True, False, True)):
+            feed.write(policy, [309009] if hidden else [])
+            signing = self.signing_checkout(deployed if revision else self.state, f'sign-{revision}')
+            feed.allocate(signing, self.config, NOW, allow_catalog_change=revision == 0)
+            feed_v2.allocate(signing, 'windows', self.config, rules.load(), NOW, 309009 if not revision else None)
+            self.reserve(signing, deployed)
+            feed.sign_plans(signing, self.config)
+            feed_v2.sign_plans(signing, 'windows', self.config)
+            deployed = self.deploy('windows', signing, revision, deployed)
+            for channel, manifest in self.manifests(deployed).items():
+                self.assertEqual(manifest['sequence'], revision + 1)
+                self.assertEqual(manifest['releases'][-1], dict(v2, minimumUpdaterSchema=1002 if hidden else 2))
+                path = deployed / 'site' / feed.relative(EPOCH['epoch'], channel)
+                old = feed.manifest(path.read_bytes(), EPOCH, channel)
+                self.assertEqual(v1 in old['releases'], not hidden)
+                self.assertIn(306001, [r['build'] for r in old['releases']])
+            self.assertEqual(feed.digest((deployed / 'site/windows/releases/309009/release.json').read_bytes()), digest)
+
+    def test_mac_manual_check_renewal_filters_and_restores_the_exact_signed_appcast(self):
+        self.set_now(NOW)
+        policy = self.visibility_file()
+        self.install('mac', 309009)
+        path = test_feed_site.MAC_PATH
+        original = (self.state / 'site' / path).read_bytes()
+        deployed = self.signing_checkout(self.state, "original")
+        rel = self.mac_record(309009)
+        for revision, hidden in enumerate((True, False, True)):
+            feed.write(policy, [309009] if hidden else [])
+            signing = self.signing_checkout(deployed if revision else self.state, f'mac-sign-{revision}')
+            feed_v2.allocate(signing, 'mac', self.config, rules.load(), NOW, 309009 if not revision else None)
+            self.reserve(signing, deployed)
+            with patch.dict(os.environ, {feed_v2.MAC_SECRET: 'test'}), patch.object(
+                    feed_v2, 'sign_mac', side_effect=lambda raw, key, cache: feed.sign(raw, EPOCH['epoch'], key)), patch.object(
+                    feed_v2, 'sign_appcast', side_effect=self.sign_xml):
+                feed_v2.sign_plans(signing, 'mac', self.config, Path('unused-cache'))
+            with patch.dict(os.environ, {'OINK_UPDATE_QUALIFIED_BUILD': '309009' if not revision else ''}):
+                deployed = self.deploy('mac', signing, revision, deployed)
+            for obj in self.manifests(deployed, 'mac', 'arm64').values():
+                self.assertEqual(obj['releases'], [dict(rel, minimumUpdaterSchema=1003 if hidden else 3)])
+                self.assertEqual(obj['sequence'], revision + 1)
+            public = (deployed / 'site' / path).read_bytes()
+            if hidden:
+                self.assertNotIn(b'309009', public)
+            else:
+                self.assertEqual(public, original)
 
     def test_windows_v2_publication_renewal_and_merge(self):
         stable, beta = self.windows_state()
@@ -696,6 +836,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('group: oink-update-feed-publish', sign)
         self.assertIn('feed_v2.py allocate --platform mac --release-build', sign)
         self.assertIn('reserve.py', sign)
+        self.assertIn('cp -R feed-state/site/mac/. mac-input/site/mac/', sign)
+        self.assertIn('cp -R feed-state/records/mac mac-input/records/', sign)
+        self.assertIn('cp -R mac-input/records/mac feed-state/records/', mac)
 
 
 if __name__ == '__main__': unittest.main()

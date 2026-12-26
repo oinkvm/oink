@@ -148,6 +148,7 @@ fn current_s2_bottom() -> Router {
     };
     let mut layout = Layout {
         screens: vec![],
+        corner_blocks: vec![],
         settings: serde_json::from_value(v["settings"].clone()).unwrap(),
     };
     let mut owners = BTreeMap::<DeviceId, OwnerLayoutPreferences>::new();

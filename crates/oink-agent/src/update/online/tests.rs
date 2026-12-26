@@ -108,7 +108,7 @@ fn controller() -> (tempfile::TempDir, Controller) {
 }
 /// Runs one check through the controller with the given catalog rules.
 fn offer(controller: &mut Controller, rules: Value) -> bool {
-    let generation = controller.begin_check().unwrap().unwrap();
+    let generation = controller.begin_check(Check::Manual).unwrap().unwrap();
     let mut fake = Fake::default();
     serve(&mut fake, "https://a.example", Ok(signed(&catalog(1, rules))));
     let result = run(&mut fake, None, Check::Manual).map(|(_, plan)| plan);
@@ -223,7 +223,7 @@ fn a_release_needing_a_newer_macos_reports_os_unsupported() {
     for release in payload["releases"].as_array_mut().unwrap() {
         release["minimumOs"] = json!("27.0");
     }
-    let generation = controller.begin_check().unwrap().unwrap();
+    let generation = controller.begin_check(Check::Manual).unwrap().unwrap();
     let mut fake = Fake::default();
     serve(&mut fake, "https://a.example", Ok(signed(&payload)));
     let result = run(&mut fake, None, Check::Manual).map(|(_, plan)| plan);
@@ -373,9 +373,9 @@ fn superseding_drops_the_candidate_and_a_running_check() {
         (controller.status.phase, controller.status.candidate.is_none()),
         (Phase::Idle, true)
     );
-    let stale = controller.begin_check().unwrap().unwrap();
+    let stale = controller.begin_check(Check::Manual).unwrap().unwrap();
     controller.supersede();
-    let fresh = controller.begin_check().unwrap().unwrap();
+    let fresh = controller.begin_check(Check::Manual).unwrap().unwrap();
     assert!(!controller.finish_check(stale, Err(Error::Network), NOW, Instant::now()));
     assert_eq!(controller.status.phase, Phase::Checking);
     assert!(controller.finish_check(fresh, Ok(Err(Outcome::UpToDate)), NOW, Instant::now()));
@@ -391,11 +391,11 @@ fn automatic_checks_run_at_launch_then_a_day_after_success_or_two_hours_after_fa
     assert_eq!(controller.automatic_wait(launch), None);
     controller.status.checks_enabled = true;
 
-    let generation = controller.begin_check().unwrap().unwrap();
+    let generation = controller.begin_check(Check::Manual).unwrap().unwrap();
     assert!(controller.finish_check(generation, Ok(Err(Outcome::UpToDate)), NOW, launch));
     assert_eq!(controller.automatic_wait(launch), Some(AFTER_SUCCESS));
     assert!(controller.status.next_check.is_some());
-    let generation = controller.begin_check().unwrap().unwrap();
+    let generation = controller.begin_check(Check::Manual).unwrap().unwrap();
     assert!(controller.finish_check(generation, Err(Error::Network), NOW, launch));
     assert_eq!(controller.automatic_wait(launch), Some(AFTER_FAILURE));
     assert_eq!(controller.status.error, Some(Error::Network));
@@ -574,4 +574,26 @@ fn production_sources_answer_over_https_with_the_compiled_trust() {
         Ok((watermark, plan)) => eprintln!("v2 catalog sequence {}: {plan:?}", watermark.sequence),
         Err(error) => assert_eq!(error, Error::Network),
     }
+}
+
+#[test]
+fn manual_offer_survives_scheduled_checks_until_superseded() {
+    let (_dir, mut state) = controller();
+    let mut payload = catalog(1, normal());
+    payload["releases"][2]["minimumUpdaterSchema"] = json!(1003);
+    let mut fake = Fake::default();
+    serve(&mut fake, "https://a.example", Ok(signed(&payload)));
+    let old = state.begin_check(Check::Automatic).unwrap().unwrap();
+    let generation = state.begin_check(Check::Manual).unwrap().unwrap();
+    assert!(!state.finish_check(old, Ok(Err(Outcome::UpToDate)), NOW, Instant::now()));
+    let result = run(&mut fake, None, Check::Manual).map(|(_, plan)| plan);
+    assert!(state.finish_check(generation, result, NOW, Instant::now()));
+    state.schedule_now();
+    assert_eq!(state.automatic_wait(Instant::now()), None);
+    assert_eq!(state.begin_check(Check::Automatic), Ok(None));
+    assert_eq!(state.begin_download().unwrap().unwrap().release.build, 307001);
+    state.cancel_download();
+    assert_eq!(state.status.phase, Phase::Available);
+    state.supersede();
+    assert_eq!(state.automatic_wait(Instant::now()), Some(Duration::ZERO));
 }

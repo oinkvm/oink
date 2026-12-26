@@ -14,7 +14,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -94,18 +94,85 @@ struct NativeInfo {
 }
 
 struct SourceMute {
-    lease: crate::macos_mute::MuteLease,
+    lease: Option<crate::macos_mute::MuteLease>,
     owned: Arc<AtomicBool>,
     cleanup: Arc<Mutex<Option<String>>>,
+}
+impl SourceMute {
+    /// Keep the endpoint muted for the next capture of the same forwarding.
+    /// A lease that lost exact ownership is restored here instead.
+    fn into_held(mut self, capture: &Capture) -> Option<HeldSourceMute> {
+        let lease = self.lease.as_ref()?;
+        if !lease.transferable() {
+            if lease.controls_changed() {
+                capture.local_controls_changed.store(true, Ordering::Release);
+            }
+            if lease.default_changed() {
+                capture.default_output_changed.store(true, Ordering::Release);
+            }
+            return None; // Drop restores (or releases) through the journal.
+        }
+        self.owned.store(false, Ordering::Release);
+        self.lease.take().map(HeldSourceMute)
+    }
+}
+impl std::fmt::Debug for SourceMute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceMute")
+            .field("endpoint", &self.lease.as_ref().map(|lease| lease.uid()))
+            .finish()
+    }
 }
 impl Drop for SourceMute {
     fn drop(&mut self) {
         self.owned.store(false, Ordering::Release);
-        if let Err(error) = self.lease.finish()
+        if let Some(lease) = &mut self.lease
+            && let Err(error) = lease.finish()
             && let Ok(mut state) = self.cleanup.lock()
         {
             *state = Some(error);
         }
+    }
+}
+
+/// The source-output mute lease of one forwarding session, between a retired
+/// capture and its replacement. A capture rebuild is not a forwarding end: the
+/// endpoint stays muted and no media pause runs. Dropping it (forwarding ended
+/// before a replacement adopted it) restores local output, pausing media first.
+pub struct HeldSourceMute(crate::macos_mute::MuteLease);
+impl HeldSourceMute {
+    /// Notifications may arrive while a replacement stream is being prepared.
+    pub fn takeover(&self) -> Option<crate::ForwardingOffReason> {
+        if self.0.controls_changed() {
+            Some(crate::ForwardingOffReason::LocalVolumeChanged)
+        } else if self.0.default_changed() {
+            Some(crate::ForwardingOffReason::DefaultOutputChanged)
+        } else {
+            None
+        }
+    }
+    /// PCM preparation must use this lease's device even between tap lifetimes.
+    pub fn sample_rate(&self) -> Result<u32, String> {
+        self.0.verify_held()?;
+        let uid = CString::new(self.0.uid()).map_err(|_| "Invalid held output UID")?;
+        let mut rate = 0.0;
+        // SAFETY: the UID stays live and the writable scalar is valid throughout.
+        let status = unsafe { oink_audio_bound_output_rate(uid.as_ptr(), &mut rate) };
+        if status != 0 {
+            return Err(format!(
+                "Read bound physical nominal rate: Core Audio status {status}, {rate} Hz"
+            ));
+        }
+        Ok(rate.round() as u32)
+    }
+    /// Restore local output now and report an unconfirmed restoration.
+    pub fn finish(mut self) -> Option<String> {
+        self.0.finish().err()
+    }
+}
+impl std::fmt::Debug for HeldSourceMute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HeldSourceMute").field(&self.0.uid()).finish()
     }
 }
 
@@ -158,12 +225,16 @@ unsafe extern "C" {
     fn oink_audio_host_time_ns() -> u64;
     fn oink_audio_capture_stop(capture: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn oink_audio_capture_cleanup_failed() -> bool;
+    fn oink_audio_format_epoch() -> u64;
+    fn oink_audio_bound_output_rate(uid: *const c_char, rate: *mut f64) -> i32;
+    #[cfg(test)]
+    fn oink_audio_physical_rate_health(status: i32, previous: f64, current: f64) -> i32;
     fn oink_audio_capture_check(capture: *mut c_void, error: *mut c_char, error_size: usize) -> i32;
     #[cfg(test)]
     fn oink_audio_capture_format_health(status: i32, supported: bool, changed: bool) -> i32;
 }
 
-/// A running private process tap. Its worker emits 48 kHz interleaved stereo.
+/// A private process tap with a worker targeting the negotiated stereo format.
 #[derive(Debug)]
 pub struct Capture {
     muted_owned: Arc<AtomicBool>,
@@ -176,6 +247,15 @@ pub struct Capture {
     error: Arc<Mutex<Option<String>>>,
     restart: Arc<Mutex<Option<String>>>,
     omitted_silent_frames: Arc<CaptureProgress>,
+    /// The worker leaves its mute lease here on exit; the owner decides between
+    /// restoring it (forwarding end) and handing it to the next capture.
+    parked_mute: Arc<Mutex<Option<SourceMute>>>,
+    checked_format: Arc<AtomicU64>,
+}
+
+fn format_epoch() -> u64 {
+    // SAFETY: reads a process-lifetime atomic; no HAL calls.
+    unsafe { oink_audio_format_epoch() }
 }
 
 impl Capture {
@@ -194,6 +274,29 @@ impl Capture {
         mute: bool,
         options: MacCaptureOptions,
     ) -> Result<Self, String> {
+        Self::start_encoded_with(encoder, mute, None, options)
+    }
+
+    /// Muted replacement capture for the same forwarding session: adopts the
+    /// retired capture's mute lease instead of restoring and re-muting, and
+    /// binds the new tap to that lease's exact endpoint.
+    pub fn continue_encoded(
+        encoder: crate::source::Encoder,
+        held: HeldSourceMute,
+        options: MacCaptureOptions,
+    ) -> Result<Self, String> {
+        if options.output_uid.as_deref().is_some_and(|uid| uid != held.0.uid()) {
+            return Err("Replacement capture targets a different endpoint".into());
+        }
+        Self::start_encoded_with(encoder, true, Some(held), options)
+    }
+
+    fn start_encoded_with(
+        encoder: crate::source::Encoder,
+        mute: bool,
+        held: Option<HeldSourceMute>,
+        options: MacCaptureOptions,
+    ) -> Result<Self, String> {
         let mode = options.native_mode();
         let selected_uid = options
             .output_uid
@@ -210,6 +313,7 @@ impl Capture {
             options.tap_private,
             options.collect_diagnostics,
             options.recovery_dir,
+            held,
         )
     }
 
@@ -226,9 +330,8 @@ impl Capture {
         Ok(unsafe { CStr::from_ptr(uid.as_ptr()) }.to_string_lossy().into_owned())
     }
 
-    /// A default-device change is published only after the old native tap has
-    /// stopped and released mute. Drop this Capture, clear pending PCM, and call
-    /// the same API/options again to follow the new default without fallback.
+    /// Published after verified tap teardown. A same-device replacement can
+    /// adopt the parked mute via finish_keep_mute / continue_encoded.
     pub fn restart_reason(&self) -> Option<String> {
         self.restart.lock().ok().and_then(|reason| reason.clone())
     }
@@ -264,8 +367,9 @@ impl Capture {
         tap_private: bool,
         collect_diagnostics: bool,
         recovery_dir: Option<std::path::PathBuf>,
+        held: Option<HeldSourceMute>,
     ) -> Result<Self, String> {
-        if mute && recovery_dir.is_none() {
+        if mute && held.is_none() && recovery_dir.is_none() {
             return Err("muted macOS capture requires a durable recovery directory".into());
         }
         let muted_owned = Arc::new(AtomicBool::new(false));
@@ -280,6 +384,10 @@ impl Capture {
         let worker_restart = restart.clone();
         let omitted_silent_frames = Arc::new(CaptureProgress::default());
         let worker_omitted = omitted_silent_frames.clone();
+        let parked_mute = Arc::new(Mutex::new(None));
+        let worker_parked = parked_mute.clone();
+        let checked_format = Arc::new(AtomicU64::new(format_epoch()));
+        let worker_format = checked_format.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let error_state = Arc::new(Mutex::new(None));
@@ -291,19 +399,47 @@ impl Capture {
                 // Establish the write-ahead endpoint lease BEFORE native tap
                 // start. New app clients inherit hardware mute without tap
                 // rebuilding. Already-muted outputs remain the user's mute.
-                let lease_uid = if mute {
-                    match selected_uid.as_ref().map(|uid| uid.to_string_lossy().into_owned())
-                        .map(Ok).unwrap_or_else(Self::current_default_output_id) {
-                        Ok(uid) => Some(uid),
-                        Err(error) => { let _ = ready_tx.send(Err(error)); return; }
+                // A rebuild of the same forwarding adopts the retired capture's
+                // lease: the endpoint never unmutes between the two taps.
+                let replacing = held.is_some();
+                let held = held.map(|held| SourceMute { lease: Some(held.0), owned: worker_muted.clone(), cleanup: worker_cleanup.clone() });
+                let (lease_uid, mut mute_lease) = match held {
+                    Some(mut held) if mute => {
+                        let lease = held.lease.as_mut().expect("held lease");
+                        lease.rebind_owner();
+                        // The handshake can outlast a device or user change.
+                        // Never reacquire mute on another output on this path.
+                        if let Err(error) = lease.verify_held().and_then(|()| {
+                            if Self::current_default_output_id()? == lease.uid() {
+                                Ok(())
+                            } else {
+                                Err("Default output changed during capture rebuild".into())
+                            }
+                        }) {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                        (Some(lease.uid().to_owned()), Some(held))
                     }
-                } else { None };
-                let mut mute_lease = match (recovery_dir.as_deref(), lease_uid.as_deref()) {
-                    (Some(dir), Some(uid)) => match crate::macos_mute::MuteLease::start(dir, uid) {
-                        Ok(lease) => Some(SourceMute { lease, owned: worker_muted.clone(), cleanup: worker_cleanup.clone() }),
-                        Err(error) => { let _ = ready_tx.send(Err(error)); return; }
-                    },
-                    _ => None,
+                    held => {
+                        // An unmuted capture ends a held mute: dropping restores it.
+                        drop(held);
+                        let lease_uid = if mute {
+                            match selected_uid.as_ref().map(|uid| uid.to_string_lossy().into_owned())
+                                .map(Ok).unwrap_or_else(Self::current_default_output_id) {
+                                Ok(uid) => Some(uid),
+                                Err(error) => { let _ = ready_tx.send(Err(error)); return; }
+                            }
+                        } else { None };
+                        let mute_lease = match (recovery_dir.as_deref(), lease_uid.as_deref()) {
+                            (Some(dir), Some(uid)) => match crate::macos_mute::MuteLease::start(dir, uid) {
+                                Ok(lease) => Some(SourceMute { lease: Some(lease), owned: worker_muted.clone(), cleanup: worker_cleanup.clone() }),
+                                Err(error) => { let _ = ready_tx.send(Err(error)); return; }
+                            },
+                            _ => None,
+                        };
+                        (lease_uid, mute_lease)
+                    }
                 };
                 worker_muted.store(mute_lease.is_some(), Ordering::Release);
                 // Bind the tap to the exact output we muted, closing a default
@@ -311,8 +447,10 @@ impl Capture {
                 let binding = lease_uid.as_deref().map(|uid| CString::new(uid).expect("validated endpoint UID"));
                 let mut rate = 0.0;
                 let mut error = [0 as c_char; 1024];
-                // SAFETY: Both output pointers are valid for their declared
-                // lengths. The returned handle is used only by this worker.
+                let owner = thread::current();
+                let _format_wake = crate::device_notifications::subscribe(Arc::new(move || owner.unpark()));
+                let mut checked_epoch = worker_format.load(Ordering::Acquire);
+                // SAFETY: the UID and both output buffers outlive this call.
                 let raw = unsafe {
                     oink_audio_capture_start(
                         false,
@@ -341,6 +479,7 @@ impl Capture {
                 // SAFETY: NativeInfo matches the bridge's C layout; handle is live.
                 unsafe { oink_audio_capture_info(native.0, &mut native_info) };
                 let period_frames = native_info.buffer_frames;
+                let tap_hz = native_info.tap_sample_rate;
                 let mut info = native_info.into_info(requested);
                 let mut physical_uid = [0 as c_char; 512];
                 // SAFETY: The handle is live; the bridge writes a bounded C string
@@ -359,10 +498,33 @@ impl Capture {
                 if collect_diagnostics {
                     info.diagnostics = native_diagnostics(native.0);
                 }
+                // A switch can also land inside HAL startup. Supersede the
+                // PCM offer only when the new physical AND IO rates agree.
+                // A persistent physical/IO mismatch remains a real error.
+                let target = encoder.config().sample_rate;
+                if replacing && encoder.config().codec == crate::dsp::Codec::Pcm24
+                    && info.physical_output_sample_rate == Some(rate.round() as u32)
+                    && target != rate.round() as u32
+                {
+                    if let Err(error) = native.finish() {
+                        *worker_cleanup.lock().unwrap() = Some(error.clone());
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                    let reason = format!("Output rate changed during PCM startup: {target} -> {rate} Hz");
+                    tracing::info!(%reason, "superseded capture preparation");
+                    *worker_restart.lock().unwrap() = Some(reason);
+                    *worker_parked.lock().unwrap() = mute_lease.take();
+                    let _ = ready_tx.send(Ok(info));
+                    crate::device_notifications::notify();
+                    return;
+                }
                 let mut realtime = match RealtimeCapture::start(native.0, rate, period_frames, encoder) {
                     Ok(worker) => worker,
                     Err(error) => { let _ = ready_tx.send(Err(error)); return; }
                 };
+                tracing::info!(physical_hz = ?info.physical_output_sample_rate,
+                    tap_hz, io_hz = rate, mute, "audio capture opened");
                 if ready_tx.send(Ok(info)).is_err() {
                     return;
                 }
@@ -370,25 +532,32 @@ impl Capture {
                 let mut events = events::Events::new(mute, &clock);
                 let mut last_check = Instant::now();
                 while !stopping.load(Ordering::Acquire) {
-                    if let Some(lease) = &mut mute_lease {
-                        match lease.lease.check_ownership() {
+                    if let Some(lease) = mute_lease.as_mut().and_then(|mute| mute.lease.as_mut()) {
+                        match lease.check_ownership() {
                             Ok(true) => { worker_controls.store(true, Ordering::Release); break; }
                             Err(error) => { *worker_error.lock().unwrap() = Some(error); break; }
                             Ok(false) => {}
                         }
-                        if lease.lease.default_changed() {
+                        if lease.default_changed() {
                             worker_default.store(true, Ordering::Release);
                             break;
                         }
                     }
                     events.drain(native.0, &clock);
-                    if last_check.elapsed() >= Duration::from_secs(1) {
+                    let epoch = format_epoch();
+                    if epoch != checked_epoch || last_check.elapsed() >= Duration::from_secs(1) {
                         let check_started = Instant::now();
                         // SAFETY: The native handle is live and error is writable
                         // for its full length. A failed check writes a C string.
                         let health = unsafe { oink_audio_capture_check(native.0, error.as_mut_ptr(), error.len()) };
                         let elapsed = check_started.elapsed();
                         events.health.observe(elapsed);
+                        checked_epoch = epoch;
+                        // A newer notification supersedes this read. Consume
+                        // the latest HAL state, never replay queued rates.
+                        if epoch != format_epoch() {
+                            continue;
+                        }
                         if elapsed >= Duration::from_millis(20) {
                             tracing::info!(start_us = crate::diagnostics::monotonic_us(check_started),
                                 elapsed_us = elapsed.as_micros() as u64, health, "audio capture health check slow");
@@ -400,23 +569,34 @@ impl Capture {
                             // Restart requires successful cleanup, not merely
                             // invoking Drop. A failed HAL teardown is terminal.
                             realtime.stop();
-                            let default_changed = mute && Self::current_default_output_id().ok().as_ref() != lease_uid.as_ref();
-                            if default_changed { worker_default.store(true, Ordering::Release); }
-                            let exit_health = if default_changed { 1 } else { health };
+                            let exit_health = if let Some(uid) = &lease_uid {
+                                match Self::current_default_output_id() {
+                                    Ok(current) if current == *uid => health,
+                                    Ok(_) => {
+                                        worker_default.store(true, Ordering::Release);
+                                        1
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "cannot verify source endpoint for capture rebuild");
+                                        1
+                                    }
+                                }
+                            } else { health };
                             let cleanup = native.finish();
                             if let Err(error) = &cleanup { *worker_cleanup.lock().unwrap() = Some(error.clone()); }
                             let (restart_reason, message) = capture_exit(exit_health, message, cleanup);
-                            if let Some(reason) = &restart_reason {
-                                tracing::info!(%reason, "audio capture release confirmed; rebuilding via generation handshake");
-                            }
-                            if let Ok(mut state) = worker_restart.lock() {
-                                *state = restart_reason;
-                            }
-                            if let Ok(mut state) = worker_error.lock() {
-                                *state = Some(message);
+                            // A rebuild must never also appear as a terminal
+                            // error if the owner reads between publications.
+                            if let Some(reason) = restart_reason {
+                                tracing::info!(%reason, epoch, "audio capture release confirmed; rebuilding via generation handshake");
+                                *worker_restart.lock().unwrap() = Some(reason);
+                            } else {
+                                tracing::warn!(health, %message, "audio capture health check failed");
+                                *worker_error.lock().unwrap() = Some(message);
                             }
                             break;
                         }
+                        worker_format.store(epoch, Ordering::Release);
                         last_check = Instant::now();
                     }
                     if realtime.finished() {
@@ -434,16 +614,12 @@ impl Capture {
                     *worker_cleanup.lock().unwrap() = Some(error.clone());
                     *state = Some(error);
                 }
-                worker_muted.store(false, Ordering::Release);
-                if let Some(lease) = &mut mute_lease
-                    && let Err(error) = lease.lease.finish()
-                {
-                    *worker_cleanup.lock().unwrap() = Some(error.clone());
-                    *worker_error.lock().unwrap() = Some(error);
-                    // A failed lease release must not announce a successful
-                    // native rebuild that could lose its pending old journal.
-                    *worker_restart.lock().unwrap() = None;
+                // The tap is gone; the mute is not. Only the owner knows whether
+                // this exit ends forwarding (restore) or is a rebuild (handover).
+                if let Some(mute) = mute_lease.take() {
+                    *worker_parked.lock().unwrap() = Some(mute);
                 }
+                crate::device_notifications::notify();
             })
             .map_err(|error| format!("Start audio capture worker: {error}"))?;
         match ready_rx.recv() {
@@ -458,6 +634,8 @@ impl Capture {
                 error: error_state,
                 restart,
                 omitted_silent_frames,
+                parked_mute,
+                checked_format,
             }),
             result => {
                 let _ = worker.join();
@@ -473,6 +651,12 @@ impl Capture {
         }
     }
 
+    /// A known HAL transition owns retirement until it reports a result.
+    /// The no-frame watchdog must not restore local audio mid-transition.
+    pub fn format_change_pending(&self) -> bool {
+        self.checked_format.load(Ordering::Acquire) != format_epoch()
+    }
+
     pub fn source_muted(&self) -> bool {
         self.muted_owned.load(Ordering::Acquire) && self.error().is_none() && !self.local_controls_changed()
     }
@@ -485,15 +669,50 @@ impl Capture {
     }
     /// Join IO and restore the lease before the owner publishes stop/off state.
     pub fn finish(&mut self) -> Option<String> {
+        self.join_worker();
+        // Dropping the parked lease pauses media and restores local output.
+        drop(self.parked_mute.lock().ok().and_then(|mut parked| parked.take()));
+        self.cleanup_result()
+    }
+
+    /// Join IO for a rebuild within the same forwarding session. The mute lease
+    /// is returned for `continue_encoded` instead of being restored, unless it
+    /// already lost exact ownership (then it is restored or released here).
+    pub fn finish_keep_mute(&mut self) -> (Option<String>, Option<HeldSourceMute>) {
+        self.join_worker();
+        let held = self
+            .parked_mute
+            .lock()
+            .ok()
+            .and_then(|mut parked| parked.take())
+            .and_then(|mute| mute.into_held(self));
+        (self.cleanup_result(), held)
+    }
+
+    fn join_worker(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             let _ = worker.join();
         }
-        self.cleanup_error.lock().ok().and_then(|error| error.clone())
     }
 
-    /// Runtime errors stop the native tap immediately, restoring local sound.
+    fn cleanup_result(&self) -> Option<String> {
+        let cleanup = self.cleanup_error.lock().ok().and_then(|error| error.clone());
+        if let Some(error) = &cleanup {
+            if let Ok(mut state) = self.error.lock() {
+                *state = Some(error.clone());
+            }
+            // A failed lease release must not announce a successful native
+            // rebuild that could lose its pending old journal.
+            if let Ok(mut restart) = self.restart.lock() {
+                *restart = None;
+            }
+        }
+        cleanup
+    }
+
+    /// Terminal errors stop the tap; the owner joins and restores local sound.
     /// A worker panic or unexpected exit is also surfaced to the caller.
     pub fn error(&self) -> Option<String> {
         if let Ok(state) = self.error.lock()
@@ -501,7 +720,7 @@ impl Capture {
         {
             return Some(error.clone());
         }
-        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) && self.restart_reason().is_none() {
             return Some("System audio capture worker stopped".into());
         }
         None
@@ -666,7 +885,9 @@ impl RealtimeCapture {
         let mut schedule = crate::realtime::Schedule::device(device, period_ns)?;
         let target_rate = encoder.config().sample_rate;
         if encoder.config().codec == crate::dsp::Codec::Pcm24 && rate.round() as u32 != target_rate {
-            return Err("source sample rate changed during audio preparation".into());
+            return Err(format!(
+                "PCM capture IO rate mismatch: expected {target_rate} Hz, opened {rate} Hz"
+            ));
         }
         let mut resampler = StereoResampler::with_rates(rate, f64::from(target_rate), 4096);
         let mut output = vec![0.0; resampler.output_capacity(8192)];
@@ -922,6 +1143,22 @@ mod tests {
     use super::{NativeCapture, StereoResampler, capture_exit};
 
     #[test]
+    fn only_a_readable_supported_physical_rate_change_requests_replacement() {
+        // SAFETY: scalar-only classifier, no device or session access.
+        unsafe {
+            let health = super::oink_audio_physical_rate_health;
+            assert_eq!(health(0, 44_100., 48_000.), 2);
+            assert_eq!(health(0, 48_000., 44_100.), 2);
+            assert_eq!(health(0, 48_000., 48_000.), 0);
+            assert_eq!(health(-1, 48_000., 44_100.), 1);
+            for invalid in [0., f64::NAN, f64::INFINITY, 384_000.] {
+                assert_eq!(health(0, 48_000., invalid), 1);
+                assert_eq!(health(0, invalid, 48_000.), 1);
+            }
+        }
+    }
+
+    #[test]
     fn silent_callback_progress_is_visible_without_the_one_second_health_poll() {
         use super::*;
         unsafe extern "C" {
@@ -940,6 +1177,8 @@ mod tests {
             error: Arc::new(Mutex::new(None)),
             restart: Arc::new(Mutex::new(None)),
             omitted_silent_frames: Arc::new(CaptureProgress::default()),
+            parked_mute: Arc::new(Mutex::new(None)),
+            checked_format: Arc::new(AtomicU64::new(format_epoch())),
         };
         // SAFETY: the fixture allocates a ring/semaphore only, without a HAL
         // device, permission request, mute lease or settings change.

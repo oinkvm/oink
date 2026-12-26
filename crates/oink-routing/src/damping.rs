@@ -71,6 +71,25 @@ impl DampingProfile {
             Self::DepthOnly { depth: threshold } => depth >= threshold,
         }
     }
+
+    /// Depth at which this rule is met whatever the speed.
+    pub fn depth_limit(self) -> f64 {
+        match self {
+            Self::EnergyDepth { max_depth, .. } => positive(max_depth, 0.08),
+            Self::DepthOnly { depth } => depth,
+        }
+    }
+
+    /// Speed up to which distance alone decides: a steady push at `v` gathers energy `v * depth`,
+    /// so below `energy / max_depth` the depth limit comes first. None if speed never matters.
+    pub fn pace(self) -> Option<f64> {
+        match self {
+            Self::EnergyDepth { energy, .. } => {
+                Some(nonnegative(energy, 0.024) / self.depth_limit()).filter(|pace| *pace > 0.0)
+            }
+            Self::DepthOnly { .. } => None,
+        }
+    }
 }
 
 /// An untimed depth accumulator for policies such as dragging. It shares the DepthOnly rule
@@ -144,6 +163,8 @@ pub struct DampingConfig {
 
 const BIN_US: u64 = 10_000;
 const DT: f64 = 0.01;
+/// How much unspent time push_paced keeps, in seconds: a few events of a slow or jittery source.
+const SLACK: f64 = 0.05;
 
 #[derive(Clone, Debug)]
 pub struct DampingMeter {
@@ -154,6 +175,11 @@ pub struct DampingMeter {
     velocities: [f64; 3],
     accelerations: [f64; 3],
     velocity: f64,
+    /// Distance counted by push_paced.
+    paced: f64,
+    /// Seconds of motion push_paced may still count, and the last event it saw.
+    slack: f64,
+    last: u64,
 }
 
 impl DampingMeter {
@@ -166,6 +192,9 @@ impl DampingMeter {
             velocities: [0.0; 3],
             accelerations: [0.0; 3],
             velocity: 0.0,
+            paced: 0.0,
+            slack: SLACK,
+            last: now,
         }
     }
 
@@ -182,6 +211,7 @@ impl DampingMeter {
     /// Move inward without contributing velocity or energy; callers own gesture reset policy.
     pub fn retreat(&mut self, du: f64) {
         self.depth -= du;
+        self.paced = (self.paced - du).max(0.0);
     }
 
     fn finish_bin(&mut self, profile: DampingProfile) {
@@ -214,6 +244,33 @@ impl DampingMeter {
         self.depth += du;
         self.distance += du;
         profile.crossed(self.depth, self.energy)
+    }
+
+    /// Add an outward displacement towards a plain distance, `limit`, that a flick cannot buy.
+    ///
+    /// Motion counts only up to `pace` (diagonals per second), so a push at or above it needs the
+    /// same time whatever its speed, and a slower one exactly `limit`. A fixed distance alone is
+    /// not enough: the system's pointer acceleration makes a short flick cross most of a screen.
+    /// SLACK keeps slow motion whole when its events arrive late or in bursts.
+    pub fn push_paced(&mut self, du: f64, now: u64, limit: f64, pace: Option<f64>) -> bool {
+        self.slack = (self.slack + now.saturating_sub(self.last) as f64 / 1e6).min(SLACK);
+        self.last = self.last.max(now);
+        let counted = match pace {
+            Some(pace) => {
+                let counted = du.min(self.slack * pace);
+                self.slack -= counted / pace;
+                counted
+            }
+            None => du,
+        };
+        self.depth += du;
+        self.paced += counted;
+        self.paced >= limit
+    }
+
+    /// Distance counted by push_paced, in screen diagonals.
+    pub fn paced(&self) -> f64 {
+        self.paced
     }
 }
 
@@ -327,6 +384,81 @@ mod tests {
         assert!(!m.push(0.01, 0, invalid.edge_damping_profile()));
         assert!(!m.push(0.01, BIN_US, invalid.edge_damping_profile()));
         assert!(m.push(0.061, 2 * BIN_US, invalid.edge_damping_profile()));
+    }
+
+    /// Seconds and distance until High is met, for a push whose speed at `t` seconds is `speed(t)`,
+    /// from a source reporting every `period` microseconds.
+    fn paced(period: u64, seconds: f64, speed: impl Fn(f64) -> f64) -> Option<(f64, f64)> {
+        let dock = DampingProfile::default();
+        let mut meter = DampingMeter::new(0);
+        let step = period as f64 / 1e6;
+        (1..=(seconds / step) as u64)
+            .find(|i| {
+                let du = speed((i - 1) as f64 * step) * step;
+                meter.push_paced(du, i * period, dock.depth_limit() * 3.0, dock.pace())
+            })
+            .map(|i| (i as f64 * step, meter.depth()))
+    }
+
+    #[test]
+    fn a_paced_push_keeps_the_slow_distance_and_takes_as_long_at_any_higher_speed() {
+        assert!((DampingProfile::default().pace().unwrap() - 0.3).abs() < 1e-12);
+        // 1 kHz and 125 Hz mice, a 60 Hz trackpad and a source reporting every 40 ms.
+        for period in [1_000, 8_000, 16_667, 40_000] {
+            for v in [0.05, 0.1, 0.2, 0.29] {
+                let (_, depth) = paced(period, 20.0, |_| v).unwrap();
+                let step = v * period as f64 / 1e6;
+                assert!(
+                    (0.24 - 1e-9..=0.24 + step + 1e-9).contains(&depth),
+                    "{period} us, v={v}: {depth}"
+                );
+            }
+            for v in [0.5, 1.0, 3.0, 10.0] {
+                let (time, _) = paced(period, 20.0, |_| v).unwrap();
+                assert!((0.75 - 1e-9..=0.84).contains(&time), "{period} us, v={v}: {time}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_flick_never_meets_a_paced_push_however_far_it_goes() {
+        for (seconds, peak) in [(0.12, 2.0), (0.2, 4.0), (0.3, 10.0), (0.5, 20.0)] {
+            let flick = |t: f64| peak * (std::f64::consts::PI * t / seconds).sin().max(0.0);
+            assert_eq!(paced(1_000, seconds, flick), None, "{seconds} s, peak {peak}");
+        }
+        // The old rule, three times where the push met Medium, let the first of them through.
+        let dock = DampingProfile::default();
+        let mut meter = DampingMeter::new(0);
+        assert!((0..120_u64).any(|ms| {
+            let v = 2.0 * (std::f64::consts::PI * ms as f64 / 120.0).sin();
+            meter.push(v / 1000.0, ms * 1000, dock)
+        }));
+        assert!(meter.depth() * 3.0 < 2.0 * 0.12 * 2.0 / std::f64::consts::PI);
+    }
+
+    #[test]
+    fn a_paced_push_survives_late_bursts_and_gives_distance_back() {
+        // 0.2 diagonals per second, delivered as pairs of events with the same timestamp.
+        let mut meter = DampingMeter::new(0);
+        for i in 1..=100_u64 {
+            for _ in 0..2 {
+                meter.push_paced(0.2 * 0.008, i * 16_000, f64::INFINITY, Some(0.3));
+            }
+        }
+        assert!((meter.paced() - meter.depth()).abs() < 1e-9);
+        let before = meter.paced();
+        meter.retreat(0.05);
+        assert!((meter.paced() - (before - 0.05)).abs() < 1e-9);
+        meter.retreat(9.0);
+        assert_eq!(meter.paced(), 0.0);
+        // Waiting at the edge saves up no more than SLACK.
+        meter.push_paced(1.0, 60_000_000, 1.0, Some(0.3));
+        assert!((meter.paced() - 0.3 * SLACK).abs() < 1e-9);
+        // A rule without a speed term has nothing to cap.
+        let mut plain = DampingMeter::new(0);
+        assert_eq!(DampingProfile::DepthOnly { depth: 0.1 }.pace(), None);
+        assert!(!plain.push_paced(0.29, 0, 0.3, None));
+        assert!(plain.push_paced(0.02, 0, 0.3, None));
     }
 
     #[test]

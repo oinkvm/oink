@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { OinkProvider } from 'oink-ui';
+import { setLanguage } from '../i18n';
 import { GainControl } from './GainControl';
 beforeAll(() => {
   Object.defineProperty(window, 'matchMedia', { value: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) });
@@ -55,4 +56,17 @@ it('clamps typed values to the slider range and ignores empty input', () => {
   fireEvent.blur(input);
   expect(commit).toHaveBeenCalledTimes(2);
   expect(input.value).toBe('0.10');
+});
+it('shows and accepts a decimal comma in Portuguese', () => {
+  setLanguage('pt-BR');
+  try {
+    const { commit, input } = setup();
+    expect(input.value).toBe('1,00');
+    for (const [typed, value] of [['2,5', 2.5], ['1.25', 1.25]] as const) {
+      fireEvent.change(input, { target: { value: typed } });
+      fireEvent.blur(input);
+      expect(commit).toHaveBeenLastCalledWith(value);
+    }
+    expect(input.value).toBe('1,25');
+  } finally { setLanguage('en'); }
 });

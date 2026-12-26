@@ -81,6 +81,14 @@ impl OwnerView {
     }
 }
 
+/// Keep the last superseded identity separately from normal same-key refreshes.
+/// The caller validates the new snapshot and checks the machine owner first.
+pub(crate) fn retire_snapshot(previous: &[u8], files: &[(SnapshotFile, Vec<u8>)]) -> bool {
+    files
+        .iter()
+        .any(|(file, bytes)| *file == SnapshotFile::DeviceKey && bytes.as_slice() != previous)
+}
+
 pub(crate) fn validate_snapshot(files: &[(SnapshotFile, Vec<u8>)]) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid pre-login snapshot");
     let mut seen = std::collections::BTreeSet::new();
@@ -600,6 +608,14 @@ mod tests {
                 assert!(memory.lock().unwrap().snapshot.is_none());
             }
         }
+    }
+
+    #[test]
+    fn login_snapshot_is_retired_only_on_identity_change_or_damage() {
+        assert!(!retire_snapshot(&[5; 32], &files(5)));
+        assert!(retire_snapshot(&[4; 32], &files(5)));
+        assert!(retire_snapshot(&[5; 31], &files(5)));
+        assert!(retire_snapshot(&[5; 33], &files(5)));
     }
 
     #[test]

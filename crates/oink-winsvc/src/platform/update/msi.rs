@@ -13,7 +13,7 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{Foundation::ERROR_NO_MORE_ITEMS, System::ApplicationInstallationAndServicing::*};
-const UPGRADE: &str = "4D39E4BE-6792-4CD6-B344-A5E95A270EA6";
+pub(super) const UPGRADE: &str = "4D39E4BE-6792-4CD6-B344-A5E95A270EA6";
 const FILES: &[&str] = &[
     "oink.exe",
     "oink-agent.exe",
@@ -214,7 +214,8 @@ fn code_payload(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.ends_with(".exe") || name.ends_with(".dll")
 }
-type FileTable = (BTreeMap<String, (String, u64)>, BTreeSet<String>);
+pub(super) type FileEntries = BTreeMap<String, (String, u64)>;
+type FileTable = (FileEntries, BTreeSet<String>);
 
 fn file_table(database: &Msi) -> Result<FileTable, Error> {
     let components: BTreeMap<_, _> = rows(database, "SELECT `Component`, `Directory_` FROM `Component`")?
@@ -267,6 +268,21 @@ fn file_table(database: &Msi) -> Result<FileTable, Error> {
     Ok((files, names))
 }
 
+pub(super) fn baseline_files(path: &Path, product_code: &str) -> Result<FileEntries, Error> {
+    let database = open_database(path, Error::Metadata)?;
+    let product = rows(
+        &database,
+        "SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'",
+    )?;
+    let [row] = product.as_slice() else {
+        return Err(Error::Metadata);
+    };
+    if !string(row, 1)?.eq_ignore_ascii_case(product_code) {
+        return Err(Error::Metadata);
+    }
+    Ok(file_table(&database)?.0)
+}
+
 fn local_notes(database: &Msi) -> Result<Option<oink_update::feed::ReleaseNotes>, Error> {
     // Older packages and the minimal database fixture need not have this table.
     if rows(database, "SELECT `Name` FROM `_Tables` WHERE `Name` = 'Binary'")?.is_empty() {
@@ -283,9 +299,9 @@ fn local_notes(database: &Msi) -> Result<Option<oink_update::feed::ReleaseNotes>
     }
 }
 
-pub(super) fn local_metadata(path: &Path, length: u64, sha256: String) -> Result<oink_update::local::Package, Error> {
+fn open_database(path: &Path, open_error: Error) -> Result<Msi, Error> {
     let mut database = 0;
-    // SAFETY: bounded UTF-16 path, read-only database mode, owned output handle.
+    // SAFETY: null persist mode is MSIDBOPEN_READONLY; no installation sequences run.
     ok(unsafe {
         MsiOpenDatabaseW(
             wide(path.to_str().ok_or(Error::Storage)?).as_ptr(),
@@ -293,8 +309,12 @@ pub(super) fn local_metadata(path: &Path, length: u64, sha256: String) -> Result
             &mut database,
         )
     })
-    .map_err(|_| Error::CorruptPackage)?;
-    let database = Msi(database);
+    .map_err(|_| open_error)?;
+    Ok(Msi(database))
+}
+
+pub(super) fn local_metadata(path: &Path, length: u64, sha256: String) -> Result<oink_update::local::Package, Error> {
+    let database = open_database(path, Error::CorruptPackage)?;
     let properties: BTreeMap<_, _> = rows(&database, "SELECT `Property`, `Value` FROM `Property`")?
         .into_iter()
         .map(|row| Ok((string(&row, 1)?, string(&row, 2)?)))
@@ -367,16 +387,7 @@ pub(super) fn inspect(
     if expected_build == 0 || expected_build >= (1u64 << 31) {
         return Err(Error::Metadata);
     }
-    let mut database = 0;
-    // SAFETY: null persist mode is MSIDBOPEN_READONLY; no installation sequences run.
-    ok(unsafe {
-        MsiOpenDatabaseW(
-            wide(path.to_str().ok_or(Error::Storage)?).as_ptr(),
-            ptr::null(),
-            &mut database,
-        )
-    })?;
-    let database = Msi(database);
+    let database = open_database(path, Error::Metadata)?;
     let properties: BTreeMap<_, _> = rows(&database, "SELECT `Property`, `Value` FROM `Property`")?
         .into_iter()
         .map(|row| Ok((string(&row, 1)?, string(&row, 2)?)))
@@ -384,13 +395,7 @@ pub(super) fn inspect(
     let product_code = properties.get("ProductCode").ok_or(Error::Metadata)?.clone();
     if properties.get("ProductName").map(String::as_str) != Some("Oink")
         || properties.get("UpgradeCode").map(|s| s.trim_matches(['{', '}'])) != Some(UPGRADE)
-        || properties.get("ProductVersion")
-            != Some(&format!(
-                "{}.{}.{}",
-                expected_build >> 24,
-                (expected_build >> 16) & 255,
-                expected_build & 65535
-            ))
+        || properties.get("ProductVersion") != Some(&product_version(expected_build))
         || !valid_product_code(&product_code)
     {
         return Err(Error::Metadata);
@@ -490,7 +495,10 @@ pub(super) fn inspect(
 fn retain_member(extracted: &Path, output: &Path) -> Result<(), Error> {
     std::fs::rename(extracted, output).map_err(|_| Error::Storage)
 }
-fn valid_product_code(code: &str) -> bool {
+pub(super) fn product_version(build: u64) -> String {
+    format!("{}.{}.{}", build >> 24, (build >> 16) & 255, build & 65535)
+}
+pub(super) fn valid_product_code(code: &str) -> bool {
     let code = code.trim_matches(['{', '}']);
     code.len() == 36
         && code.bytes().enumerate().all(|(i, b)| {

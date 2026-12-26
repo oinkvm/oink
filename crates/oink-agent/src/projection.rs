@@ -6,7 +6,7 @@ use crate::{
 };
 use oink_display::layout::{Layout, ScreenId};
 use oink_foundation::DeviceId;
-use oink_locator::projection::{NamedProjection, ProjectionOverlay, View};
+use oink_locator::projection::{BlockedEdges, NamedProjection, ProjectionOverlay, View};
 use oink_network::link::{ModuleEvent, ModulePort};
 use oink_protocol::v1;
 pub(crate) mod model;
@@ -36,6 +36,8 @@ struct Control {
     ui_closed: u64,
     ui_latest: u64,
     local: Option<Preview>,
+    /// Corner block being adjusted here, in percent. Drawn only on this device.
+    corner: Option<(u8, Instant)>,
     remote: BTreeMap<DeviceId, Preview>,
     seen: BTreeMap<DeviceId, u64>,
     pending: Throttle<Action>,
@@ -216,6 +218,20 @@ pub(crate) fn preview_ui_arrangement(
     Ok(())
 }
 
+/// Show the blocked stretches on this device's real screens. The interface
+/// renews the lease while the setting is being adjusted; `None` ends it.
+pub(crate) fn preview_corner_block(node: &Node, percent: Option<u8>) -> api::ApiResult<()> {
+    if percent.is_some_and(|percent| percent > oink_display::layout::MAX_CORNER_BLOCK) {
+        return Err(api::ApiError::InvalidArgument {
+            message: "Corner block must be within 0–100".into(),
+        });
+    }
+    let expires = lease_now(node, Instant::now()) + LEASE;
+    lock(&node.inner.projection.control).corner = percent.map(|percent| (percent, expires));
+    node.inner.projection.wake.notify_one();
+    Ok(())
+}
+
 // A malformed or obsolete frame can arrive at preview frequency. Bound refusal
 // diagnostics globally; lifecycle transitions below log once per preview.
 fn refusal(c: &mut Control, peer: DeviceId, reason: &'static str, now: Instant) {
@@ -318,6 +334,9 @@ fn expire_previews(c: &mut Control, now: Instant) {
     if c.local.as_ref().is_some_and(|p| p.expires <= now) {
         clear_locked(c);
     }
+    if c.corner.is_some_and(|(_, expires)| expires <= now) {
+        c.corner = None;
+    }
     c.remote.retain(|peer, p| {
         if p.expires <= now {
             tracing::info!(?peer, "projection remote lease expired");
@@ -411,13 +430,33 @@ fn projection_name(layout: &Layout, screen: &ScreenId, computer_name: String) ->
     }
 }
 
+fn blocked_edges(displays: &[oink_foundation::display::DisplayInfo], percent: u8) -> Vec<BlockedEdges> {
+    let bounds = displays.iter().map(|d| d.bounds).collect::<Vec<_>>();
+    oink_display::projection::blocked_spans(&bounds, percent)
+        .into_iter()
+        .zip(displays)
+        .filter(|(spans, d)| !d.is_virtual && !spans.is_empty())
+        .map(|(spans, d)| BlockedEdges {
+            spans,
+            pixels_per_unit: d.pixels_per_unit(),
+            screen: d.bounds,
+        })
+        .collect()
+}
+
 fn view(node: &Node, online: &BTreeSet<DeviceId>) -> View {
     let c = lock(&node.inner.projection.control);
     let preview = c.local.iter().chain(c.remote.values()).max_by_key(|p| p.expires);
-    if preview.is_none() {
-        return View::default();
-    }
     let group = node.link_config().expect("started config");
+    let blocked = c.corner.map_or_else(Vec::new, |(percent, _)| {
+        blocked_edges(&group.local_displays().displays, percent)
+    });
+    if preview.is_none() {
+        return View {
+            blocked,
+            ..View::default()
+        };
+    }
     let applied = group.applied();
     let current = &*applied.layout;
     let layout = preview.map_or(current, |p| &p.layout);
@@ -451,12 +490,17 @@ fn view(node: &Node, online: &BTreeSet<DeviceId>) -> View {
             })
             .collect();
     let accent = node.resolved_accent();
-    View { projections, accent }
+    View {
+        projections,
+        blocked,
+        accent,
+    }
 }
 
 // Only live previews and stream retries need a clock; commands and arrivals wake the owner.
 fn next_tick(control: &Control, now: Instant, retry: Option<Instant>) -> Option<Instant> {
     let active = control.local.is_some()
+        || control.corner.is_some()
         || !control.remote.is_empty()
         || control.pending.pending.is_some()
         || !control.immediate.is_empty();
@@ -563,7 +607,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort, native: bool) -> anyhow::R
             }
             let active = {
                 let c = lock(&node.inner.projection.control);
-                c.local.is_some() || !c.remote.is_empty()
+                c.local.is_some() || c.corner.is_some() || !c.remote.is_empty()
             };
             if active && (dirty || heartbeat || now.duration_since(last_draw) >= INTERVAL) {
                 draw(&node, &online);
@@ -575,7 +619,6 @@ pub(crate) fn start(node: Node, mut port: ModulePort, native: bool) -> anyhow::R
                 }
                 drawn = false;
             }
-            streams.take_closed();
         }
         if let Some(surface) = node.inner.projection.surface.get() {
             surface.shutdown();
@@ -744,6 +787,51 @@ mod tests {
     }
 
     #[test]
+    fn corner_preview_draws_blocked_edges_until_its_lease_ends() {
+        let now = Instant::now();
+        let mut c = Control {
+            corner: Some((20, now + LEASE)),
+            ..Control::default()
+        };
+        assert_eq!(next_tick(&c, now, None), Some(now + INTERVAL));
+        expire_previews(&mut c, now + LEASE - Duration::from_millis(1));
+        assert!(c.corner.is_some());
+        expire_previews(&mut c, now + LEASE);
+        assert!(c.corner.is_none());
+        assert!(c.immediate.is_empty(), "peers never hear about this preview");
+        assert_eq!(next_tick(&c, now, None), None);
+
+        let display = |key: &str, x: f64, scale: f64, is_virtual| oink_foundation::display::DisplayInfo {
+            key: key.into(),
+            name: key.into(),
+            bounds: oink_foundation::Rect::new(x, 0., 1000., 500.),
+            pixel_width: (1000. * scale) as u32,
+            pixel_height: (500. * scale) as u32,
+            reference_extent: None,
+            rotation_deg: 0,
+            is_primary: x == 0.,
+            is_builtin: false,
+            is_virtual,
+        };
+        let displays = [
+            display("a", 0., 2., false),
+            display("b", 1000., 1., false),
+            display("c", 5000., 1., true),
+        ];
+        assert!(blocked_edges(&displays, 0).is_empty());
+        // Two per edge, except where the screens touch; virtual displays are left out.
+        let edges = blocked_edges(&displays, 20);
+        assert_eq!(
+            edges
+                .iter()
+                .map(|e| (e.spans.len(), e.pixels_per_unit, e.screen.x))
+                .collect::<Vec<_>>(),
+            [(6, 2., 0.), (6, 1., 1000.)]
+        );
+        assert!(blocked_edges(&displays, 100).iter().all(|e| e.spans.len() == 3));
+    }
+
+    #[test]
     fn abandoned_previews_expire_without_renewing_the_ui_lease() {
         let now = Instant::now();
         let mut c = Control {
@@ -856,6 +944,15 @@ mod integration_tests {
     use crate::snapshot_tests::{Displays, common, start_with_clip};
     use oink_protocol::v1::schema::WireDto;
 
+    // These tests exercise pause visibility within one live editor gesture.
+    // Only the preview lease clock is frozen. Input and fact propagation stay live.
+    fn start_preview(node: &Node) {
+        let now = Instant::now();
+        node.inner.projection.lease_clock.set(Mutex::new(now)).unwrap();
+        let mut c = lock(&node.inner.projection.control);
+        preview_locked(node, &mut c, node.layout().0, None, vec![], now);
+    }
+
     #[test]
     fn same_machine_projections_have_shared_numbers_and_remain_informational() {
         crate::test_watchdog::run(module_path!(), "same-machine projection labels", Some(10), async {
@@ -893,14 +990,8 @@ mod integration_tests {
                 a.layout().0 == b.layout().0 && a.layout().0.screens.len() == 3
             })
             .await;
-            {
-                let mut c = lock(&a.inner.projection.control);
-                preview_locked(&a, &mut c, a.layout().0, None, vec![], Instant::now());
-            }
-            {
-                let mut c = lock(&b.inner.projection.control);
-                preview_locked(&b, &mut c, b.layout().0, None, vec![], Instant::now());
-            }
+            start_preview(&a);
+            start_preview(&b);
             let online = BTreeSet::from([a.id(), b.id()]);
             let av = view(&a, &online);
             let bv = view(&b, &online);
@@ -977,10 +1068,7 @@ mod integration_tests {
                 a.layout().0 == b.layout().0 && a.layout().0.screens.len() == 2
             })
             .await;
-            {
-                let mut c = lock(&a.inner.projection.control);
-                preview_locked(&a, &mut c, a.layout().0, None, vec![], Instant::now());
-            }
+            start_preview(&a);
             let online = BTreeSet::from([a.id(), b.id()]);
             let stored = a.layout().0;
             assert!(!view(&a, &online).projections.is_empty());

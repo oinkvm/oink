@@ -4,7 +4,8 @@
 //!   在哪台设备。触发后把「画拖尾」交给当前焦点机：焦点机是本机就记在本机，否则发
 //!   `ControlMsg::CursorTrail{active: true}`；焦点换到另一台设备时给旧的发 `false`、给新的发 `true`，
 //!   所以画圈途中跨设备不清零，拖尾跟着指针走。结束（停住、按下按钮、游戏模式、关闭设置）
-//!   时发 `false`。
+//!   时发 `false`。设置为「总是」（`cursor_trail_always`）时不识别圈，移动就触发，其余相同；对端只收到
+//!   同一个 `true` / `false`，不需要认识这个选项。
 //! - **焦点机**：记下要它画拖尾的源（含本机）；有源、焦点在本机、不在游戏模式、本机光标没有按着的按钮、
 //!   本机设置开着时输出 `Output::CursorTrail{active: true}`，由服务进程按本机光标的轨迹绘制。
 //!   源断线时去掉它。
@@ -71,7 +72,11 @@ impl Router {
         } else {
             self.reference_per_native_unit()
         };
-        self.trail.detector.motion(dx * k, dy * k, now);
+        if self.cfg.settings.cursor_trail_always {
+            self.trail.detector.any_motion(dx * k, dy * k, now);
+        } else {
+            self.trail.detector.motion(dx * k, dy * k, now);
+        }
     }
 
     /// 源端能否识别：设置开着、不在游戏模式、本机外设没有按着按钮（拖动窗口、画图时画圈不触发）。
@@ -79,6 +84,8 @@ impl Router {
     fn trail_source_blocked(&self) -> Option<&'static str> {
         if !self.cfg.settings.cursor_trail {
             Some("setting off")
+        } else if self.fresh_join && self.holder != self.me() {
+            Some("independent mouse")
         } else if self.game_mode().active {
             Some("game mode")
         } else if self.buttons.values().any(|t| *t != Target::Dropped) {
@@ -326,6 +333,181 @@ mod tests {
     use super::*;
     use crate::display_layout::TopologyLayout;
     use oink_display::layout::{Layout, ScreenPlacement, SizeSource};
+
+    const ME: DeviceId = DeviceId([1; 32]);
+    const PEER: DeviceId = DeviceId([2; 32]);
+    /// `None` draws on this device, `Some` tells that peer.
+    type Change = (Option<DeviceId>, bool);
+    const STARTED: [Change; 1] = [(None, true)];
+    const STOPPED: [Change; 1] = [(None, false)];
+
+    /// Pointer on this device, or on PEER while this device owns the mouse.
+    /// Without a layout one native unit is 0.25/686 reference units.
+    fn source(remote: bool, on: bool, always: bool) -> Router {
+        let mut r = Router::new(
+            RouterConfig::new(
+                oink_foundation::session::Boot {
+                    device_id: ME,
+                    nonce: [ME.0[0]; 16],
+                },
+                "source",
+                Os::Other,
+            ),
+            Arc::new(crate::SimpleLayout::new()),
+        );
+        choose(&mut r, on, always);
+        if remote {
+            r.test_connect(PEER, 0);
+            r.holder = PEER;
+            r.claim = PEER;
+            r.fresh_join = false;
+        }
+        r.drain_outputs();
+        r
+    }
+
+    fn choose(r: &mut Router, on: bool, always: bool) {
+        let mut settings = r.config().settings.clone();
+        settings.cursor_trail = on;
+        settings.cursor_trail_always = always;
+        r.set_settings(settings);
+    }
+
+    fn event(r: &mut Router, event: InputEvent, now: Micros) {
+        r.on_local_event(
+            &CapturedEvent {
+                event,
+                physical: true,
+                source: SourceKind::Mouse,
+                time_us: now,
+                cursor: None,
+            },
+            now,
+        );
+    }
+
+    fn motion(r: &mut Router, dx: f64, dy: f64, now: Micros) {
+        event(r, InputEvent::PointerDelta { dx, dy }, now);
+    }
+
+    fn left(r: &mut Router, pressed: bool, now: Micros) {
+        event(
+            r,
+            InputEvent::Button {
+                button: MouseButton::Left,
+                pressed,
+            },
+            now,
+        );
+    }
+
+    /// Trail starts and stops since the last call.
+    fn changes(r: &mut Router) -> Vec<Change> {
+        r.drain_outputs()
+            .into_iter()
+            .filter_map(|output| match output {
+                Output::CursorTrail { active } => Some((None, active)),
+                Output::Send {
+                    to,
+                    msg: Message::Control(ControlMsg::CursorTrail { active }),
+                    ..
+                } => Some((Some(to), active)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ordinary_motion_shows_the_trail_only_when_always_is_chosen() {
+        for remote in [false, true] {
+            let target = remote.then_some(PEER);
+            for (on, always) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut r = source(remote, on, always);
+                let mut seen = Vec::new();
+                for i in 1..=20 {
+                    motion(&mut r, 4., 0., i * 8_000);
+                    seen.extend(changes(&mut r));
+                }
+                let shown = on && always;
+                let started: Vec<Change> = shown.then_some((target, true)).into_iter().collect();
+                assert_eq!(seen, started, "remote={remote} on={on} always={always}");
+                // Rest: one stop after the existing pause, then no pending timer.
+                r.tick(160_000 + 120_001);
+                let stopped: Vec<Change> = shown.then_some((target, false)).into_iter().collect();
+                assert_eq!(changes(&mut r), stopped, "remote={remote} on={on} always={always}");
+                assert_eq!(r.trail_deadline(), None);
+                r.tick(400_000);
+                assert!(changes(&mut r).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_quick_circle_shows_the_same_trail_in_both_enabled_modes() {
+        for always in [false, true] {
+            let mut r = source(false, true, always);
+            let mut seen = Vec::new();
+            let at = |i: u64| {
+                let phase = std::f64::consts::TAU * 2.5 * i as f64 * 0.008;
+                (60. * phase.cos(), 60. * phase.sin())
+            };
+            for i in 1..=200 {
+                let (from, to) = (at(i - 1), at(i));
+                motion(&mut r, to.0 - from.0, to.1 - from.1, i * 8_000);
+                seen.extend(changes(&mut r));
+            }
+            assert_eq!(seen, STARTED, "always={always}");
+        }
+    }
+
+    #[test]
+    fn always_still_yields_to_held_buttons_and_game_mode() {
+        let mut r = source(false, true, true);
+        motion(&mut r, 4., 0., 8_000);
+        assert_eq!(changes(&mut r), STARTED);
+        left(&mut r, true, 16_000);
+        assert_eq!(changes(&mut r), STOPPED);
+        motion(&mut r, 4., 0., 24_000);
+        assert!(changes(&mut r).is_empty());
+        left(&mut r, false, 32_000);
+        assert!(changes(&mut r).is_empty());
+        motion(&mut r, 4., 0., 40_000);
+        assert_eq!(changes(&mut r), STARTED);
+        r.set_game_mode(GameMode::On);
+        assert!(r.game_mode().active);
+        assert_eq!(changes(&mut r), STOPPED);
+        motion(&mut r, 4., 0., 48_000);
+        assert!(changes(&mut r).is_empty());
+        r.set_game_mode(GameMode::Off);
+        motion(&mut r, 4., 0., 56_000);
+        assert_eq!(changes(&mut r), STARTED);
+        choose(&mut r, false, true);
+        assert_eq!(changes(&mut r), STOPPED);
+    }
+
+    #[test]
+    fn an_always_trail_follows_the_focus_without_stopping_the_source() {
+        let mut r = source(true, true, true);
+        motion(&mut r, 4., 0., 8_000);
+        let away: [Change; 1] = [(Some(PEER), true)];
+        assert_eq!(changes(&mut r), away);
+        r.holder = ME;
+        let back: [Change; 2] = [(Some(PEER), false), (None, true)];
+        assert_eq!(changes(&mut r), back);
+    }
+
+    #[test]
+    fn a_renderer_needs_only_its_own_switch_to_draw_for_an_always_source() {
+        // The receiver may be 0.3.7: it knows the switch and the active flag only.
+        for on in [true, false] {
+            let mut r = source(false, on, false);
+            r.test_connect(PEER, 0);
+            changes(&mut r);
+            r.test_message(PEER, Message::Control(ControlMsg::CursorTrail { active: true }), 1);
+            let expected: Vec<Change> = on.then_some((None, true)).into_iter().collect();
+            assert_eq!(changes(&mut r), expected, "switch={on}");
+        }
+    }
 
     #[test]
     fn handoff_maps_physical_offsets_across_gaps_without_clamping_or_hand_gain() {

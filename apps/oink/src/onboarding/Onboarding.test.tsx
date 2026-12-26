@@ -13,6 +13,7 @@ import { Onboarding, OnboardingLanguage, type OnboardingProps } from './Onboardi
 vi.mock('oink-ui', async importOriginal => ({ ...await importOriginal<typeof import('oink-ui')>(), speed: () => 0 }));
 
 vi.mock('../api/store', () => ({
+  useLocalAddressRefresh: vi.fn(),
   useAgent: () => ({ network: { addresses: [{ ip: '192.0.2.1' }] }, overview: { this_device: { fingerprint: '0000-0000-0000' } } }),
   agent: { fail: vi.fn(), query: vi.fn().mockResolvedValue(undefined) },
 }));
@@ -61,6 +62,8 @@ it.each(['en', 'zh-Hans'] as const)('shows only the crash-report row and opens p
   expect(screen.queryByRole('link', { name: 'Ko-fi' })).toBeNull();
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(document.body.textContent).toContain(language === 'en' ? 'Sentry (EU data centre)' : 'Sentry（欧盟数据中心）');
+  expect(document.body.textContent).toContain(language === 'en' ? 'exact OS version and build' : '准确的系统版本号和构建号');
+  expect(document.body.textContent).toContain(language === 'en' ? 'exception messages' : '异常文字');
   expect((screen.getByRole('switch') as HTMLInputElement).checked).toBe(false);
   fireEvent.click(privacy);
   expect(open).toHaveBeenCalledWith('https://github.com/oinkvm/oink/blob/main/PRIVACY.md');

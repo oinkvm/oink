@@ -8,7 +8,7 @@ import { usePairing } from './usePairing';
 import { setLanguage } from '../i18n';
 const row=(device:string)=>({device,name:'Same name',os:'macos',group:{group:'stale advertised group',root:null},count:1,addresses:[],selected:{family:0,address:[192,0,2,1],port:47470,interface_scope:0},source:0,identity:'advertised' as const,reachable:true,compatible:true,problem:null});
 afterEach(cleanup);
-describe('nearby membership projection shared by the add-device and menu-bar panels',()=>{
+describe('nearby membership projection for adding devices',()=>{
   it.each([true,false])('reacts to member add/remove by DeviceId (main window: %s)',activeWindow=>{
     setLanguage('en');
     let members:string[]=[];

@@ -35,7 +35,7 @@ def read_content_tables(path):
     checked(open_database(str(path), None, ctypes.byref(database)))  # MSIDBOPEN_READONLY
     try:
         tables = {}
-        for table in ('MsiLockPermissionsEx', 'CreateFolder', 'Property', 'Registry',
+        for table in ('MsiLockPermissionsEx', 'CreateFolder', 'Property', 'Registry', 'RemoveRegistry',
                       'Component', 'File', 'Directory', 'CustomAction', 'InstallExecuteSequence', 'Upgrade',
                       'Icon', 'Binary', 'Dialog', 'Shortcut', 'MsiShortcutProperty', 'Control', 'ControlEvent', 'ControlCondition', 'InstallUISequence',
                       'AppSearch', 'RegLocator', 'CheckBox', 'Media'):

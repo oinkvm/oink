@@ -951,3 +951,112 @@ fn native_ack_can_precede_local_write_notification_without_replay_or_disconnect(
     }
     assert_eq!(disconnects.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn uncertain_native_ack_retires_generation_and_releases_without_replay() {
+    let os = Arc::new(Mutex::new(Os::default()));
+    let native = Native { os: os.clone() };
+    let (entered, ready) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let fixture = fixture_native(os, move || Ok(GatedNative { native, entered, gate }), None);
+    let down = Command::Key {
+        code: 30,
+        scan: true,
+        extended: false,
+        down: true,
+    };
+    let client = fixture.client.clone();
+    let (done, completed) = mpsc::channel();
+    let injection = thread::spawn(move || done.send(client.request(down, false, false)).unwrap());
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    fixture.waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    fixture.clock.store(150_001, Ordering::Release);
+    (fixture.wake)();
+    let result = completed.recv_timeout(Duration::from_secs(3));
+    release.send(()).unwrap();
+    injection.join().unwrap();
+    assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let next = Command::Move { x: 1, y: 2 };
+    fixture.client.request(next, false, false).unwrap();
+    let os = fixture.os.lock().unwrap();
+    assert_eq!(*fixture.starts.lock().unwrap(), 2);
+    assert!(os.held.is_empty());
+    assert_eq!(os.events.iter().filter(|event| **event == down).count(), 1);
+}
+
+#[test]
+fn waiting_behind_another_write_does_not_spend_the_native_ack_budget() {
+    // A heartbeat write already owns the one kernel OVERLAPPED. Its last
+    // 100 ms and the following input's 100 ms are separate kernel writes.
+    struct SerialWriter {
+        now: Instant,
+        request: Option<u32>,
+        step: u8,
+    }
+    impl owner::Transport for SerialWriter {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn send(&mut self, request: Request) -> io::Result<bool> {
+            self.request = Some(request.id);
+            Ok(false)
+        }
+        fn written(&mut self) -> io::Result<Option<u32>> {
+            if self.step == 1 {
+                self.step = 2;
+                return Ok(Some(0));
+            }
+            if self.step == 4 {
+                self.step = 5;
+                return Ok(self.request);
+            }
+            Ok(None)
+        }
+        fn receive(&mut self) -> io::Result<Option<Reply>> {
+            if self.step == 5 {
+                return Ok(self.request.take().map(|id| Reply([0; REPLY_SIZE]).with_id(id)));
+            }
+            Ok(None)
+        }
+        fn wait(&mut self, _: Duration) -> io::Result<()> {
+            if self.request.is_some() {
+                let elapsed = match self.step {
+                    0 => 100,
+                    2 => 51,
+                    3 => 49,
+                    _ => unreachable!(),
+                };
+                self.step += 1;
+                self.now += Duration::from_millis(elapsed);
+            } else {
+                thread::park();
+            }
+            Ok(())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn disconnect(&mut self) {
+            self.request = None;
+        }
+    }
+    let worker: Arc<OnceLock<thread::Thread>> = Arc::default();
+    let notify = worker.clone();
+    let client = owner::Client::new(
+        SerialWriter {
+            now: Instant::now(),
+            request: None,
+            step: 0,
+        },
+        Arc::new(move || notify.get().unwrap().unpark()),
+        move || {
+            worker.set(thread::current()).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    client
+        .request(Command::Move { x: 1, y: 2 }, false, false)
+        .unwrap()
+        .unwrap();
+}

@@ -72,6 +72,8 @@ pub(super) struct Shared {
     pub links: ArcSwap<LinkTable>,
     pub scheduler: ArcSwap<SchedulerStatus>,
     pub counters: ArcSwap<Vec<StreamCounters>>,
+    #[cfg(target_os = "macos")]
+    pub priority: Arc<crate::qos::NetworkPriority>,
     pub activity: Arc<crate::activity::Activity>,
     pub hub: Arc<super::tcp::Hub>,
     pub pool: OnceLock<Arc<super::tcp::LowPool>>,
@@ -151,6 +153,8 @@ impl LinkLayer {
             links: ArcSwap::from_pointee(LinkTable::default()),
             scheduler: ArcSwap::from_pointee(SchedulerStatus::default()),
             counters: ArcSwap::from_pointee(Vec::new()),
+            #[cfg(target_os = "macos")]
+            priority: Arc::default(),
             activity: Arc::new(crate::activity::Activity::default()),
             dialing: ArcSwap::from_pointee(HashSet::new()),
             registered: AtomicU16::new(0),
@@ -313,6 +317,8 @@ mod config_order_tests {
             links: ArcSwap::from_pointee(LinkTable::default()),
             scheduler: ArcSwap::from_pointee(SchedulerStatus::default()),
             counters: ArcSwap::from_pointee(Vec::new()),
+            #[cfg(target_os = "macos")]
+            priority: Arc::default(),
             activity: Arc::default(),
             hub: Arc::new(super::super::tcp::Hub::new(wake)),
             pool: OnceLock::new(),

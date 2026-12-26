@@ -707,13 +707,21 @@ impl<'a> OwnerContext<'a> {
                 CursorContext::Unknown
             },
         };
-        let preference = match self.value(18) {
+        let saved = match self.value(18) {
             Some(RawValue::Uint(0)) => Some(GamePreference::Auto),
             Some(RawValue::Uint(1)) => Some(GamePreference::On),
             Some(RawValue::Uint(2)) => Some(GamePreference::Off),
             _ => None,
         };
         let game = self.resources().and_then(|r| r.game().ok().flatten());
+        // Legacy owners publish only active/detected. Neither tells Auto from
+        // an explicit On/Off, so preserve their saved selection in that case.
+        let preference = match game.as_ref().and_then(|g| g.mode().ok().flatten()) {
+            Some(dto::GameMode::Auto) => Some(GamePreference::Auto),
+            Some(dto::GameMode::On) => Some(GamePreference::On),
+            Some(dto::GameMode::Off) => Some(GamePreference::Off),
+            Some(dto::GameMode::Unknown(_)) | None => saved,
+        };
         DeviceCardStatus {
             accessibility_granted: if self.member.os == "macos" && self.supports("oink.input.accessibility/1") {
                 self.facts.and_then(|f| f.accessibility_granted().ok().flatten())
@@ -1347,6 +1355,38 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn game_menu_checks_owner_mode_even_when_inactive_and_keeps_legacy_preference() {
+        let mut members = vec![row(1, "self", true), row(2, "peer", true)];
+        for member in &mut members {
+            let mut raw = facts(member, 0).raw().clone();
+            let RawValue::Map(resources) = raw.get_mut(&16).unwrap() else {
+                unreachable!()
+            };
+            // Both saved Auto and neither is active. Only the newer owner reports
+            // an explicit Off. Absence on a 0.3.7 peer must not imply Off.
+            let mut game = RawMap::from([(1, false.write()), (2, false.write())]);
+            if member.is_self {
+                game.insert(3, dto::GameMode::Off.write());
+            }
+            resources.insert(7, RawValue::Map(game));
+            let facts = dto::DeviceFacts::from_raw(raw).unwrap();
+            member.facts = Some(Arc::new(
+                dto::DeviceFacts::decode(&facts.encode(128 * 1024).unwrap(), 128 * 1024).unwrap(),
+            ));
+        }
+        let mut projector = Projector::new().unwrap();
+        let view = projector.update(&inputs(members), 1).unwrap();
+        assert_eq!(
+            view.cards[0].status.as_ref().unwrap().game.preference,
+            Some(GamePreference::Off)
+        );
+        assert_eq!(
+            view.cards[1].status.as_ref().unwrap().game.preference,
+            Some(GamePreference::Auto)
+        );
+    }
+
     #[test]
     fn game_badges_project_each_owners_facts_independently_of_focus() {
         let mut members = vec![row(1, "self", true), row(2, "peer", true)];

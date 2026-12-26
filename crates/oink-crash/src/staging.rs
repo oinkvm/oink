@@ -96,13 +96,14 @@ impl Writer {
         Ok(())
     }
     pub fn project(self, manifest: &Manifest) -> Result<()> {
-        self.project_with_local(manifest, None, 0)
+        self.project_with_local(manifest, None, 0, None)
     }
     pub fn project_with_local(
         self,
         manifest: &Manifest,
         local: Option<&crate::local::Target>,
         thread: u32,
+        thread_name: Option<ThreadName>,
     ) -> Result<()> {
         let Self {
             mut file,
@@ -123,7 +124,9 @@ impl Writer {
                 .take(crate::dump::MAX_DUMP + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|_| Error::Io)?;
-            let crash = crate::dump::extract(&bytes, manifest, lease.build, lease.component).ok_or(Error::Invalid)?;
+            let mut crash =
+                crate::dump::extract(&bytes, manifest, lease.build, lease.component).ok_or(Error::Invalid)?;
+            crash.thread = thread_name;
             Ok(Projected { lease, crash })
         })();
         // DELETE_ON_CLOSE keeps the raw file owned throughout parsing and removes

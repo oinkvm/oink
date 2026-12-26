@@ -19,11 +19,13 @@ mod trigger;
 mod view;
 
 #[cfg(test)]
+mod corner_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod trigger_tests;
 
-pub use arrange::{estimate_reference_extent, plausible_reference_extent};
+pub use arrange::{NativeRefresh, estimate_reference_extent, native_translation, plausible_reference_extent};
 pub use portal::{EdgeInfo, Segment, SegmentKind};
 pub use topology::{PortalExit, StepResult, Topology};
 pub use trigger::TriggerZone;
@@ -250,6 +252,38 @@ pub fn deserialize_cursor_trail_duration_ms<'de, D: serde::Deserializer<'de>>(d:
     }
 }
 
+/// How firmly the pointer must push against a screen edge before it leaves for another
+/// device. The whole group shares one level; the device whose screen the pointer is leaving
+/// applies it, because that device's router owns the pointer and decides the handoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossingResistance {
+    /// Only the edges with a resistance of their own resist: auto-hidden Dock, hot corners,
+    /// protected destinations and manual damping rules.
+    #[default]
+    Off,
+    /// Every edge to another device resists like the auto-hidden Dock edge.
+    Medium,
+    /// Three times Medium's distance for a slow push. Speed does not help: motion counts only up
+    /// to the speed where Medium stops being decided by distance, so a flick cannot cross.
+    High,
+}
+
+impl CrossingResistance {
+    /// Slow-push distance as a multiple of the platform damping profile's; 0 adds no resistance.
+    pub fn distance(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Medium => 1.0,
+            Self::High => 3.0,
+        }
+    }
+
+    fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
 /// 传送门与墙的规则参数。单位 plane。
 ///
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -269,6 +303,9 @@ pub struct LayoutSettings {
     pub portal_snap: f64,
     /// `false` 时关闭墙：有传送门的边上，所有墙都分给最近的传送门（落点贴到目标屏的角落）。
     pub walls: bool,
+    /// Push needed to leave any device's screens for another device.
+    #[serde(skip_serializing_if = "CrossingResistance::is_off")]
+    pub crossing_resistance: CrossingResistance,
 }
 
 impl Default for LayoutSettings {
@@ -280,6 +317,7 @@ impl Default for LayoutSettings {
             minimum_portal: 10.0 / 686.0,
             portal_snap: 8.0 / 686.0,
             walls: true,
+            crossing_resistance: CrossingResistance::Off,
         }
     }
 }
@@ -354,6 +392,7 @@ impl OwnerLayoutPreferences {
             enabled: device_shared && screen_enabled,
             gain: self.device_gain * preference.gain,
             remote_gain: preference.remote_gain,
+            corner_block: 0,
             speed_mode: self.speed_mode,
         }
     }
@@ -362,6 +401,8 @@ impl OwnerLayoutPreferences {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectiveScreen {
     pub remote_gain: f64,
+    /// Corner block of the owning device, 0–100 % of half of each edge.
+    pub corner_block: u8,
     pub placement: ScreenPlacement,
     pub enabled: bool,
     pub gain: f64,
@@ -439,9 +480,53 @@ pub struct Layout {
     pub screens: Vec<ScreenPlacement>,
     #[serde(default)]
     pub settings: LayoutSettings,
+    /// Sorted by device, without zero entries. Edit with [`Layout::set_corner_block`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corner_blocks: Vec<CornerBlock>,
+}
+
+/// How much of every edge of one device's screens keeps the pointer from
+/// leaving for another device: `percent` of half the edge from each corner.
+/// 100 blocks whole edges. Entering, and moving between the device's own
+/// screens, are unaffected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CornerBlock {
+    pub device: DeviceId,
+    pub percent: u8,
+}
+
+pub const MAX_CORNER_BLOCK: u8 = 100;
+
+/// The middle of an edge `lo..hi` that still lets the pointer leave; `None`
+/// when the whole edge is blocked. Both ends of the open part are passable.
+pub fn open_edge(lo: f64, hi: f64, percent: u8) -> Option<(f64, f64)> {
+    if percent >= MAX_CORNER_BLOCK {
+        return None;
+    }
+    let cut = (hi - lo) / 2.0 * f64::from(percent) / f64::from(MAX_CORNER_BLOCK);
+    Some((lo + cut, hi - cut))
 }
 
 impl Layout {
+    /// Corner block of one device in percent; 0 when it has none.
+    pub fn corner_block(&self, device: DeviceId) -> u8 {
+        self.corner_blocks
+            .iter()
+            .find(|b| b.device == device)
+            .map_or(0, |b| b.percent)
+    }
+
+    pub fn set_corner_block(&mut self, device: DeviceId, percent: u8) {
+        self.corner_blocks.retain(|b| b.device != device);
+        if percent > 0 {
+            self.corner_blocks.push(CornerBlock {
+                device,
+                percent: percent.min(MAX_CORNER_BLOCK),
+            });
+            self.corner_blocks.sort_by_key(|b| b.device);
+        }
+    }
+
     /// Apply each device's preferences without changing retained shared geometry.
     pub fn effective(&self, owners: &BTreeMap<DeviceId, OwnerLayoutPreferences>) -> EffectiveLayout {
         let mut source_origins = std::collections::HashMap::new();
@@ -450,10 +535,11 @@ impl Layout {
         let defaults = OwnerLayoutPreferences::default();
         for placement in &self.screens {
             let owner = owners.get(&placement.id.device).unwrap_or(&defaults);
-            let s = owner.screen(placement);
+            let mut s = owner.screen(placement);
             if !s.is_valid() {
                 continue;
             }
+            s.corner_block = self.corner_block(s.id.device);
             if s.primary || !source_origins.contains_key(&s.id.device) {
                 source_origins.insert(s.id.device, s.rect.center());
             }

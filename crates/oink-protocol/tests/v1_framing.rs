@@ -373,3 +373,26 @@ fn owner_payload_failure_preserves_operation_scope_and_error_loop_guard() {
     assert!(failure.reply && failure.cleanup && failure.suppress_reopen);
     assert!(!ctx.payload_violation(1, ErrorCode::MalformedFrame).reply);
 }
+
+#[test]
+fn diagnostic_chunks_match_two_buffer_framing_at_both_payload_extremes() {
+    for size in [0, v1::limits::LOW_CHUNK] {
+        let mut fields = support::sample_named("DiagnosticsChunk");
+        fields.insert(1, V::Bytes(vec![0xab; size]));
+        fields.insert(900, support::synthetic_unknown());
+        let message = Message::DiagnosticsChunk(DiagnosticsChunk::from_raw(fields).unwrap());
+        let payload = v1::cbor::encode_map(message.raw(), v1::limits::LOW_FRAME).unwrap();
+        let mut expected = FrameHeader {
+            type_id: message.type_id(),
+            payload_length: payload.len() as u32,
+        }
+        .bytes()
+        .to_vec();
+        expected.extend(payload);
+        assert_eq!(encode(&message, expected.len()).unwrap(), expected);
+        assert_eq!(
+            encode(&message, expected.len() - 1).unwrap_err().code,
+            ErrorCode::LimitExceeded
+        );
+    }
+}

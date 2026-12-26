@@ -87,7 +87,9 @@ impl CaptureDetector {
         if let Some(w) = s.windows {
             self.active = self.windows.update(s, w);
             self.log_transition(
-                if !s.hidden || s.application_hidden == Some(false) {
+                if self.active && w.edge_arrow(&s) {
+                    "windows_screen_edge"
+                } else if !s.hidden || s.application_hidden == Some(false) {
                     "cursor_visible_or_suppressed"
                 } else if !(s.confined || w.fullscreen) {
                     "windows_not_fullscreen_or_confined"

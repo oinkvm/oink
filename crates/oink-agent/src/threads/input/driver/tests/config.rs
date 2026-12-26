@@ -86,6 +86,8 @@ async fn start() -> Vec<Running> {
         let backend = Arc::new(oink_test_support::input::FakeInput::new());
         let inject = super::super::super::super::inject::start_with_backend(backend, Box::new(|_| {})).unwrap();
         let snapshots = InputSnapshots {
+            #[cfg(target_os = "macos")]
+            priority: Default::default(),
             mode_switch_in_callback: true,
             capture_reports_key_repeat: false,
             local_input_transform: oink_foundation::input_transform::InputTransform::initial(std::env::consts::OS),

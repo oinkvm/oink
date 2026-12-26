@@ -119,7 +119,7 @@ describe('offline device row', () => {
     render(<OinkProvider defaultMotion="reduced"><SideContextMenu
       devices={[{...device, group:'offline', lastSeen:now - 3_600_000}]} requests={[]} nearby={[]}
       onShare={noop} onGameMode={noop} onPause={noop} onLeave={noop} onEditAddress={noop}
-      onShowWindow={noop} onAbout={noop} onQuit={noop} onSpeaker={noop} onHideScreen={noop} onScreensHidden={hide}
+      onSpeaker={noop} onHideScreen={noop} onScreensHidden={hide}
       onAccept={noop} onReject={noop} onPair={noop} onBlock={noop}
     ><button data-ctx="device:remote">Open device menu</button></SideContextMenu></OinkProvider>);
     fireEvent.contextMenu(screen.getByRole('button', {name:'Open device menu'}));
@@ -185,10 +185,12 @@ describe('Accessibility permission indicator',()=>{
   const tips = {
     en:['Accessibility permission missing, grant access','Accessibility permission missing'],
     'zh-Hans':['缺少辅助功能权限，前往授权','缺少辅助功能权限'],
+    'zh-Hant':['缺少輔助使用權限，前往授權','缺少輔助使用權限'],
     ja:['アクセシビリティの権限がありません。アクセスを許可してください','アクセシビリティ権限がありません'],
     ko:['손쉬운 사용 권한이 없습니다. 접근을 허용하세요','손쉬운 사용 권한 없음'],
+    'pt-BR':['Falta a permissão de Acessibilidade, permitir','Falta a permissão de Acessibilidade'],
   };
-  it.each(['en','zh-Hans','ja','ko'] as const)('replaces hidden screens immediately after the name and offers only the local grant in %s',language=>{
+  it.each(['en','zh-Hans','zh-Hant','ja','ko','pt-BR'] as const)('replaces hidden screens immediately after the name and offers only the local grant in %s',language=>{
     setLanguage(language);
     const grant=vi.fn(), select=vi.fn();
     const row=(local:boolean,missing=true)=><OinkProvider><DeviceItem d={{...device,os:'mac',group:local?'self':'online',accessibilityMissing:missing}}
@@ -316,11 +318,11 @@ describe('immediate audio status actions', () => {
       expect(action.mock.calls.at(-1)).toEqual([second]);
     } finally { vi.useRealTimers(); }
   });
-  it.each(['en','zh-Hans','ja','ko'] as const)('tooltips describe both actions in %s',async language=>{
+  it.each(['en','zh-Hans','zh-Hant','ja','ko','pt-BR'] as const)('tooltips describe both actions in %s',async language=>{
     setLanguage(language);
     const {container}=render(<OinkProvider><DeviceItem d={{...device,speaker:{mode:'exit',volume:50,muted:false}}} now={0} selected collapsed={false} onSelect={()=>{}} onToggle={()=>{}} onSpeaker={()=>{}}/></OinkProvider>);
     const icon=container.querySelectorAll<HTMLButtonElement>('.dev-ico')[2];
-    const words={en:'Double-click', 'zh-Hans':'双击', ja:'ダブルクリック', ko:'두 번 클릭'};
+    const words={en:'Double-click', 'zh-Hans':'双击', 'zh-Hant':'按兩下', ja:'ダブルクリック', ko:'두 번 클릭', 'pt-BR':'Clique duplo'};
     expect(icon.getAttribute('aria-label')).toContain(words[language]);
     fireEvent.pointerEnter(icon,{pointerType:'mouse'});
     await waitFor(()=>expect(screen.getByRole('tooltip').textContent).toContain(words[language]));

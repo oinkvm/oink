@@ -81,6 +81,7 @@ pub fn take_capture(sample: &mut Sample) {
 pub struct InjectionTiming {
     start: Instant,
     next: AtomicUsize,
+    retired: AtomicUsize,
     slots: Box<[AtomicU64]>,
     wait_max: AtomicU64,
     native_max: [AtomicU64; CALL_CLASSES],
@@ -95,6 +96,7 @@ pub struct Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         self.owner.slots[self.slot].store(0, Ordering::Release);
+        self.owner.retired.fetch_add(1, Ordering::Release);
     }
 }
 impl InjectionTiming {
@@ -102,6 +104,7 @@ impl InjectionTiming {
         Arc::new(Self {
             start: Instant::now(),
             next: AtomicUsize::new(0),
+            retired: AtomicUsize::new(0),
             slots: (0..=queue_capacity).map(|_| AtomicU64::new(0)).collect(),
             wait_max: AtomicU64::new(0),
             native_max: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -132,6 +135,12 @@ impl InjectionTiming {
     }
 
     pub fn oldest_pending(&self) -> Option<Instant> {
+        // Read completions first, then reservations. The guard outlives dequeue
+        // and covers the native call, even when the queue itself is empty.
+        let retired = self.retired.load(Ordering::Acquire);
+        if self.next.load(Ordering::Relaxed) == retired {
+            return None;
+        }
         self.slots
             .iter()
             .map(|slot| slot.load(Ordering::Acquire))
@@ -192,6 +201,33 @@ impl InjectionTiming {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+    #[test]
+    fn oldest_pending_matches_slot_scan_while_newer_slots_are_reused() {
+        let timing = InjectionTiming::new(2);
+        let check = || {
+            let expected = timing
+                .slots
+                .iter()
+                .map(|s| s.load(Ordering::Acquire))
+                .filter(|stamp| *stamp != 0)
+                .min()
+                .map(|stamp| timing.start + std::time::Duration::from_micros(stamp - 1));
+            assert_eq!(timing.oldest_pending(), expected);
+        };
+        check();
+        let at = Instant::now();
+        let flight = timing.pending(at);
+        timing.native_begin(CallClass::Key, at);
+        for n in 1..=8 {
+            let next = timing.pending(at + std::time::Duration::from_micros(n));
+            check();
+            drop(next);
+            check();
+        }
+        timing.native_end(CallClass::Key, 9);
+        drop(flight);
+        check();
+    }
     #[test]
     fn maxima_reset_but_blocked_pending_and_native_age_remain_visible() {
         let timing = InjectionTiming::new(2);

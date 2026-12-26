@@ -61,6 +61,8 @@ thread_local! {
 /// The process entry point owns this boundary. Caught panics never write a
 /// report candidate; an escaping panic is committed immediately before abort.
 pub fn fatal_boundary<T>(run: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    crate::windows::name_main_thread();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         Ok(value) => value,
         Err(_) => {
@@ -225,7 +227,33 @@ fn encode(
     out[74..76].copy_from_slice(&build.app_version.minor.to_le_bytes());
     out[76..78].copy_from_slice(&build.app_version.patch.to_le_bytes());
     out[78..82].copy_from_slice(&build.app_version.build.to_le_bytes());
+    // Only Rust capsules use these version tags. The separate 128-byte File
+    // Provider record has tag 3 and uses 84..120 for its exception name.
     (out[82], out[83]) = match build.os_version_class {
+        OsVersionClass::WindowsBuild {
+            major,
+            minor,
+            build,
+            ubr,
+        } => {
+            out[84..88].copy_from_slice(&major.to_le_bytes());
+            out[88..92].copy_from_slice(&minor.to_le_bytes());
+            out[92..96].copy_from_slice(&build.to_le_bytes());
+            out[96..100].copy_from_slice(&ubr.to_le_bytes());
+            (4, 0)
+        }
+        OsVersionClass::MacOSBuild {
+            major,
+            minor,
+            patch,
+            build,
+        } => {
+            out[84] = minor;
+            out[85] = u8::from(patch.is_some());
+            out[86] = patch.unwrap_or_default();
+            out[87..99].copy_from_slice(build.padded_bytes());
+            (5, major)
+        }
         OsVersionClass::Windows10 => (1, 0),
         OsVersionClass::Windows11 => (2, 0),
         OsVersionClass::MacOSMajor(m) => (3, m),
@@ -283,11 +311,28 @@ pub fn recover_with_capability(
     if version != manifest.version {
         return None;
     }
+    let u32_at = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
     let os = match bytes[82] {
         0 => OsVersionClass::Unknown,
         1 => OsVersionClass::Windows10,
         2 => OsVersionClass::Windows11,
         3 => OsVersionClass::MacOSMajor(bytes[83]),
+        4 if len == SIZE as u64 => OsVersionClass::WindowsBuild {
+            major: u32_at(84),
+            minor: u32_at(88),
+            build: u32_at(92),
+            ubr: u32_at(96),
+        },
+        5 if len == SIZE as u64 => OsVersionClass::MacOSBuild {
+            major: bytes[83],
+            minor: bytes[84],
+            patch: match bytes[85] {
+                0 => None,
+                1 => Some(bytes[86]),
+                _ => return None,
+            },
+            build: MacBuildId::parse(std::str::from_utf8(&bytes[87..99]).ok()?.trim_end_matches('\0'))?,
+        },
         _ => return None,
     };
     let at = u64_at(32);
@@ -322,8 +367,24 @@ pub fn recover_with_capability(
             ExceptionClass::Unknown
         },
     );
-    let u32_at = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
     crash.exception_code = (u32_at(20) != 0).then_some(u32_at(20));
+    #[cfg(windows)]
+    if kind == CrashKind::NativeException
+        && let Some(code) = crash.exception_code
+    {
+        crash.exception_class = crate::dump::exception_class(code);
+    }
+    // SIGABRT in the extension's capsule, which also holds an uncaught exception's name.
+    if component == Component::FileProvider && crash.exception_code == Some(6) {
+        crash.exception_class = ExceptionClass::Abort;
+        let name = bytes[84..120].split(|b| *b == 0).next().unwrap_or_default();
+        if !name.is_empty() {
+            crash.objc_exception = Some(ObjcException {
+                name: ExceptionName::identify(&String::from_utf8_lossy(name)),
+                frames: [[None; 32]; 2],
+            });
+        }
+    }
     crash.line = (u32_at(24) != 0).then_some(u32_at(24));
     crash.column = (u32_at(28) != 0).then_some(u32_at(28));
     let source = &bytes[SOURCE..SOURCE + usize::from(bytes[SOURCE - 1]).min(SourcePath::CAPACITY)];
@@ -353,6 +414,49 @@ mod tests {
             ..PanicAt::NONE
         }
     }
+    #[test]
+    fn capsule_preserves_the_failing_system_version_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capsule");
+        let consent = ReportConsent {
+            choice: Choice::Granted,
+            policy_version: POLICY_VERSION,
+            generation: 1,
+        };
+        for os_version_class in [
+            OsVersionClass::WindowsBuild {
+                major: 10,
+                minor: 0,
+                build: 26100,
+                ubr: 2605,
+            },
+            OsVersionClass::macos("27.2.1", Some("26C5001b")),
+            OsVersionClass::macos("15.0", Some("24A335")),
+            OsVersionClass::Windows10,
+        ] {
+            let build = BuildContext {
+                app_version: manifest().version,
+                os_version_class,
+            };
+            let capture = Capture::default();
+            capture.arm(&path, 1, Component::Agent, build).unwrap();
+            capture.record(CrashKind::RustPanic, 0, &located(10, 2));
+            drop(capture);
+            let (crash, _) = recover(&path, consent, &manifest(), OsVersionClass::MacOSMajor(99), now()).unwrap();
+            assert_eq!(crash.build, build);
+            assert!(
+                recover(
+                    &path,
+                    ReportConsent::default(),
+                    &manifest(),
+                    OsVersionClass::Unknown,
+                    now()
+                )
+                .is_none()
+            );
+        }
+    }
+
     #[test]
     fn bounded_capsule_off_stale_corrupt_and_repeated_faults() {
         let dir = tempfile::tempdir().unwrap();

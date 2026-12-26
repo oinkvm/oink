@@ -20,16 +20,10 @@ pub trait CaptureLoop: Send {
     /// Called on the capture thread before startup is reported complete.
     fn set_wake(&mut self, wake: Wake);
     fn event(&mut self, event: &CapturedEvent) -> Disposition;
+    /// Windows direct touch stays native. Only primary contact starts can claim focus.
+    fn local_touch(&mut self, _at: oink_foundation::Point, _down: bool) {}
     /// Observe external local keys solely for the Disabled release chord.
     fn injected_disable_release(&mut self, _code: crate::KeyCode, _pressed: bool) {}
-    /// Retire an observed local replacement UP only when its source press is
-    /// still exclusively Local. The native owner attests a physical first DOWN
-    /// passed locally and an UP not rejected by the downstream chain.
-    /// Bookkeeping only: queue native outputs for the next poll, never dispatch
-    /// native work here (the caller must finish retiring the same native press).
-    fn release_local_key(&mut self, _event: &CapturedEvent) -> bool {
-        false
-    }
     /// Local source gate; receiving remote input remains independent.
     fn capture_available(&mut self, _available: bool) {}
     /// Capture was intentionally withdrawn (permission/safety/pause), not a
@@ -93,6 +87,8 @@ pub trait CaptureLoop: Send {
 
 thread_local! { static OWNER: RefCell<Option<Box<dyn CaptureLoop>>> = const { RefCell::new(None) }; }
 pub(crate) fn install(owner: Box<dyn CaptureLoop>, wake: Wake) {
+    #[cfg(windows)]
+    INJECTED_KEYS.with_borrow_mut(std::collections::HashSet::clear);
     let mut owner = owner;
     owner.set_wake(wake);
     OWNER.with(|slot| *slot.borrow_mut() = Some(owner));
@@ -113,6 +109,8 @@ pub(crate) fn capture_detached() {
     });
 }
 pub(crate) fn clear() {
+    #[cfg(windows)]
+    INJECTED_KEYS.with_borrow_mut(std::collections::HashSet::clear);
     OWNER.with(|slot| slot.borrow_mut().take());
 }
 pub(crate) fn event(event: &CapturedEvent) -> Disposition {
@@ -172,6 +170,17 @@ pub(crate) fn callback_available() -> bool {
     // A nested native message may arrive while event()/poll() owns the router.
     // It must defer its release instead of borrowing that owner a second time.
     OWNER.with(|slot| slot.try_borrow_mut().is_ok())
+}
+
+#[cfg(windows)]
+pub(crate) fn local_touch(at: oink_foundation::Point, down: bool) {
+    OWNER.with(|slot| {
+        if let Ok(mut owner) = slot.try_borrow_mut()
+            && let Some(owner) = owner.as_mut()
+        {
+            owner.local_touch(at, down);
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -264,6 +273,30 @@ pub(crate) fn idle_refresh_allowed() -> bool {
     OWNER.with(|slot| slot.borrow().as_ref().is_some_and(|owner| owner.idle_refresh_allowed()))
 }
 
+// A keyboard callback can arrive while event()/poll() holds OWNER. Mirror
+// the first/last routed injection references on this same thread so deciding
+// whether to pass an UP never needs to reborrow the router.
+#[cfg(windows)]
+thread_local! {
+    static INJECTED_KEYS: RefCell<std::collections::HashSet<crate::KeyCode>> = RefCell::default();
+}
+
+#[cfg(windows)]
+pub fn observe_injected_key(code: crate::KeyCode, held: bool) {
+    INJECTED_KEYS.with_borrow_mut(|keys| {
+        if held {
+            keys.insert(code);
+        } else {
+            keys.remove(&code);
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn injected_key_held(code: crate::KeyCode) -> bool {
+    INJECTED_KEYS.with_borrow(|keys| keys.contains(&code))
+}
+
 #[cfg(windows)]
 pub(crate) fn pointer_holder() -> bool {
     // A borrowed owner is unknown, never authority to reset native visibility.
@@ -271,16 +304,6 @@ pub(crate) fn pointer_holder() -> bool {
     OWNER.with(|slot| {
         slot.try_borrow()
             .is_ok_and(|slot| slot.as_ref().is_none_or(|owner| owner.pointer_holder()))
-    })
-}
-
-#[cfg(windows)]
-pub(crate) fn release_local_key(event: &CapturedEvent) -> bool {
-    OWNER.with(|slot| {
-        slot.try_borrow_mut()
-            .ok()
-            .and_then(|mut slot| slot.as_mut().map(|owner| owner.release_local_key(event)))
-            .unwrap_or(false)
     })
 }
 

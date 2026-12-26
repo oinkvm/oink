@@ -46,6 +46,7 @@ export interface Prefs {
     keyCustomTouched: Record<Platform, boolean>;
     capsSplit: boolean;
     allowFnMapping: boolean;
+    lowLatencyNetwork: boolean;
     pollLimit: '125' | '250' | '500' | 'none';
     scrollInvert: boolean;
     forwardWheelByLines: boolean;
@@ -58,7 +59,8 @@ export interface Prefs {
     takeForegroundOnLeave: boolean;
     quickerCompat: boolean;
     syncUnlock: boolean;
-    pointerTrail: boolean;
+    syncLock: boolean;
+    pointerTrail: 'never' | 'circle' | 'always';
     clipReceive: boolean;
     clipSend: boolean;
     clipDedupe: boolean;
@@ -86,6 +88,7 @@ export const DEFAULT_PREFS: Prefs = {
     keyCustomTouched: { mac: false, win: false },
     capsSplit: false,
     allowFnMapping: false,
+    lowLatencyNetwork: true,
     pollLimit: '125',
     scrollInvert: false,
     forwardWheelByLines: true,
@@ -98,7 +101,8 @@ export const DEFAULT_PREFS: Prefs = {
     takeForegroundOnLeave: false,
     quickerCompat: false,
     syncUnlock: false,
-    pointerTrail: true,
+    syncLock: false,
+    pointerTrail: 'circle',
     clipReceive: true,
     clipSend: true,
     clipDedupe: true,
@@ -128,5 +132,5 @@ export type PrefsApi = {
     saveLocal: (patch: Partial<import('./model').LocalPreferences>) => Promise<void>;
     setPrefs: (update: (current: Prefs) => Prefs) => void;
     prefs: Prefs;
-    set: <K extends keyof Prefs>(key: K, value: Prefs[K]) => void;
+    set: <K extends keyof Prefs>(key: K, value: Prefs[K]) => void | Promise<void>;
 };

@@ -14,6 +14,7 @@ mod security;
 mod server;
 mod service_peer;
 pub mod session;
+pub mod startup_gate;
 pub mod update;
 mod wake;
 use std::{io, ptr};

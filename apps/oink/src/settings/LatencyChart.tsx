@@ -1,4 +1,4 @@
-import { formatList, tr, useLanguage } from '../i18n';
+import { formatFixed, formatList, tr, useLanguage } from '../i18n';
 import { memo, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Button, Segmented, Tooltip } from 'oink-ui';
 import type { PeerQuality, AudioSourceQuality } from '../api/types';
@@ -111,7 +111,7 @@ export const DiagnosticsChart = memo(function DiagnosticsChart({ active, audio =
     const empty = series.length === 0 ? (audio ? tr('尚未接收音频') : tr('没有在线设备')) : tr('没有显示的设备');
     // Display values saturate at 999.99 without an overflow prefix; the
     // backend keeps original samples and statistics.
-    const decimal = (value: number) => Math.min(value, 999.99).toFixed(2);
+    const decimal = (value: number) => formatFixed(Math.min(value, 999.99), 2);
     const format = (value: number | null) => value == null ? '—' : `${decimal(value)} ms`;
     const box = useRef<HTMLDivElement>(null);
     const [w, setW] = useState(480);
@@ -248,10 +248,10 @@ export const DiagnosticsChart = memo(function DiagnosticsChart({ active, audio =
             </span></td>
             {'bitrate_kbps' in s.statistics ? <>
               <td>{format(s.statistics.buffer_avg_ms)}</td>
-              <td>{s.statistics.bitrate_kbps.toFixed(2)} kbps</td><td>{(s.statistics.output_interruptions ?? 0) > 0
+              <td>{formatFixed(s.statistics.bitrate_kbps, 2)} kbps</td><td>{(s.statistics.output_interruptions ?? 0) > 0
                 ? <Tooltip interactive={false} content={tr('其中 {0} 次发生在本机输出，影响了此来源，不代表发送端故障。', s.statistics.output_interruptions)}><span>{s.statistics.interruptions}</span></Tooltip>
                 : s.statistics.interruptions}</td>
-              <td>{s.statistics.concealed_ms.toFixed(2)} ms</td><td>{s.statistics.late_packets}</td>
+              <td>{formatFixed(s.statistics.concealed_ms, 2)} ms</td><td>{s.statistics.late_packets}</td>
               <td>{s.statistics.discontinuities ?? 0}</td>
             </> : <>
               {[s.statistics.current_ms,s.statistics.p50_ms,s.statistics.p90_ms,s.statistics.p99_ms].map((value,index) => <td key={index}>{format(value)}</td>)}
@@ -259,7 +259,7 @@ export const DiagnosticsChart = memo(function DiagnosticsChart({ active, audio =
             </>}
 
           </tr>)}{output && <tr>
-            <td><Tooltip interactive={false} content={tr('本机输出缺音 {0} 毫秒；回调超时 {1} 次，最长处理 {2} 毫秒，最小余量 {3} 毫秒。超时本身不代表缺音；来源丢包补偿仍计入来源。', output.missing_ms.toFixed(2), output.callback_over_budget ?? '—', output.callback_max_work_us == null ? '—' : (output.callback_max_work_us / 1000).toFixed(2), output.callback_min_margin_us == null ? '—' : (output.callback_min_margin_us / 1000).toFixed(2)) + ' ' + tr('原生时钟覆盖 {0}/{1} 次回调，确认缺口 {2} 帧。', output.native_timing_callbacks ?? 0, output.callbacks ?? 0, (output.native_timing_callbacks ?? 0) > 0 ? output.native_gap_frames ?? 0 : '—')}><span>{tr('本机处理')}</span></Tooltip></td>
+            <td><Tooltip interactive={false} content={tr('本机输出缺音 {0} 毫秒；回调超时 {1} 次，最长处理 {2} 毫秒，最小余量 {3} 毫秒。超时本身不代表缺音；来源丢包补偿仍计入来源。', formatFixed(output.missing_ms, 2), output.callback_over_budget ?? '—', output.callback_max_work_us == null ? '—' : formatFixed(output.callback_max_work_us / 1000, 2), output.callback_min_margin_us == null ? '—' : formatFixed(output.callback_min_margin_us / 1000, 2)) + ' ' + tr('原生时钟覆盖 {0}/{1} 次回调，确认缺口 {2} 帧。', output.native_timing_callbacks ?? 0, output.callbacks ?? 0, (output.native_timing_callbacks ?? 0) > 0 ? output.native_gap_frames ?? 0 : '—')}><span>{tr('本机处理')}</span></Tooltip></td>
             <td>—</td><td>—</td><td>{output.interruptions}</td><td>—</td><td>—</td><td>{output.discontinuities ?? 0}</td>
           </tr>}</tbody>
         </table>

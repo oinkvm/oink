@@ -8,7 +8,7 @@
 //!   1.0 = WHEEL_DELTA（120）；`Pixel` 按 [`PIXELS_PER_LINE_DIP`] 先换成行，再按本机「每格行数」换成格；不足 1 个单位的小数部分累积到下次（高精度滚轮，`mouseData` 可小于 120）。
 //!   符号：`dy > 0`（视图向上）→ 正的 WHEEL；`dx > 0`（视图向左）→ 负的 HWHEEL。注入的滚轮不经过鼠标驱动，
 //!   不受 `FlipFlopWheel` 影响，也不受触摸板方向设置影响。
-//! - 按键：扫描码注入（`KEYEVENTF_SCANCODE`，E0 扩展键加 `KEYEVENTF_EXTENDEDKEY`）；Pause 与媒体键用虚拟键。
+//! - 按键：扫描码注入（`KEYEVENTF_SCANCODE`，E0 扩展键加 `KEYEVENTF_EXTENDEDKEY`）；Pause、Num Lock、小键盘数字与小数点、媒体键用虚拟键。
 //! - Quicker 兼容模式（[`crate::quicker_compat`]）：远端输入注入时，鼠标按键（含拖拽的定位按下 / 松开）与
 //!   改为 `dwExtraInfo = 0`（[`untag_for_quicker`]）；移动、滚轮与键盘仍带 [`INJECT_TAG`]。
 
@@ -529,6 +529,11 @@ mod tests {
         );
         let pause = ki(key(KeyCode::keyboard(0x48), true).unwrap());
         assert_eq!((pause.wVk, pause.dwFlags), (VIRTUAL_KEY(0x13), KEYBD_EVENT_FLAGS(0)));
+        let num_lock = ki(key(KeyCode::keyboard(0x53), true).unwrap());
+        assert_eq!(
+            (num_lock.wVk, num_lock.wScan, num_lock.dwFlags),
+            (VIRTUAL_KEY(0x90), 0x45, KEYEVENTF_EXTENDEDKEY)
+        );
         let mute = ki(key(KeyCode::new(KeyCode::PAGE_CONSUMER, 0xE2), true).unwrap());
         assert_eq!((mute.wVk, mute.dwFlags), (VIRTUAL_KEY(0xAD), KEYEVENTF_EXTENDEDKEY));
         // 菜单遮罩键：未分配的虚拟键 0xE8，不带扫描码。

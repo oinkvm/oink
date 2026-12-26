@@ -2,12 +2,15 @@
 //! Only the per-user agent may instantiate the store and HTTPS transport.
 pub mod capture;
 pub mod model;
+pub mod names;
+mod os;
 pub mod realtime;
 pub mod sampling;
 pub mod store;
 pub mod transport;
 pub mod wire;
 pub use model::*;
+pub use names::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

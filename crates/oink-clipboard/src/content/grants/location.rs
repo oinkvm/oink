@@ -4,6 +4,7 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(super) struct Location {
     path: PathBuf,
+    #[serde(default, skip_serializing_if = "empty_path")]
     original: PathBuf,
     pub fingerprint: local::Fingerprint,
     #[serde(default)]
@@ -11,11 +12,202 @@ pub(super) struct Location {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub followed: Vec<local::batch::Followed>,
     #[cfg(target_os = "macos")]
-    native: mac::Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<mac::Identity>,
     #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "empty_path")]
     volume: PathBuf,
 }
+fn empty_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+}
+
 impl Location {
+    #[cfg(target_os = "macos")]
+    fn native(&self) -> io::Result<&mac::Identity> {
+        self.native
+            .as_ref()
+            .ok_or_else(|| unavailable(Unavailable::InvalidData))
+    }
+
+    pub fn validate_root(&self) -> io::Result<()> {
+        if !self.path.is_absolute() || !self.original.is_absolute() {
+            return Err(unavailable(Unavailable::InvalidData));
+        }
+        #[cfg(target_os = "macos")]
+        self.native()?;
+        #[cfg(windows)]
+        if self.volume.as_os_str().is_empty() {
+            return Err(unavailable(Unavailable::InvalidData));
+        }
+        Ok(())
+    }
+
+    // Keep the physical name, not the possibly sanitized display name. The
+    // parent node supplies all preceding components, including after a move.
+    pub fn child(
+        path: &Path,
+        fingerprint: local::Fingerprint,
+        symlink: bool,
+        followed: Vec<local::batch::Followed>,
+    ) -> io::Result<Self> {
+        let name = path.file_name().ok_or_else(|| unavailable(Unavailable::InvalidData))?;
+        Ok(Self {
+            path: name.into(),
+            original: PathBuf::new(),
+            fingerprint,
+            symlink,
+            followed,
+            #[cfg(target_os = "macos")]
+            native: None,
+            #[cfg(windows)]
+            volume: PathBuf::new(),
+        })
+    }
+
+    pub fn compact(&mut self, parent_guards: usize) -> io::Result<()> {
+        if self.path.is_absolute() {
+            // 0.3.7 stored the resolved target for a followed link. Recover
+            // the source component from that exact edge, never from its target.
+            let path = self
+                .followed
+                .get(parent_guards)
+                .map_or(self.path.as_path(), |g| g.source());
+            self.path = path
+                .file_name()
+                .ok_or_else(|| unavailable(Unavailable::InvalidData))?
+                .into();
+            self.original.clear();
+            #[cfg(target_os = "macos")]
+            {
+                self.native = None;
+            }
+            #[cfg(windows)]
+            self.volume.clear();
+        }
+        self.component().map(|_| ())
+    }
+
+    fn component(&self) -> io::Result<&std::ffi::OsStr> {
+        self.path
+            .file_name()
+            .filter(|name| *name == self.path.as_os_str())
+            .ok_or_else(|| unavailable(Unavailable::Permission))
+    }
+
+    fn same_object(&self, current: &local::Fingerprint) -> bool {
+        current.identity == self.fingerprint.identity
+            && current.created == self.fingerprint.created
+            && current.directory == self.fingerprint.directory
+    }
+
+    fn locate_child(&self, id: u64) -> io::Result<PathBuf> {
+        #[cfg(target_os = "macos")]
+        return self.native()?.locate(id);
+        #[cfg(windows)]
+        return windows::resolve(&self.volume, id);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = id;
+            Err(unavailable(Unavailable::Unsupported))
+        }
+    }
+
+    pub fn resolve_descendant(&self, grant: &Grant, id: NodeId) -> io::Result<(PathBuf, local::Fingerprint)> {
+        let root = &grant.nodes[&grant.nodes[&id.0].root].location;
+        let mut chain = vec![self];
+        let mut parent = grant.nodes[&id.0].entry.parent;
+        while let Some(id) = parent {
+            let node = &grant.nodes[&id.0];
+            if node.entry.parent.is_some() {
+                chain.push(&node.location);
+            }
+            parent = node.entry.parent;
+        }
+        let mut path = root.resolve()?.canonicalize()?;
+        let mut fingerprint = local::inspect(&path)?;
+        if !fingerprint.directory || !root.matches(&path, &fingerprint)? {
+            return Err(unavailable(Unavailable::Permission));
+        }
+        let mut boundary = path.clone();
+        let mut guards = root.followed.len();
+        for child in chain.into_iter().rev() {
+            if !fingerprint.directory || child.symlink {
+                return Err(unavailable(Unavailable::Permission));
+            }
+            let candidate = path.join(child.component()?);
+            if child.followed.len() == guards + 1 {
+                // Only the explicit link captured at this exact parent edge
+                // can introduce a new scope (the existing batch-link rule).
+                let guard = &child.followed[guards];
+                guard.verify_from(&candidate)?;
+                boundary = guard.target().to_path_buf();
+                path = boundary.clone();
+                guards += 1;
+                fingerprint = local::inspect(&path)?;
+                if !child.same_object(&fingerprint) {
+                    return Err(unavailable(Unavailable::Superseded));
+                }
+                continue;
+            }
+            if child.followed.len() != guards {
+                return Err(unavailable(Unavailable::Permission));
+            }
+            if let Ok(current) = local::inspect(&candidate)
+                && child.same_object(&current)
+            {
+                path = candidate;
+                fingerprint = current;
+                continue;
+            }
+            if guards != 0 || child.fingerprint.identity[0] != root.fingerprint.identity[0] {
+                return Err(unavailable(Unavailable::Superseded));
+            }
+            // An ID lookup is a hint, never authority. In particular a file
+            // moved outside the root must not enable a same-name replacement.
+            match root.locate_child(child.fingerprint.identity[1]) {
+                Ok(found) => {
+                    check_below(&boundary, &found)?;
+                    fingerprint = local::inspect(&found)?;
+                    if !child.same_object(&fingerprint) {
+                        return Err(unavailable(Unavailable::Superseded));
+                    }
+                    path = found;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // As for roots, only a definitively gone ID allows an
+                    // editor's atomic replacement at the original location.
+                    fingerprint = local::inspect(&candidate)?;
+                    if fingerprint.directory != child.fingerprint.directory
+                        || fingerprint.identity[0] != child.fingerprint.identity[0]
+                    {
+                        return Err(unavailable(Unavailable::Permission));
+                    }
+                    path = candidate;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if path != boundary {
+            check_below(&boundary, &path)?;
+        }
+        if local::inspect(&path)? != fingerprint {
+            return Err(unavailable(Unavailable::Superseded));
+        }
+        Ok((path, fingerprint))
+    }
+
+    /// Private snapshots never move or rebind, so no native locator is needed.
+    pub fn snapshot(path: &Path) -> io::Result<Self> {
+        let mut location = Self::child(
+            path,
+            local::inspect_leaf(path)?,
+            fs::symlink_metadata(path)?.file_type().is_symlink(),
+            Vec::new(),
+        )?;
+        location.path = path.to_owned();
+        Ok(location)
+    }
     pub fn immutable(&self) -> io::Result<PathBuf> {
         if self.inspect(&self.path)? != self.fingerprint {
             return Err(unavailable(Unavailable::Superseded));
@@ -53,7 +245,7 @@ impl Location {
             symlink,
             followed: Vec::new(),
             #[cfg(target_os = "macos")]
-            native,
+            native: Some(native),
             #[cfg(windows)]
             volume,
         };
@@ -78,7 +270,7 @@ impl Location {
             return Ok(false);
         }
         #[cfg(target_os = "macos")]
-        return Ok(mac::volume_uuid(path)? == self.native.volume_uuid);
+        return Ok(mac::volume_uuid(path)? == self.native()?.volume_uuid);
         #[cfg(windows)]
         return Ok(current.identity[0] == self.fingerprint.identity[0] && windows::volume(path)? == self.volume);
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -126,7 +318,7 @@ impl Location {
                     return Err(unavailable(Unavailable::Unsupported));
                 }
                 #[cfg(target_os = "macos")]
-                if mac::volume_uuid(&self.original)? != self.native.volume_uuid {
+                if mac::volume_uuid(&self.original)? != self.native()?.volume_uuid {
                     return Err(unavailable(Unavailable::Permission));
                 }
                 #[cfg(windows)]
@@ -140,7 +332,7 @@ impl Location {
     }
     fn resolve_identity(&self) -> io::Result<PathBuf> {
         #[cfg(target_os = "macos")]
-        let path = self.native.resolve(self)?;
+        let path = self.native()?.resolve(self)?;
         #[cfg(windows)]
         let path = windows::resolve(&self.volume, self.fingerprint.identity[1])?;
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -152,14 +344,39 @@ impl Location {
         path.canonicalize()
     }
     pub fn refresh(&self, path: &Path) -> io::Result<Self> {
+        if self.path.is_relative() {
+            let mut location = self.clone();
+            location.fingerprint = local::inspect(path)?;
+            return Ok(location);
+        }
         let mut location = Self::capture(path)?;
         location.original = self.original.clone();
         location.followed = self.followed.clone();
         Ok(location)
     }
     pub fn current(&self, path: &Path, fingerprint: &local::Fingerprint) -> bool {
-        self.path == path && self.fingerprint == *fingerprint
+        (self.path.is_relative() || self.path == path) && self.fingerprint == *fingerprint
     }
+}
+
+fn check_below(root: &Path, path: &Path) -> io::Result<()> {
+    let denied = || unavailable(Unavailable::Permission);
+    let rest = path.strip_prefix(root).map_err(|_| denied())?;
+    if rest.as_os_str().is_empty() {
+        return Err(denied());
+    }
+    let mut cursor = root.to_path_buf();
+    for part in rest.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(denied());
+        };
+        cursor.push(name);
+        local::inspect(&cursor)?;
+    }
+    if !path.canonicalize()?.starts_with(root) {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -256,6 +473,9 @@ mod mac {
             // saved volume bookmark, verify its stable UUID, then ask the kernel
             // for the original inode. No directory/disk scan or private option.
             // Neither a path fallback nor this lookup bypasses identity/scope.
+            self.locate(location.fingerprint.identity[1])
+        }
+        pub(super) fn locate(&self, id: u64) -> io::Result<PathBuf> {
             let mount = resolve_bookmark(&self.volume_bookmark)?;
             if volume_uuid(&mount)? != self.volume_uuid {
                 return Err(unavailable(Unavailable::ReadFailed));
@@ -271,14 +491,7 @@ mod mac {
             }
             let mut buffer = vec![0; libc::PATH_MAX as usize];
             // SAFETY: valid bounded output and the mounted volume's current fsid.
-            let length = unsafe {
-                fsgetpath(
-                    buffer.as_mut_ptr(),
-                    buffer.len(),
-                    &mut filesystem.f_fsid,
-                    location.fingerprint.identity[1],
-                )
-            };
+            let length = unsafe { fsgetpath(buffer.as_mut_ptr(), buffer.len(), &mut filesystem.f_fsid, id) };
             if length < 0 {
                 return Err(io::Error::last_os_error());
             }

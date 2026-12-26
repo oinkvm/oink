@@ -162,6 +162,11 @@ mod platform {
         {
             let mut old = state.load(Ordering::Acquire);
             loop {
+                // Both automatic and user resume can describe one wake. Count
+                // transitions, so a snapshot can also detect a coalesced cycle.
+                if (old & 1 != 0) == sleeping {
+                    return 0;
+                }
                 let next = ((old & !1).wrapping_add(2)) | u64::from(sleeping);
                 match state.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => {

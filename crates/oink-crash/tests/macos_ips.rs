@@ -97,12 +97,21 @@ int main(void) { sleep(1); outer(); return 0; }
         );
         std::thread::sleep(Duration::from_millis(200));
     };
-    assert!(crash.frames().count() > 1, "{:?}", crash);
+    let (shipped, system): (Vec<_>, Vec<_>) = crash.frames().partition(|f| matches!(f, Frame::Native { .. }));
+    assert!(shipped.len() > 1, "{:?}", crash);
     assert!(
-        crash
-            .frames()
+        shipped
+            .iter()
             .all(|f| matches!(f, Frame::Native {debug_id,debug_age:0,..} if *debug_id == id))
     );
+    // raise() runs in a system library below our frames.
+    assert!(
+        system
+            .iter()
+            .any(|f| matches!(f, Frame::System { module, offset } if !module.is_other() && *offset > 0)),
+        "{crash:?}"
+    );
+    assert_eq!(crash.thread.as_ref().map(ThreadName::as_str), Some("main"));
     println!(
         "shipped_frames={}; safe_crash={}",
         crash.frames().count(),

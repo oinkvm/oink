@@ -850,11 +850,17 @@ impl Router {
         }
         for (_, gesture) in self.gesture_active.drain() {
             let cancel = match gesture {
-                Gesture::DockSwipe { axis, progress, .. } => Gesture::DockSwipe {
+                Gesture::DockSwipe {
+                    axis,
+                    progress,
+                    inverted,
+                    ..
+                } => Gesture::DockSwipe {
                     axis,
                     progress,
                     velocity: 0.,
                     phase: GesturePhase::Cancelled,
+                    inverted,
                 },
                 Gesture::Magnify { .. } => Gesture::Magnify {
                     phase: GesturePhase::Cancelled,
@@ -930,6 +936,7 @@ mod tests {
         let peer = DeviceId([2; 32]);
         let mut r = router();
         r.test_connect(peer, 0);
+        r.fresh_join = false;
         r.holder = peer;
         r.claim = peer;
         // A queued local zero arrived after routing chose the peer, but before
@@ -958,6 +965,7 @@ mod tests {
             let peer = DeviceId([2; 32]);
             let mut r = router();
             r.test_connect(peer, 0);
+            r.fresh_join = false;
             r.holder = peer;
             r.claim = peer;
             if after_begin {
@@ -988,6 +996,7 @@ mod tests {
         let peer = DeviceId([2; 32]);
         let mut r = router();
         r.test_connect(peer, 0);
+        r.fresh_join = false;
         r.holder = peer;
         r.claim = peer;
         r.on_local_event(&captured(sample(0, 0, 0)), 0);
@@ -1090,6 +1099,7 @@ mod tests {
             r.test_connect(id, 0);
             r.set_peer_touchpad_contacts(id, Some(5));
         }
+        r.fresh_join = false;
         r.holder = peer;
         r.claim = peer;
         for s in [sample(0, 0, 0), sample(8000, 3, 1000), sample(16000, 3, 1100)] {
@@ -1118,6 +1128,7 @@ mod tests {
                 source.test_connect(peer, 0);
                 source.set_peer_touchpad_contacts(peer, capacity);
                 source.set_accept_contacts(accept);
+                source.fresh_join = false;
                 source.holder = peer;
                 source.claim = peer;
                 source.on_local_event(&captured(sample(0, 0, 0)), 0);
@@ -1235,6 +1246,7 @@ mod tests {
                     phase,
                     progress: -0.5,
                     velocity: 0.,
+                    inverted: None,
                 };
                 r.remote_gesture(
                     origin,
@@ -1275,6 +1287,7 @@ mod tests {
                     unit: ScrollAmount::Reference,
                     phase,
                     wheel_steps: None,
+                    inverted: None,
                 };
                 r.on_input(origin, origin, 0, scroll(ScrollPhase::Began), 0);
                 assert!(r.multifinger.contains_key(&origin));
@@ -1323,6 +1336,7 @@ mod tests {
             let mut source = router();
             source.cfg.os = Os::MacOS;
             source.test_connect(target_id, 0);
+            source.fresh_join = false;
             source.holder = target_id;
             source.claim = target_id;
             let mut target = Router::new(
@@ -1360,6 +1374,7 @@ mod tests {
                 ScrollUnit::Pixel,
                 ScrollPhase::Began,
                 None,
+                None,
             );
             if momentum {
                 source.local_scroll(
@@ -1369,6 +1384,7 @@ mod tests {
                     ScrollUnit::Pixel,
                     ScrollPhase::Ended,
                     None,
+                    None,
                 );
                 source.local_scroll(
                     SourceKind::Touchpad,
@@ -1376,6 +1392,7 @@ mod tests {
                     1.,
                     ScrollUnit::Pixel,
                     ScrollPhase::MomentumBegan,
+                    None,
                     None,
                 );
             }
@@ -1490,6 +1507,7 @@ mod tests {
                 unit: ScrollAmount::Reference,
                 phase,
                 wheel_steps: None,
+                inverted: None,
             };
             let old = sample(0, 2, 1000);
             r.receive_contacts(origin, Frame::between(None, &old));
@@ -1541,6 +1559,7 @@ mod tests {
             ScrollAmount::Reference,
             ScrollPhase::Began,
             None,
+            None,
         );
         assert!(matches!(r.out.last(), Some(Output::Inject(InjectEvent::Scroll { .. }))));
     }
@@ -1584,6 +1603,7 @@ mod tests {
                             phase,
                             progress: 0.5,
                             velocity: 0.,
+                            inverted: None,
                         });
                         assert_eq!(r.filter_multifinger(origin, event), !(parent && native));
                     }
@@ -1620,6 +1640,7 @@ mod tests {
                                 2.,
                                 ScrollAmount::Reference,
                                 phase,
+                                None,
                                 None,
                             );
                         }
@@ -1724,6 +1745,7 @@ mod tests {
                         phase: GesturePhase::Began,
                         progress: 0.1,
                         velocity: 0.,
+                        inverted: None,
                     })
                 ));
             }
@@ -1764,6 +1786,7 @@ mod tests {
                     ScrollAmount::Reference,
                     ScrollPhase::Began,
                     None,
+                    None,
                 );
                 assert_eq!(
                     r.out
@@ -1796,6 +1819,7 @@ mod tests {
                         2.,
                         ScrollAmount::Reference,
                         ScrollPhase::Began,
+                        None,
                         None,
                     );
                 }
@@ -1968,6 +1992,7 @@ mod tests {
             unit: ScrollAmount::Reference,
             phase,
             wheel_steps: None,
+            inverted: None,
         };
         let old = sample(0, 2, 1000);
         r.receive_contacts(origin, Frame::between(None, &old));
@@ -2013,6 +2038,7 @@ mod tests {
             unit: ScrollAmount::Reference,
             phase,
             wheel_steps: None,
+            inverted: None,
         };
         let old = sample(0, 2, 1000);
         r.receive_contacts(origin, Frame::between(None, &old));
@@ -2246,6 +2272,7 @@ mod tests {
         let mut r = router();
         let peer = DeviceId([2; 32]);
         r.test_connect(peer, 0);
+        r.fresh_join = false;
         r.holder = peer;
         r.claim = peer;
         r.on_local_event(&captured(sample(0, 0, 0)), 0);
@@ -2256,6 +2283,7 @@ mod tests {
             2.,
             ScrollUnit::Pixel,
             ScrollPhase::Began,
+            None,
             None,
         );
         r.out.clear();
@@ -2283,10 +2311,19 @@ mod tests {
             ScrollUnit::Pixel,
             ScrollPhase::Changed,
             None,
+            None,
         );
         r.on_local_event(&captured(sample(16000, 2, 2000)), 16000);
         assert!(r.out.is_empty());
-        r.local_scroll(SourceKind::Mouse, 0., 1., ScrollUnit::Line, ScrollPhase::None, None);
+        r.local_scroll(
+            SourceKind::Mouse,
+            0.,
+            1.,
+            ScrollUnit::Line,
+            ScrollPhase::None,
+            None,
+            None,
+        );
         assert!(r.out.iter().any(|o| matches!(
             o,
             Output::Send {

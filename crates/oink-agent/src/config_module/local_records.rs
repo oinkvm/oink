@@ -26,6 +26,19 @@ pub struct AddressStore {
     raw: serde_json::Value,
 }
 impl AddressStore {
+    pub(crate) fn load_at_startup(data_dir: &Path) -> Result<Self, StoreError> {
+        store::load_rebuild(
+            &data_dir.join(ADDRESSES_FILE),
+            || Self::load(data_dir),
+            StoreError::malformed,
+            |value| {
+                let bytes = serde_json::to_vec_pretty(&value.raw).map_err(|_| StoreError::Invalid)?;
+                oink_foundation::storage::atomic_write(&value.path, &bytes)?;
+                Ok(())
+            },
+        )
+    }
+
     pub fn load(data_dir: &Path) -> Result<Self, StoreError> {
         let path = data_dir.join(ADDRESSES_FILE);
         let raw = match std::fs::File::open(&path) {
@@ -130,9 +143,7 @@ fn parse_address(raw: &serde_json::Value) -> Result<(DeviceId, SocketAddr), Stor
     Ok((DeviceId(key), SocketAddr::from((ip, port))))
 }
 fn validate_addresses(raw: &serde_json::Value) -> Result<(), StoreError> {
-    if raw.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(StoreError::UnsupportedSchema);
-    }
+    store::json_schema(raw.get("schema"))?;
     let mut seen = BTreeSet::new();
     for entry in address_entries(raw)? {
         if !seen.insert(parse_address(entry)?) {
@@ -153,6 +164,15 @@ pub struct FactsCache {
     dirty: bool,
 }
 impl FactsCache {
+    pub(crate) fn load_at_startup(data_dir: &Path) -> Result<Self, StoreError> {
+        store::load_rebuild(
+            &data_dir.join(FACTS_FILE),
+            || Self::load(data_dir),
+            StoreError::malformed,
+            |value| store::save(&value.path, &value.raw, MAX_FACTS_BYTES),
+        )
+    }
+
     pub fn load(data_dir: &Path) -> Result<Self, StoreError> {
         let path = data_dir.join(FACTS_FILE);
         let raw = store::read(&path, MAX_FACTS_BYTES)?.unwrap_or_else(store::empty);
@@ -237,7 +257,7 @@ fn cache_record(raw: &RawMap) -> Result<RawMap, StoreError> {
     let device = store::device(store::required(boot, 1)?)?;
     let mut record = subset(raw, &[5, 6, 7, 8, 9]);
     record.insert(1, RawValue::Map([(1, store::wire_device(device).write())].into()));
-    for (key, fields) in [(10, &[1, 2, 3][..]), (12, &[1, 2, 3, 5, 6, 7, 8, 10, 11, 12][..])] {
+    for (key, fields) in [(10, &[1, 2, 3][..]), (12, &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12][..])] {
         let RawValue::Array(items) = store::required(raw, key)? else {
             return Err(StoreError::Invalid);
         };
@@ -368,7 +388,10 @@ fn historical_facts(record: &RawMap) -> Result<dto::DeviceFacts, StoreError> {
         ),
     );
     raw.insert(15, empty);
-    for (key, default_key, value) in [(10, 4, 0u32.write()), (12, 9, 1.0f64.write()), (18, 2, 1u64.write())] {
+    // The local historical DTO needs a scale even for old cache entries.
+    // Zero is outside the physical scale domain: from_facts treats the entire
+    // topology as unknown. Never persist this placeholder or claim 1x.
+    for (key, default_key, value) in [(10, 4, 0u32.write()), (12, 9, 0.0f64.write()), (18, 2, 1u64.write())] {
         if let Some(RawValue::Array(items)) = raw.get_mut(&key) {
             for item in items {
                 let RawValue::Map(fields) = item else {
@@ -518,7 +541,7 @@ mod tests {
     fn unsupported_local_envelopes_are_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let address = dir.path().join(ADDRESSES_FILE);
-        let old = b"{\"entries\":[]}";
+        let old = b"{\"schema\":2,\"entries\":[]}";
         std::fs::write(&address, old).unwrap();
         assert!(matches!(
             AddressStore::load(dir.path()),
@@ -679,6 +702,63 @@ mod tests {
         raw.insert(22, RawValue::from("native-fence"));
         raw.insert(23, true.write());
         dto::DeviceFacts::from_raw(raw).unwrap()
+    }
+
+    #[test]
+    fn display_scale_survives_disconnect_and_restart_without_false_restore() {
+        use crate::config_module::{MemberInfo, MemberTable};
+        use crate::layout_profiles::topology::from_facts;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = FactsCache::load(dir.path()).unwrap();
+        let live = rich_facts();
+        let device = DeviceId([1; 32]);
+        let observe = |facts, online| {
+            from_facts(&MemberTable {
+                members: vec![MemberInfo {
+                    device,
+                    is_self: false,
+                    name: String::new(),
+                    os: String::new(),
+                    online,
+                    facts: Some(std::sync::Arc::new(facts)),
+                    added_by: None,
+                    added_at_ms: 0,
+                    last_connected_ms: None,
+                    address_stale: false,
+                    protocol_incompatible: false,
+                }],
+            })
+        };
+        let offline = |cache: &FactsCache| observe(cache.get(GroupId([3; 16]), device).unwrap(), false);
+        let saved = observe(live.clone(), true).unwrap();
+        assert_eq!(saved[0].screens[0].scale, 2.0);
+        cache.observe(live.clone()).unwrap();
+        assert_eq!(offline(&cache).as_ref(), Some(&saved));
+        cache.flush().unwrap();
+        let mut restarted = FactsCache::load(dir.path()).unwrap();
+        assert_eq!(offline(&restarted).as_ref(), Some(&saved));
+
+        // A pre-fix disk record omits DisplayFact.scale. Keep the offline
+        // label, but never let reconstructed DTO defaults drive a restore.
+        let RawValue::Array(entries) = restarted.raw.get_mut(&2).unwrap() else {
+            unreachable!()
+        };
+        let RawValue::Map(record) = &mut entries[0] else {
+            unreachable!()
+        };
+        let RawValue::Array(screens) = record.get_mut(&12).unwrap() else {
+            unreachable!()
+        };
+        let RawValue::Map(display) = &mut screens[0] else {
+            unreachable!()
+        };
+        display.remove(&9);
+        restarted.dirty = true;
+        restarted.flush().unwrap();
+        let mut legacy = FactsCache::load(dir.path()).unwrap();
+        assert!(offline(&legacy).is_none());
+        legacy.observe(live.clone()).unwrap();
+        assert_eq!(offline(&legacy), observe(live, true));
     }
 
     #[test]

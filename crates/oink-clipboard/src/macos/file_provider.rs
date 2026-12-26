@@ -1136,11 +1136,14 @@ fn persist_listing(
         .ok_or(io::ErrorKind::InvalidData)?;
     let mut state = batch.state.lock().unwrap();
     state.source_available(node)?;
-    let mut records = Vec::new();
+    // Preserve first discovery order in the catalog and page order in the reply.
+    // Include additions in the index too, so repeated IDs within a page stay unique.
+    let mut known: HashSet<_> = state.catalog.records.iter().map(|r| r.id.clone()).collect();
+    let mut records = Vec::with_capacity(page.entries.len());
     for child in &page.entries {
         let CatalogState { names, aliases, .. } = &mut *state;
         let record = node_record_with_aliases(key, child, names, aliases)?;
-        if !state.catalog.records.iter().any(|old| old.id == record.id) {
+        if known.insert(record.id.clone()) {
             state.catalog.records.push(record.clone());
         }
         records.push(record);
@@ -1242,6 +1245,10 @@ fn serve(mut stream: TcpStream, bridge: &Bridge) -> io::Result<()> {
     })?;
     let contents = batch.contents.lock().unwrap().clone();
     let content_read = matches!(request, Request::Read { .. });
+    // Keep the direction of the failure. A broken pipe from the source
+    // still fails the transfer, but losing a local consumer ends only its read.
+    let mut reply_failed = false;
+    let mut reply = |bytes: &[u8]| stream.write_all(bytes).inspect_err(|_| reply_failed = true);
     let result: io::Result<()> = (|| match request {
         Request::Complete { .. } | Request::Failed { .. } => unreachable!(),
         Request::List { cursor, .. } => {
@@ -1252,8 +1259,8 @@ fn serve(mut stream: TcpStream, bridge: &Bridge) -> io::Result<()> {
                 next: page.next,
                 version: page.version,
             })?;
-            stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
-            stream.write_all(&bytes)
+            reply(&(bytes.len() as u32).to_be_bytes())?;
+            reply(&bytes)
         }
         Request::Read { .. } => {
             let entry = contents.select(node)?;
@@ -1267,26 +1274,29 @@ fn serve(mut stream: TcpStream, bridge: &Bridge) -> io::Result<()> {
             let header = serde_json::to_vec(
                 &serde_json::json!({ "schema": 1, "size": size, "modified": entry.modified_ms, "version": entry.version, "exec_bits": entry.exec_bits }),
             )?;
-            stream.write_all(&(u32::MAX - 1).to_be_bytes())?;
-            stream.write_all(&(header.len() as u32).to_be_bytes())?;
-            stream.write_all(&header)?;
+            reply(&(u32::MAX - 1).to_be_bytes())?;
+            reply(&(header.len() as u32).to_be_bytes())?;
+            reply(&header)?;
             let mut buffer = vec![0; 256 * 1024];
             loop {
                 if !_watch.connected.load(Ordering::Acquire) {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
+                    return Ok(()); // This extension request closed, not the source.
                 }
                 batch.source_available(node)?;
                 let count = reader.read(&mut buffer)?;
                 batch.source_available(node)?;
-                stream.write_all(&(count as u32).to_be_bytes())?;
+                reply(&(count as u32).to_be_bytes())?;
                 if count == 0 {
                     return Ok(());
                 }
-                stream.write_all(&buffer[..count])?;
+                reply(&buffer[..count])?;
             }
         }
     })();
     if let Err(ref error) = result {
+        if reply_failed {
+            return result;
+        }
         let _ = batch.received_failed(node);
         let reason = crate::content::reason(error);
         let linked = batch.state.lock().unwrap().catalog.persistent();
@@ -1553,6 +1563,25 @@ fn prepare_batch_with_root(
     Ok((batch, entries))
 }
 
+// Index the entire stable identity, preserving the previous any-match rule
+// even if an alias produces multiple candidates for the same ID. A first read
+// can legitimately change size, timestamps and version hints.
+fn matches_restored_records(previous: &[Record], rebuilt: &[Record]) -> bool {
+    fn identity(record: &Record) -> impl Eq + std::hash::Hash + '_ {
+        (
+            &record.id,
+            &record.parent,
+            &record.name,
+            record.directory,
+            &record.symlink_target,
+            record.exec_bits,
+            record.node,
+        )
+    }
+    let identities: HashSet<_> = rebuilt.iter().map(identity).collect();
+    previous.iter().all(|old| identities.contains(&identity(old)))
+}
+
 fn restore_catalog(data: &std::path::Path, path: &std::path::Path, key: &str, port: u16) -> io::Result<Arc<Batch>> {
     let metadata = std::fs::symlink_metadata(path)?;
     if crate::cache::is_link(&metadata) || !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
@@ -1605,36 +1634,12 @@ fn restore_catalog(data: &std::path::Path, path: &std::path::Path, key: &str, po
             let record = node_record_with_aliases(key, node, names, aliases)?;
             state.catalog.records.push(record);
         }
-        // Stable IDs and sanitized collision names must survive process death.
-        // Size/version hints can legitimately have changed on first file read.
-        if previous.records.iter().any(|old| {
-            !state.catalog.records.iter().any(|new| {
-                old.id == new.id
-                    && old.parent == new.parent
-                    && old.name == new.name
-                    && old.directory == new.directory
-                    && old.symlink_target == new.symlink_target
-                    && old.exec_bits == new.exec_bits
-                    && old.node == new.node
-            })
-        }) {
+        if !matches_restored_records(&previous.records, &state.catalog.records) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut counts = HashMap::<String, u64>::new();
-        for record in &state.catalog.records {
-            *counts.entry(record.parent.clone()).or_default() += 1;
-        }
-        for record in &mut state.catalog.records {
-            if record.directory {
-                record.version = 1;
-                record.children = Some(counts.get(&record.id).copied().unwrap_or(0));
-            }
-        }
-        if previous.persistent() {
-            // Retain partial directory views and the metadata most recently
-            // observed by native fetches. Recovery does not enumerate a source.
-            state.catalog.records = previous.records.clone();
-        }
+        // Only persistent catalogs reach this point. Retain partial directory
+        // views and the metadata most recently observed by native fetches.
+        state.catalog.records = previous.records;
         state.catalog.urls = previous.urls.clone();
         state.catalog.file_policies();
         save_catalog(path, &state.catalog)?;
@@ -2582,6 +2587,31 @@ mod tests {
     }
 
     #[test]
+    fn repeating_a_directory_page_preserves_reply_order_and_catalog_identity() {
+        use crate::content::namespace::Local;
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["first", "second", "third"] {
+            std::fs::write(folder.join(name), b"file").unwrap();
+        }
+        let source = Local::new(vec![(NodeId(1), folder)]).unwrap();
+        let key = "e".repeat(64);
+        let catalog = root.path().join(format!("{key}.json"));
+        let (batch, _) = prepare_batch(source.clone(), &key, "token".into(), 1, catalog.clone()).unwrap();
+        let mut page = source.list(NodeId(1), None).unwrap();
+        assert_eq!(page.entries.len(), 3);
+        let first = persist_listing(&batch, NodeId(1), None, &page).unwrap();
+        page.entries.reverse();
+        let replay = persist_listing(&batch, NodeId(1), None, &page).unwrap();
+        assert!(replay.iter().map(|r| &r.id).eq(first.iter().rev().map(|r| &r.id)));
+        let saved: Catalog = serde_json::from_slice(&std::fs::read(catalog).unwrap()).unwrap();
+        let parent = &saved.records[1];
+        assert_eq!(parent.children, Some(3));
+        assert!(saved.records[2..].iter().map(|r| &r.id).eq(first.iter().map(|r| &r.id)));
+    }
+
+    #[test]
     fn advertised_grant_publishes_app_links_and_execution_bits_to_provider_catalog() {
         use crate::content::{grants::SourceGrants, namespace::Local};
         use std::{
@@ -3134,6 +3164,37 @@ mod tests {
     }
 
     #[test]
+    fn restore_matches_only_stable_record_fields_in_any_order() {
+        let mut records: Vec<_> = (1..=10_000)
+            .map(|node| Record {
+                id: format!("batch-{node}"),
+                parent: "batch-root".into(),
+                name: node.to_string(),
+                directory: false,
+                symlink_target: None,
+                exec_bits: None,
+                size: None,
+                modified: None,
+                node: Some(node),
+                version: 1,
+                children: None,
+                hidden: None,
+                keep_local: None,
+                refetchable: None,
+            })
+            .collect();
+        let mut rebuilt = records.clone();
+        rebuilt.reverse();
+        rebuilt[0].size = Some(123);
+        rebuilt[0].version = 2;
+        assert!(matches_restored_records(&records, &rebuilt));
+        records[0].name.push('x');
+        assert!(!matches_restored_records(&records, &rebuilt));
+        rebuilt.push(records[0].clone());
+        assert!(matches_restored_records(&records, &rebuilt));
+    }
+
+    #[test]
     fn persistent_source_catalog_restores_unhydrated_paths_without_network_or_completed_cache() {
         use crate::content::Provider;
         use crate::content::linked::{Connector, Descriptor};
@@ -3173,6 +3234,9 @@ mod tests {
                 modified_ms: None,
             };
             let record = node_record(&key, &child, &mut state.names).unwrap();
+            let folder = state.catalog.records.iter_mut().find(|r| r.node == Some(1)).unwrap();
+            folder.version = 777;
+            folder.children = Some(42);
             state.catalog.records.push(record);
             state.persist(&path).unwrap();
         }
@@ -3183,7 +3247,7 @@ mod tests {
             .catalog
             .records
             .iter()
-            .map(|r| (r.id.clone(), r.name.clone(), r.node))
+            .map(|r| (r.id.clone(), r.name.clone(), r.node, r.version, r.children))
             .collect();
         drop(batch);
         let restored = restore_catalog(data.path(), &path, &key, 2).unwrap();
@@ -3194,7 +3258,7 @@ mod tests {
             .catalog
             .records
             .iter()
-            .map(|r| (r.id.clone(), r.name.clone(), r.node))
+            .map(|r| (r.id.clone(), r.name.clone(), r.node, r.version, r.children))
             .collect();
         assert_eq!(current, old);
         assert_eq!(restored.state.lock().unwrap().catalog.port, 2);

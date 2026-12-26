@@ -28,7 +28,7 @@ impl Default for OfferProfile {
             capabilities: v1::registry::BASELINE
                 .iter()
                 .copied()
-                .chain(["oink.pairing/1", "oink.relay/1"])
+                .chain(["oink.pairing/1", "oink.relay/1", v1::registry::REGISTER_FORK_REPAIR])
                 .map(str::to_owned)
                 .collect(),
             required_capabilities: Vec::new(),

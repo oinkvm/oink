@@ -120,10 +120,7 @@ pub(crate) fn decode(bytes: &[u8], peer: &PeerAdmission, datagram: bool) -> v1::
             Ok(Decoded::Deferred(message))
         }
         _ if (0x0100..=0x010f).contains(&frame.header.type_id)
-            || matches!(
-                frame.header.type_id,
-                0x1300 | 0x1301 | 0x1302 | 0x1303 | 0x1304 | 0x1305 | 0x0111
-            ) =>
+            || matches!(frame.header.type_id, 0x1300..=0x1308 | 0x0111) =>
         {
             control::decode(message).map(|value| Decoded::Packet(Packet::Control(value)))
         }
@@ -150,6 +147,9 @@ pub(crate) fn supported(message: &Packet, peer: &PeerAdmission) -> bool {
         Packet::Control(ControlMsg::CursorTrail { .. } | ControlMsg::CursorTrailHandoff { .. }) => "oink.input.trail/1",
         Packet::Dnd(_) => "oink.drag/1",
         Packet::Control(ControlMsg::UnlockQuery { .. } | ControlMsg::UnlockReply { .. }) => "oink.auto-unlock/1",
+        Packet::Control(ControlMsg::LockFence { .. } | ControlMsg::LockAck { .. } | ControlMsg::SyncLock { .. }) => {
+            "oink.sync-lock/1"
+        }
         Packet::Control(ControlMsg::SyncUnlock { .. }) => "oink.auto-unlock.sync/1",
         Packet::Control(ControlMsg::LocalClick { .. }) => "oink.focus.local-click/1",
         Packet::Control(ControlMsg::MovePointer { .. }) => "oink.pointer.move/1",
@@ -208,6 +208,7 @@ mod scroll_pixel_tests {
                     unit,
                     phase: oink_foundation::input::ScrollPhase::Began,
                     wheel_steps: None,
+                    inverted: None,
                 };
                 let allowed = capable || unit == oink_routing::input::ScrollAmount::Reference;
                 assert_eq!(supported(&Packet::Input(input.clone()), &peer), allowed);
@@ -421,6 +422,9 @@ mod dispatch_tests {
         vec![
             ControlMsg::UnlockQuery { epoch: 1 },
             ControlMsg::SyncUnlock { epoch: 1 },
+            ControlMsg::LockFence { epoch: 1 },
+            ControlMsg::LockAck { epoch: 1 },
+            ControlMsg::SyncLock { epoch: 1 },
             ControlMsg::UnlockReply {
                 epoch: 1,
                 unlocked: true,
@@ -581,6 +585,16 @@ mod dispatch_tests {
         let sync = Packet::Control(ControlMsg::SyncUnlock { epoch: 1 });
         assert!(!supported(&sync, &old));
         assert!(supported(&sync, &new));
+        let lock_peer = admission(&[&base[..], &["oink.sync-lock/1"]].concat());
+        for control in [
+            ControlMsg::LockFence { epoch: 1 },
+            ControlMsg::LockAck { epoch: 1 },
+            ControlMsg::SyncLock { epoch: 1 },
+        ] {
+            let packet = Packet::Control(control);
+            assert!(!supported(&packet, &new));
+            assert!(supported(&packet, &lock_peer));
+        }
         // The challenge pair keeps its own, older capability.
         assert!(supported(&Packet::Control(ControlMsg::UnlockQuery { epoch: 1 }), &old));
     }

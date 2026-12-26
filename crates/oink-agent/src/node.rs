@@ -3,6 +3,7 @@ mod access;
 mod appearance;
 mod assembly;
 mod card_projection;
+mod device_name;
 mod main_commands;
 mod notifications;
 mod observers;
@@ -105,7 +106,8 @@ impl std::fmt::Debug for NodeOptions {
 
 impl NodeOptions {
     /// 本机平台的输入、显示器、剪贴板 backend（`OINK_PASTEBOARD` 可让 macOS 改用具名剪贴板）。
-    pub fn platform(net: NetworkConfig) -> anyhow::Result<Self> {
+    pub fn platform(mut net: NetworkConfig) -> anyhow::Result<Self> {
+        net.device_name = crate::config::system_device_name();
         #[cfg(windows)]
         anyhow::ensure!(
             oink_winsvc::backend::uiaccess()?,
@@ -147,6 +149,8 @@ pub(crate) struct Inner {
     identity: Arc<oink_network::identity::Identity>,
     pub(crate) boot: oink_foundation::session::Boot,
     network: NetworkConfig,
+    /// The operating system's name for this computer, used while the user set none.
+    computer_name: Mutex<String>,
     startup: tokio::sync::Mutex<()>,
     pub(crate) group_unreadable: Mutex<Option<String>>,
     clipboard_backend: Option<Arc<dyn ClipboardBackend>>,
@@ -344,17 +348,25 @@ impl Node {
     fn prepare_profile(mut opts: NodeOptions, native_services: bool, profile: Profile) -> anyhow::Result<Self> {
         let components = profile.components();
         let data_dir = opts.net.data_dir.clone();
-        let mut config = AgentConfig::load_from_with_device_name(&data_dir, opts.net.device_name.clone())
-            .context("load backend settings")?;
-        if let Some(name) = &config.settings.device_name {
-            opts.net.device_name = name.clone();
+        if components.create_identity {
+            crate::host::identity_recovery::prepare(&data_dir)
+                .context(crate::host::StartupFault::Identity)
+                .context("check user identity before startup")?;
         }
+        let mut config =
+            AgentConfig::load_at_startup(&data_dir, opts.net.device_name.clone()).context("load backend settings")?;
+        let computer_name = opts.net.device_name.clone();
+        config
+            .follow_computer_name(&computer_name)
+            .context("persist computer name")?;
+        opts.net.device_name = config.device_name();
         let identity = Arc::new(
             if components.create_identity {
                 oink_network::identity::Identity::load_or_create(&data_dir)
             } else {
                 oink_network::identity::Identity::load_existing(&data_dir)
             }
+            .context(crate::host::StartupFault::Identity)
             .context("load backend identity")?,
         );
         tracing::info!("backend identity and settings ready");
@@ -405,13 +417,18 @@ impl Node {
                 identity,
                 boot,
                 network: opts.net,
+                computer_name: Mutex::new(computer_name),
                 startup: tokio::sync::Mutex::new(()),
                 group_unreadable: Mutex::new(unreadable),
                 clipboard_backend: opts.clipboard,
                 display_backend: opts.display_backend.clone(),
                 initial_displays: opts.displays,
                 input_settings: Arc::new(Snapshot::new(settings.routing)),
-                input_environment: Arc::new(Snapshot::default()),
+                input_environment: Arc::new(Snapshot::new(Environment {
+                    login_desktop: profile == Profile::Prelogin,
+                    require_unlocked_session: native_services,
+                    ..Environment::default()
+                })),
                 cursor_trail: OnceLock::new(),
                 notifications: Mutex::default(),
                 power: Mutex::default(),

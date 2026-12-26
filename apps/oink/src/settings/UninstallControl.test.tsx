@@ -55,7 +55,7 @@ it('disables confirmation while native preparation is pending', async () => {
     expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
 });
 
-it.each(['zh-Hans', 'en', 'ja', 'ko'])('explains microphone authorization and allows retry after cancellation in %s', async lang => {
+it.each(['zh-Hans', 'zh-Hant', 'en', 'ja', 'ko', 'pt-BR'])('explains microphone authorization and allows retry after cancellation in %s', async lang => {
     setLanguage(lang);
     uninstall.mockRejectedValueOnce({ step: 'microphone_plugin', kind: 'cancelled', detail: 'execution error (-128)' }).mockResolvedValueOnce(undefined);
     render(<OinkProvider defaultMotion="reduced"><UninstallControl/></OinkProvider>);

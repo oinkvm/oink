@@ -2,6 +2,9 @@
 use super::*;
 use crate::received::{self, Basis, Item, Reader, Usage};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+use std::collections::BTreeSet;
+const JOURNAL_LIMIT: usize = 64 * 1024 * 1024;
 use std::{
     collections::BTreeMap,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
@@ -93,6 +96,22 @@ impl Source {
 #[serde(deny_unknown_fields)]
 pub(super) struct Journal {
     pub deliveries: BTreeMap<u64, Vec<Node>>,
+    // Random IDs have no high-water mark. Never evict an old ID and thereby
+    // turn a restored/recycled placeholder into a new source on discovery.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired: BTreeSet<u64>,
+    #[serde(skip)]
+    pub publishing: HashSet<u64>,
+    #[serde(skip)]
+    pub queue: Weak<maintenance::Queue>,
+    #[serde(skip)]
+    dirty: Cell<bool>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub test_limit: Option<usize>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub saves: Cell<usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub moves: BTreeMap<u64, super::moved::State>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -108,7 +127,7 @@ pub(super) struct Journal {
     #[serde(skip)]
     pub cleanup_inflight: HashSet<(u64, usize)>,
     /// Confirmed unlink/NotFound, distinct from pre-unlink durable tombstones.
-    /// Completed old paths leave the retry set without removing their journal.
+    /// Keep these until the entire delivery can be retired.
     #[serde(skip)]
     pub cleanup_complete: HashSet<(u64, usize)>,
 }
@@ -140,7 +159,7 @@ impl Journal {
     }
     pub fn load(root: &Path) -> io::Result<Self> {
         if let Ok(meta) = std::fs::symlink_metadata(root.with_extension("received"))
-            && (!meta.is_file() || crate::cache::is_link(&meta) || meta.len() > 64 * 1024 * 1024)
+            && (!meta.is_file() || crate::cache::is_link(&meta) || meta.len() > JOURNAL_LIMIT as u64)
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -161,6 +180,9 @@ impl Journal {
             })
             .collect();
         let mut state: Self = serde_json::from_value(value)?;
+        if state.retired.iter().any(|id| state.deliveries.contains_key(id)) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         for (id, source) in &state.sources {
             source.validate()?;
             if state
@@ -234,7 +256,10 @@ impl Journal {
         }
         Ok(state)
     }
-    fn merge_discovered(&mut self, id: u64, found: BTreeMap<usize, Node>) {
+    pub(super) fn merge_discovered(&mut self, id: u64, found: BTreeMap<usize, Node>) {
+        if self.retired.contains(&id) {
+            return;
+        }
         let Some(last) = found.keys().last().copied() else {
             return;
         };
@@ -269,17 +294,59 @@ impl Journal {
             old.life.resume_at(received::now());
         }
     }
+    pub(super) fn remove_batch(&mut self, id: u64) {
+        self.publishing.remove(&id);
+        self.deliveries.remove(&id);
+        self.sources.remove(&id);
+        self.consumed.remove(&id);
+        self.moves.remove(&id);
+        self.cancelled.remove(&id);
+        self.opens.retain(|(owner, _), _| *owner != id);
+        self.cleanup_inflight.retain(|(owner, _)| *owner != id);
+        self.cleanup_complete.retain(|(owner, _)| *owner != id);
+    }
+    pub(super) fn commit_publication(&mut self, id: u64, root: &Path) -> io::Result<()> {
+        match self.write(root) {
+            Ok(()) => {
+                self.dirty.set(false);
+                Ok(())
+            }
+            Err(error) => {
+                self.remove_batch(id);
+                // Size is checked before entering atomic_write. Other errors
+                // can be reported after a successful replace but failed flush.
+                if error.kind() != io::ErrorKind::FileTooLarge {
+                    let _ = self.save(root);
+                }
+                Err(error)
+            }
+        }
+    }
     pub fn save(&self, root: &Path) -> io::Result<()> {
+        let result = self.write(root);
+        self.dirty.set(result.is_err());
+        if result.is_err()
+            && let Some(queue) = self.queue.upgrade()
+        {
+            queue.retry(|work| work.flush = true);
+        }
+        result
+    }
+    fn write(&self, root: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        self.saves.set(self.saves.get() + 1);
         for source in self.sources.values() {
             source.validate()?;
         }
         let bytes = serde_json::to_vec(self)?;
-        if bytes.len() > 64 * 1024 * 1024 {
+        let limit = JOURNAL_LIMIT;
+        #[cfg(test)]
+        let limit = self.test_limit.unwrap_or(limit);
+        if bytes.len() > limit {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         let path = root.with_extension("received");
-        // received_usage runs maintenance. Rewriting/invalidating an unchanged
-        // journal would make every accounting query schedule another query.
+        // Avoid invalidating accounting for an unchanged journal.
         if std::fs::read(&path).is_ok_and(|previous| previous == bytes) {
             // A previous post-rename flush may have failed; identical contents
             // still need the durability barrier before reporting a commit.
@@ -298,91 +365,89 @@ impl Service {
     pub(super) fn cancel_received(&self, id: u64) {
         {
             let mut journal = self.received.lock().unwrap();
+            if !journal.deliveries.contains_key(&id) {
+                return;
+            }
             journal.cancelled.insert(id);
             if let Err(error) = journal.save(&self.root) {
                 tracing::warn!(%error,"cannot persist received cancellation");
             }
         }
         {
-            let mut deliveries = self.deliveries.lock().unwrap();
+            let deliveries = self.deliveries.lock().unwrap();
             if let Some(delivery) = deliveries.get(&id) {
                 for file in delivery.files() {
                     file.deleted.store(true, Ordering::Release);
                 }
             }
-            // Keep the reader counter discoverable until existing consumers
-            // drain. Admission is already closed by the journal marker.
-            if deliveries
-                .get(&id)
-                .is_none_or(|delivery| delivery.readers.load(Ordering::Acquire) == 0)
-            {
-                deliveries.remove(&id);
+        }
+        self.reconcile(
+            maintenance::Changes {
+                batches: [id].into(),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+    }
+    fn cleanup_cancelled(&self, id: u64, nodes: &[Node]) {
+        let complete = self
+            .received
+            .lock()
+            .unwrap()
+            .cleanup_complete
+            .iter()
+            .filter_map(|(owner, slot)| (*owner == id).then_some(*slot))
+            .collect::<HashSet<_>>();
+        let mut retry = false;
+        // Only our exact native identities are removed. Exclusive handles
+        // defer busy files until the next maintenance pass; no tree unlink.
+        for (index, node) in nodes
+            .iter()
+            .enumerate()
+            .filter(|(index, node)| !node.directory && !complete.contains(index))
+        {
+            let path = self.root.join(&node.path);
+            let result = exclusive_delete_handle(&self.api, &path, |handle| {
+                !node.local_final
+                    && !node.renamed_locally
+                    && self
+                        .handle_identity(handle, 0)
+                        .is_ok_and(|(owner, slot, _)| owner == id && slot == index)
+                    && self.clean_cancelled_file(handle, node.length).unwrap_or(false)
+            });
+            if cleanup_finished(&result) {
+                self.cleanup_done(id, index, &path);
+            } else if result.is_err_and(|error| error.kind() != io::ErrorKind::WouldBlock) {
+                retry = true;
             }
         }
-        self.received_sweep();
-    }
-    fn cleanup_cancelled(&self) {
-        let (cancelled, deliveries, complete) = {
-            let journal = self.received.lock().unwrap();
-            (
-                journal.cancelled.clone(),
-                journal.deliveries.clone(),
-                journal.cleanup_complete.clone(),
-            )
-        };
-        for id in cancelled {
-            if self
-                .deliveries
-                .lock()
-                .unwrap()
-                .get(&id)
-                .is_some_and(|delivery| delivery.readers.load(Ordering::Acquire) != 0)
-            {
-                continue;
+        let mut dirs: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(index, node)| node.directory && !complete.contains(index))
+            .collect();
+        dirs.sort_by_key(|(_, n)| std::cmp::Reverse(n.path.components().count()));
+        for (index, node) in dirs {
+            let path = self.root.join(&node.path);
+            let result = exclusive_delete_handle(&self.api, &path, |handle| {
+                self.handle_identity(handle, 0)
+                    .is_ok_and(|(owner, slot, _)| owner == id && slot == index)
+            });
+            if cleanup_finished(&result) {
+                self.cleanup_done(id, index, &path);
+            } else if result.is_err_and(|error| {
+                !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::DirectoryNotEmpty
+                )
+            }) {
+                retry = true;
             }
-            let Some(nodes) = deliveries.get(&id) else {
-                continue;
-            };
-            // Only our exact native identities are removed. Exclusive handles
-            // defer busy files until the next maintenance pass; no tree unlink.
-            for (index, node) in nodes
-                .iter()
-                .enumerate()
-                .filter(|(index, node)| !node.directory && !complete.contains(&(id, *index)))
-            {
-                let path = self.root.join(&node.path);
-                let removed = match std::fs::symlink_metadata(&path) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-                    Ok(_) => cleanup_finished(&exclusive_delete_handle(&self.api, &path, |handle| {
-                        !node.local_final
-                            && !node.renamed_locally
-                            && self
-                                .handle_identity(handle, 0)
-                                .is_ok_and(|(owner, slot, _)| owner == id && slot == index)
-                            && self.clean_cancelled_file(handle, node.length).unwrap_or(false)
-                    })),
-                    _ => false,
-                };
-                if removed {
-                    self.cleanup_done(id, index, &path);
-                }
-            }
-            let mut dirs: Vec<_> = nodes
-                .iter()
-                .enumerate()
-                .filter(|(index, node)| node.directory && !complete.contains(&(id, *index)))
-                .collect();
-            dirs.sort_by_key(|(_, n)| std::cmp::Reverse(n.path.components().count()));
-            for (index, node) in dirs {
-                let path = self.root.join(&node.path);
-                let result = exclusive_delete_handle(&self.api, &path, |handle| {
-                    self.handle_identity(handle, 0)
-                        .is_ok_and(|(owner, slot, _)| owner == id && slot == index)
-                });
-                if cleanup_finished(&result) {
-                    self.cleanup_done(id, index, &path);
-                }
-            }
+        }
+        if retry {
+            self.queue.retry(|work| {
+                work.batches.insert(id);
+            });
         }
     }
     fn clean_cancelled_file(&self, handle: HANDLE, expected_length: u64) -> io::Result<bool> {
@@ -438,6 +503,9 @@ impl Service {
             tracing::warn!(%error, "cannot persist one-shot completion");
         }
         if let Some(path) = path {
+            self.queue.change(|work| {
+                work.slots.insert((id, index));
+            });
             self.request_policy(&path, self.api.received_pin_state(refetchable));
         }
     }
@@ -456,29 +524,109 @@ impl Service {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn received_sweep(&self) {
-        self.cleanup_cancelled();
-        self.cleanup_moved();
-        let snapshot = self.received.lock().unwrap().deliveries.clone();
-        for (id, nodes) in snapshot {
-            for (index, node) in nodes.iter().enumerate() {
-                if node.deleted || node.directory {
+        self.reconcile(
+            maintenance::Changes {
+                full: true,
+                policy: received::setting().days() != 0,
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+    }
+
+    pub(super) fn reconcile(&self, mut changes: maintenance::Changes, now: Instant) {
+        let _maintenance = self.maintenance.lock().unwrap();
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let days = received::setting().days();
+        let wall_time = received::now();
+        let due = |node: &Node| {
+            changes.policy && days != 0 && wall_time.saturating_sub(node.life.last_used) >= days * received::DAY
+        };
+        {
+            let journal = self.received.lock().unwrap();
+            if !changes.paths.is_empty() || changes.full || changes.policy {
+                for (&id, nodes) in &journal.deliveries {
+                    if changes.full || nodes.iter().any(due) {
+                        changes.batches.insert(id);
+                    }
+                    if !changes.paths.is_empty() {
+                        for (index, node) in nodes.iter().enumerate() {
+                            if node.path.ancestors().any(|path| changes.paths.contains(path)) {
+                                changes.slots.insert((id, index));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut ids = changes.batches;
+        ids.extend(changes.slots.iter().map(|(id, _)| *id));
+        for id in ids {
+            let (cancelled, intent) = {
+                let journal = self.received.lock().unwrap();
+                if journal.publishing.contains(&id) || !journal.deliveries.contains_key(&id) {
                     continue;
                 }
+                (journal.cancelled.contains(&id), journal.moves.get(&id).copied())
+            };
+            if !cancelled {
+                if let Some(intent @ (moved::State::Pending | moved::State::Observed)) = intent {
+                    self.retry_move(id, intent);
+                }
+                self.retire_owner(id, now);
+            }
+            let live = self.deliveries.lock().unwrap().get(&id).cloned();
+            if cancelled {
+                if live
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.readers.load(Ordering::Acquire) != 0)
+                {
+                    continue;
+                }
+                let nodes = self.received.lock().unwrap().deliveries.get(&id).cloned();
+                if let Some(nodes) = nodes {
+                    self.cleanup_cancelled(id, &nodes);
+                }
+            } else if let Some(delivery) = &live {
+                delivery.remove_withdrawn(self);
+            }
+            let snapshot = {
+                let journal = self.received.lock().unwrap();
+                let Some(nodes) = journal.deliveries.get(&id) else {
+                    continue;
+                };
+                let abandoned = live.is_none() && !journal.sources.contains_key(&id) && !cancelled;
+                nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, node)| {
+                        !journal.cleanup_complete.contains(&(id, *index))
+                            && (changes.full
+                                || due(node)
+                                || changes.slots.contains(&(id, *index))
+                                || abandoned && !node.handed_off && !node.life.materialized && !node.deleted)
+                    })
+                    .map(|(index, node)| (index, node.clone()))
+                    .collect::<Vec<_>>()
+            };
+            for (index, node) in &snapshot {
+                let index = *index;
                 let path = self.root.join(&node.path);
-                let identity = self.disk_identity(&path);
-                let owned_incomplete = identity
+                // Query once. Compare resident bytes both to the actual size
+                // (stale-placeholder proof) and to the catalogued size (handoff).
+                let status = match changes.discovered.remove(&(id, index)) {
+                    Some((original, resident, length)) if original == node.path => Ok((id, index, resident, length)),
+                    _ => self.disk_status(&path),
+                };
+                let missing = status
                     .as_ref()
-                    .is_ok_and(|(owner, slot, full)| *owner == id && *slot == index && !full);
-                let missing = std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
-                let owned = identity
-                    .as_ref()
-                    .is_ok_and(|(owner, slot, _)| *owner == id && *slot == index);
-                let refetchable = self.received.lock().unwrap().refetchable(id, index);
-                let residency = owned.then(|| self.received_residency(&path, node.length)).transpose();
-                let complete = matches!(residency, Ok(Some(true)));
-                let live = self.deliveries.lock().unwrap().get(&id).cloned();
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
                 let mut journal = self.received.lock().unwrap();
+                let refetchable = journal.refetchable(id, index);
                 let busy = journal.opens.get(&(id, index)).copied().unwrap_or(0) != 0
                     || live.as_ref().is_some_and(|d| d.readers.load(Ordering::Acquire) > 0);
                 let linked = journal.sources.contains_key(&id);
@@ -489,7 +637,17 @@ impl Service {
                         .and_then(|node| node.parent)
                         .is_some_and(|parent| source.pending.contains(&parent))
                 });
-                if missing && awaiting_publication {
+                // A close or hydration completion can race a still pending
+                // in-root rename. Let the directory stream identify removals
+                // and CF update the new name before inferring absence.
+                if missing
+                    && (awaiting_publication
+                        || (!changes.full
+                            && !changes.policy
+                            && !node.path.ancestors().any(|path| changes.paths.contains(path))
+                            && !node.deleted
+                            && live.is_some()))
+                {
                     continue;
                 }
 
@@ -499,27 +657,45 @@ impl Service {
                 if current.path != node.path {
                     continue;
                 }
-                if let Ok(Some(full)) = residency {
-                    // Linked items can return to dataless. For source-less
-                    // items this remains evidence of a previous complete copy;
-                    // a later partial/uncertain observation cannot make it stale.
-                    current.life.materialized = full || !refetchable && current.life.materialized;
-                }
-
-                // Recovery only removes provably never-complete placeholders. A
-                // successful handoff or prior materialization is protected on errors.
-                let stale =
-                    !linked && !current.life.materialized && !current.handed_off && live.is_none() && owned_incomplete;
                 if missing {
+                    if live
+                        .as_ref()
+                        .is_some_and(|delivery| delivery.downloading.load(Ordering::Acquire))
+                    {
+                        self.queue.after_download(id, node.path.clone());
+                        continue;
+                    }
                     current.deleted = true;
+                    journal.cleanup_complete.insert((id, index));
+                    journal.dirty.set(true);
+                    if let Some(file) = live.as_ref().and_then(|delivery| delivery.get_file(index)) {
+                        file.deleted.store(true, Ordering::Release);
+                    }
                     continue;
                 }
-                if !owned {
+                let Ok((owner, slot, resident, length)) = status else {
+                    continue;
+                };
+                if owner != id || slot != index || current.deleted || current.directory || cancelled {
                     continue;
                 }
-                let reason = current
-                    .life
-                    .cleanup(received::now(), received::setting(), Basis::LastUsed, busy);
+                let complete = resident >= current.length as i64;
+                // Only linked items can go back to dataless.
+                let materialized = complete || !refetchable && current.life.materialized;
+                let changed = materialized != current.life.materialized;
+                current.life.materialized = materialized;
+                let stale =
+                    !linked && !materialized && !current.handed_off && live.is_none() && resident < length as i64;
+                let reason = if changes.policy {
+                    current
+                        .life
+                        .cleanup(wall_time, received::setting(), Basis::LastUsed, busy)
+                } else {
+                    None
+                };
+                if changed {
+                    journal.dirty.set(true);
+                }
                 if !busy && complete && reason.is_some() && refetchable {
                     drop(journal);
                     if self.api.can_evict_received()
@@ -568,10 +744,11 @@ impl Service {
                                 && !current.renamed_locally
                                 && !current.life.materialized
                                 && !current.handed_off
-                                || current
-                                    .life
-                                    .cleanup(received::now(), received::setting(), Basis::LastUsed, false)
-                                    .is_some());
+                                || reason.is_some()
+                                    && current
+                                        .life
+                                        .cleanup(received::now(), received::setting(), Basis::LastUsed, false)
+                                        .is_some());
                         reserved = eligible && journal.cleanup_inflight.insert((id, index));
                         reserved
                     });
@@ -582,9 +759,19 @@ impl Service {
                     let Some(current) = journal.deliveries.get_mut(&id).and_then(|v| v.get_mut(index)) else {
                         continue;
                     };
+                    if current.path != node.path {
+                        continue;
+                    }
+                    if cleanup_finished(&result) {
+                        current.deleted = true;
+                        journal.cleanup_complete.insert((id, index));
+                        journal.dirty.set(true);
+                        if let Some(file) = live.as_ref().and_then(|delivery| delivery.get_file(index)) {
+                            file.deleted.store(true, Ordering::Release);
+                        }
+                    }
                     match result {
                         Ok(()) => {
-                            current.deleted = true;
                             tracing::info!(
                                 cleanup_reason = if stale {
                                     "stale"
@@ -599,8 +786,13 @@ impl Service {
                                 "received file removed"
                             );
                         }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => current.deleted = true,
-                        Err(_) => {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            if stale && error.kind() != io::ErrorKind::WouldBlock {
+                                self.queue.retry(|work| {
+                                    work.slots.insert((id, index));
+                                });
+                            }
                             tracing::debug!(
                                 cleanup_reason = if stale { "stale" } else { "policy" },
                                 outcome = "deferred",
@@ -611,21 +803,50 @@ impl Service {
                     }
                 }
             }
+            self.prune_empty_received(id, changes.policy);
+            self.compact(id);
         }
-        self.prune_empty_received();
         let journal = self.received.lock().unwrap();
-        if journal.save(&self.root).is_err() {
+        if journal.dirty.get() && journal.save(&self.root).is_err() {
             tracing::warn!(reason = "journal_write", "received-file state not saved");
         }
     }
-    fn received_residency(&self, path: &Path, length: u64) -> io::Result<bool> {
-        let file = std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        self.handle_identity(file.as_raw_handle(), length)
-            .map(|(_, _, full)| full)
+    fn compact(&self, id: u64) {
+        // The same journal lock guards ReaderPin admission. After retirement
+        // even a stale Arc held by an Offer cannot admit new readers.
+        let mut deliveries = self.deliveries.lock().unwrap();
+        let mut journal = self.received.lock().unwrap();
+        if journal.publishing.contains(&id)
+            || journal.cleanup_inflight.iter().any(|(owner, _)| *owner == id)
+            || journal
+                .opens
+                .iter()
+                .any(|((owner, _), count)| *owner == id && *count != 0)
+            || deliveries.get(&id).is_some_and(|delivery| {
+                delivery.readers.load(Ordering::Acquire) != 0 || delivery.downloading.load(Ordering::Acquire)
+            })
+            || journal
+                .sources
+                .get(&id)
+                .is_some_and(|source| !source.pending.is_empty())
+            || journal.deliveries.get(&id).is_none_or(|nodes| {
+                nodes
+                    .iter()
+                    .enumerate()
+                    .any(|(index, node)| !node.deleted || !journal.cleanup_complete.contains(&(id, index)))
+            })
+        {
+            return;
+        }
+        journal.remove_batch(id);
+        journal.retired.insert(id);
+        journal.dirty.set(true);
+        self.queue.forget(id);
+        drop(journal);
+        let retired = deliveries.remove(&id);
+        drop(deliveries);
+        drop(retired);
+        tracing::debug!("received delivery details retired");
     }
     // Restore applies the catalog's chosen policy once. Reading native dirty
     // state detects independent edits; it never reads pin state or checks that
@@ -696,6 +917,7 @@ impl Service {
         if result.is_ok() {
             if let Some(current) = journal.deliveries.get_mut(&id).and_then(|nodes| nodes.get_mut(index)) {
                 current.life.materialized = false;
+                journal.dirty.set(true);
             }
             crate::cache::changed(&self.root);
         }
@@ -703,22 +925,38 @@ impl Service {
     }
     pub(super) fn received_observe(&self, id: u64, index: usize, reader: Reader, open: bool, deleted: bool) {
         let mut journal = self.received.lock().unwrap();
+        if journal.deliveries.get(&id).is_none_or(|nodes| index >= nodes.len()) {
+            return;
+        }
         // A close which deletes the placeholder still balances its open. The
         // separate DELETE_COMPLETION callback does not represent a close.
         let balance = journal.opens.entry((id, index)).or_default();
         *balance += if open { 1 } else { -1 };
+        let balanced = *balance == 0;
+        let mut removed = Vec::new();
         if let Some(nodes) = journal.deliveries.get_mut(&id)
             && let Some(node) = nodes.get_mut(index)
         {
             node.life.observe(reader, received::now());
             if deleted {
                 let path = node.path.clone();
-                for node in &mut *nodes {
+                for (slot, node) in nodes.iter_mut().enumerate() {
                     if node.path.starts_with(&path) {
+                        removed.push((id, slot));
                         node.deleted = true;
                     }
                 }
             }
+        }
+        journal.cleanup_complete.extend(removed);
+        if deleted || reader != Reader::System {
+            journal.dirty.set(true);
+        }
+        drop(journal);
+        if !open || balanced {
+            self.queue.change(|work| {
+                work.slots.insert((id, index));
+            });
         }
         // No disk, signature verification or native calls on cfapi threads.
         // Reconnect advances last-used conservatively for every recovered item.
@@ -729,6 +967,8 @@ impl Service {
                 Reader::Unknown => 3,
             },
             count = 1_u64,
+            open,
+            deleted,
             "received reader observed"
         );
         crate::cache::changed(&self.root);
@@ -736,7 +976,6 @@ impl Service {
 }
 pub(crate) fn received_usage() -> io::Result<Usage> {
     let service = CURRENT.lock().unwrap().upgrade().ok_or(io::ErrorKind::NotConnected)?;
-    service.received_sweep();
     let deliveries = service.received.lock().unwrap().deliveries.clone();
     let mut usage = Usage {
         time_basis: Basis::LastUsed,
@@ -746,16 +985,16 @@ pub(crate) fn received_usage() -> io::Result<Usage> {
     for (id, nodes) in &deliveries {
         for (index, node) in nodes.iter().enumerate().filter(|(_, n)| !n.deleted && !n.directory) {
             let path = service.root.join(&node.path);
-            let identity = service.disk_identity(&path);
-            if !identity
-                .as_ref()
-                .is_ok_and(|(owner, slot, _)| owner == id && *slot == index)
-            {
+            let Ok((owner, slot, resident, length)) = service.disk_status(&path) else {
+                usage.incomplete = true;
+                continue;
+            };
+            if owner != *id || slot != index {
                 usage.incomplete = true;
                 continue;
             }
-            if !node.life.materialized || !identity.as_ref().is_ok_and(|(_, _, full)| *full) {
-                usage.incomplete |= identity.is_ok_and(|(_, _, full)| full);
+            if resident < length as i64 || resident < node.length as i64 {
+                usage.incomplete |= resident >= length as i64;
                 continue;
             }
             match std::fs::symlink_metadata(&path).and_then(|m| crate::cache::allocated(&path, &m)) {
@@ -1111,6 +1350,10 @@ pub(super) unsafe extern "system" fn renamed(info: *const CF_CALLBACK_INFO, para
             return;
         };
         let Some(new) = relative_path(&service.root, &new) else {
+            tracing::debug!("received move outside root observed");
+            service.queue.change(|work| {
+                work.paths.insert(old);
+            });
             return;
         };
         let mut journal = service.received.lock().unwrap();
@@ -1126,7 +1369,9 @@ pub(super) unsafe extern "system" fn renamed(info: *const CF_CALLBACK_INFO, para
                 source.base = new.join(tail);
             }
         }
+        journal.dirty.set(true);
         drop(journal);
+        service.queue.change(|work| work.flush = true);
         for delivery in service.deliveries.lock().unwrap().values() {
             for path in delivery.native_paths.lock().unwrap().iter_mut() {
                 if let Ok(tail) = path.strip_prefix(service.root.join(&old)) {
@@ -1286,6 +1531,23 @@ pub(super) unsafe extern "system" fn dehydrating(info: *const CF_CALLBACK_INFO, 
         let _ = (service.api.execute)(&op, &mut params);
     }
 }
+pub(super) unsafe extern "system" fn dehydrated(info: *const CF_CALLBACK_INFO, _: *const CF_CALLBACK_PARAMETERS) {
+    // SAFETY: the context and identity are live for this CF notification.
+    unsafe {
+        let info = &*info;
+        if let Some(service) = (&*info.CallbackContext.cast::<Weak<Service>>()).upgrade()
+            && info.FileIdentityLength == 16
+            && !info.FileIdentity.is_null()
+        {
+            let bytes = std::slice::from_raw_parts(info.FileIdentity.cast::<u8>(), 16);
+            let id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let index = u64::from_le_bytes(bytes[8..].try_into().unwrap()) as usize;
+            service.queue.change(|work| {
+                work.slots.insert((id, index));
+            });
+        }
+    }
+}
 pub(super) unsafe fn deleted_path(info: *const CF_CALLBACK_INFO) {
     // SAFETY: all pointers refer to this cfapi notification.
     unsafe {
@@ -1299,10 +1561,24 @@ pub(super) unsafe fn deleted_path(info: *const CF_CALLBACK_INFO) {
         let Some(relative) = relative_path(&service.root, &path) else {
             return;
         };
+        // A late path-only notification may refer to an earlier occupant.
+        // Without its identity, let the worker verify the old names first.
+        if info.FileIdentityLength != 16 || info.FileIdentity.is_null() {
+            service.queue.change(|work| {
+                work.paths.insert(relative);
+            });
+            return;
+        }
+        let identity = std::slice::from_raw_parts(info.FileIdentity.cast::<u8>(), 16);
+        let owner = u64::from_le_bytes(identity[..8].try_into().unwrap());
+        let slot = u64::from_le_bytes(identity[8..].try_into().unwrap()) as usize;
         let mut changed = Vec::new();
         {
             let mut journal = service.received.lock().unwrap();
             for (id, nodes) in &mut journal.deliveries {
+                if *id != owner || (slot != usize::MAX && nodes.get(slot).is_none_or(|node| node.path != relative)) {
+                    continue;
+                }
                 for (index, node) in nodes.iter_mut().enumerate() {
                     if node.path.starts_with(&relative) {
                         node.deleted = true;
@@ -1310,7 +1586,18 @@ pub(super) unsafe fn deleted_path(info: *const CF_CALLBACK_INFO) {
                     }
                 }
             }
+            if !changed.is_empty() {
+                journal.cleanup_complete.extend(changed.iter().copied());
+                journal.dirty.set(true);
+            }
         }
+        service.queue.change(|work| {
+            if changed.is_empty() {
+                work.paths.insert(relative);
+            } else {
+                work.batches.insert(owner);
+            }
+        });
         let deliveries = service.deliveries.lock().unwrap();
         for (id, index) in changed {
             if let Some(delivery) = deliveries.get(&id)
@@ -1334,13 +1621,26 @@ impl Service {
             .is_ok_and(|(owner, slot, _)| owner == id && slot == index)
     }
     pub(super) fn disk_identity(&self, path: &Path) -> io::Result<(u64, usize, bool)> {
-        let meta = std::fs::symlink_metadata(path)?;
+        let (id, index, resident, len) = self.disk_status(path)?;
+        Ok((id, index, resident >= len as i64))
+    }
+    fn disk_status(&self, path: &Path) -> io::Result<(u64, usize, i64, u64)> {
         let file = std::fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?;
-        self.handle_identity(file.as_raw_handle(), meta.len())
+        let length = file.metadata()?.len();
+        let (id, index, resident) = self
+            .handle_status(file.as_raw_handle(), HydrationTrace::default())
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    io::Error::other(error)
+                } else {
+                    error
+                }
+            })?;
+        Ok((id, index, resident, length))
     }
     pub(super) fn handle_identity(&self, handle: HANDLE, length: u64) -> io::Result<(u64, usize, bool)> {
         self.handle_identity_traced(handle, length, HydrationTrace::default())
@@ -1351,6 +1651,10 @@ impl Service {
         length: u64,
         trace: HydrationTrace,
     ) -> io::Result<(u64, usize, bool)> {
+        let (id, index, resident) = self.handle_status(handle, trace)?;
+        Ok((id, index, resident >= length as i64))
+    }
+    fn handle_status(&self, handle: HANDLE, trace: HydrationTrace) -> io::Result<(u64, usize, i64)> {
         let mut buffer = [0u64; 1024];
         let mut returned = 0;
         // SAFETY: aligned output covers the header and our fixed 16-byte identity.
@@ -1373,7 +1677,7 @@ impl Service {
         Ok((
             u64::from_le_bytes(bytes[..8].try_into().unwrap()),
             u64::from_le_bytes(bytes[8..].try_into().unwrap()) as usize,
-            info.OnDiskDataSize >= length as i64,
+            info.OnDiskDataSize,
         ))
     }
     /// Runs once before publishing CURRENT. Only an owned batch identity permits
@@ -1382,6 +1686,7 @@ impl Service {
         let _mutation = crate::cache::Mutation(&self.root);
         {
             let mut journal = self.received.lock().unwrap();
+            journal.queue = Arc::downgrade(&self.queue);
             let provisional: Vec<_> = journal
                 .sources
                 .iter()
@@ -1389,8 +1694,15 @@ impl Service {
                 .map(|(id, _)| *id)
                 .collect();
             journal.cancelled.extend(provisional);
-            journal.save(&self.root)?;
+            // The prior file may already be at the cap. Reconcile and compact
+            // before serializing resumed timestamps and provisional cancellations.
+            journal.dirty.set(true);
         }
+        let mut changes = maintenance::Changes {
+            full: true,
+            policy: received::setting().days() != 0,
+            ..Default::default()
+        };
         for source in std::fs::read_dir(&self.root)?.flatten() {
             if !source.file_type()?.is_dir() && !crate::cache::is_link(&source.metadata()?) {
                 continue;
@@ -1407,7 +1719,7 @@ impl Service {
                 let Ok((id, index, _)) = self.disk_identity(&batch_path) else {
                     continue;
                 };
-                if index != usize::MAX {
+                if index != usize::MAX || self.received.lock().unwrap().retired.contains(&id) {
                     continue;
                 }
                 let mut found = BTreeMap::new();
@@ -1415,14 +1727,18 @@ impl Service {
                 while let Some(parent) = queue.pop() {
                     for child in std::fs::read_dir(parent)?.flatten() {
                         let path = child.path();
-                        let meta = std::fs::symlink_metadata(&path)?;
-                        let Ok((owner, index, full)) = self.disk_identity(&path) else {
+                        let Ok((owner, index, resident, length)) = self.disk_status(&path) else {
                             continue;
                         };
                         if owner != id || index >= crate::model::MAX_DISCOVERED_NODES {
                             continue;
                         }
-                        let directory = meta.is_dir();
+                        let directory = child.file_type()?.is_dir();
+                        let full = resident >= length as i64;
+                        let relative = path.strip_prefix(&self.root).map_err(io::Error::other)?.to_owned();
+                        changes
+                            .discovered
+                            .insert((id, index), (relative.clone(), resident, length));
                         // Enumerating a partial native directory here would pull
                         // the remote source during startup. Its durable catalog
                         // already records every previously discovered child.
@@ -1441,7 +1757,7 @@ impl Service {
                         found.insert(
                             index,
                             Node {
-                                path: path.strip_prefix(&self.root).map_err(io::Error::other)?.into(),
+                                path: relative,
                                 life,
                                 directory,
                                 deleted: false,
@@ -1449,7 +1765,7 @@ impl Service {
                                 local_final: false,
                                 renamed_locally: false,
                                 handed_off: full && !directory,
-                                length: meta.len(),
+                                length,
                             },
                         );
                     }
@@ -1468,8 +1784,7 @@ impl Service {
             let _ = std::fs::remove_dir(&source_path);
         }
         self.restore_linked_deliveries()?;
-        self.received.lock().unwrap().save(&self.root)?;
-        self.received_sweep();
+        self.reconcile(changes, Instant::now());
         Ok(())
     }
 
@@ -1535,7 +1850,7 @@ impl Service {
                 .map(|(index, _)| native_paths[index].clone())
                 .collect();
             let delivery = Arc::new(Delivery {
-                service: self.context.as_ref().clone(),
+                service: self.context.clone(),
                 population: Mutex::new(()),
                 population_requests: Mutex::new(HashMap::new()),
                 download: OnceLock::new(),
@@ -1575,100 +1890,97 @@ impl Service {
         }
         Ok(())
     }
-    fn prune_empty_received(&self) {
-        let (deliveries, complete) = {
+    fn prune_empty_received(&self, id: u64, policy: bool) {
+        let (nodes, complete, cancelled) = {
             let journal = self.received.lock().unwrap();
-            (journal.deliveries.clone(), journal.cleanup_complete.clone())
-        };
-        for (id, nodes) in &deliveries {
-            // Empty directory deliveries are received items too; preserve them
-            // by default and apply the explicit age policy without recursion.
-            let cancelled = {
-                let journal = self.received.lock().unwrap();
-                if journal.cleanup_complete.contains(&(*id, usize::MAX)) {
-                    continue;
-                }
-                journal.cancelled.contains(id)
+            let Some(nodes) = journal.deliveries.get(&id) else {
+                return;
             };
-            if !cancelled
-                && nodes.iter().all(|n| n.directory)
-                && nodes.iter().any(|n| {
-                    !n.deleted && received::setting().days() == 0
-                        || !n.deleted
-                            && received::now().saturating_sub(n.life.last_used)
-                                < received::setting().days() * received::DAY
-                })
+            if journal.cleanup_complete.contains(&(id, usize::MAX))
+                || nodes.iter().any(|node| !node.directory && !node.deleted)
             {
-                continue;
+                return;
             }
-            if nodes.iter().any(|n| !n.directory && !n.deleted) {
-                continue;
-            }
-            let live = self.deliveries.lock().unwrap().get(id).cloned();
-            {
-                let mut journal = self.received.lock().unwrap();
-                if live
-                    .as_ref()
-                    .is_some_and(|delivery| delivery.readers.load(Ordering::Acquire) != 0)
-                    || journal.has_open_received_item(*id)
-                    || journal.cleanup_inflight.iter().any(|(owner, _)| owner == id)
-                {
-                    continue;
-                }
-                journal.cleanup_inflight.insert((*id, usize::MAX));
-            }
-            // A batch may mix an empty selection with a nonempty selection.
-            // Finishing/moving the latter's last file does not consume the former.
-            // Preserve each originally empty directory under its own age policy;
-            // only former file ancestors are synthetic empty-parent cleanup.
-            // Paths are journal identities, not filesystem enumeration/following.
-            let file_paths: std::collections::BTreeSet<_> = nodes
+            let complete = journal
+                .cleanup_complete
                 .iter()
-                .filter(|node| !node.directory)
-                .map(|node| node.path.clone())
-                .collect();
-            let now = received::now();
-            let days = received::setting().days();
-            let mut dirs: Vec<_> = nodes
-                .iter()
-                .enumerate()
-                .filter(|(index, node)| {
-                    node.directory
-                        && !complete.contains(&(*id, *index))
-                        && (cancelled
-                            || days != 0
-                                && now.saturating_sub(node.life.last_used) >= days * received::DAY
-                                && !self.received.lock().unwrap().refetchable(*id, *index)
-                            || file_paths
-                                .range(node.path.clone()..)
-                                .next()
-                                .is_some_and(|path| path.starts_with(&node.path)))
-                })
-                .map(|(index, node)| (self.root.join(&node.path), index))
-                .collect();
-            if let Some(node) = nodes.first() {
-                let batch: PathBuf = node.path.components().take(2).collect();
-                dirs.push((self.root.join(batch), usize::MAX));
-            }
-            dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-            dirs.dedup();
-            for (path, index) in dirs {
-                let result = exclusive_delete_handle(&self.api, &path, |handle| {
-                    self.handle_identity(handle, 0)
-                        .is_ok_and(|(owner, slot, _)| owner == *id && slot == index)
-                });
-                if cleanup_finished(&result) {
-                    self.cleanup_done(*id, index, &path);
-                }
-            }
-            self.received
-                .lock()
-                .unwrap()
-                .cleanup_inflight
-                .remove(&(*id, usize::MAX));
-            // The plain source grouping directory has no native identity. Leave
-            // an empty group rather than unlink a possible replacement by path.
+                .filter_map(|(owner, index)| (*owner == id).then_some(*index))
+                .collect::<HashSet<_>>();
+            (nodes.clone(), complete, journal.cancelled.contains(&id))
+        };
+        let days = if policy { received::setting().days() } else { 0 };
+        if !cancelled
+            && nodes.iter().all(|n| n.directory)
+            && nodes.iter().any(|n| {
+                !n.deleted && (days == 0 || received::now().saturating_sub(n.life.last_used) < days * received::DAY)
+            })
+        {
+            return;
         }
+        let live = self.deliveries.lock().unwrap().get(&id).cloned();
+        {
+            let mut journal = self.received.lock().unwrap();
+            if live
+                .as_ref()
+                .is_some_and(|delivery| delivery.readers.load(Ordering::Acquire) != 0)
+                || journal.has_open_received_item(id)
+                || journal.cleanup_inflight.iter().any(|(owner, _)| *owner == id)
+            {
+                return;
+            }
+            journal.cleanup_inflight.insert((id, usize::MAX));
+        }
+        // A batch may mix an empty selection with a nonempty selection.
+        // Finishing/moving the latter's last file does not consume the former.
+        // Preserve each originally empty directory under its own age policy;
+        // only former file ancestors are synthetic empty-parent cleanup.
+        // Paths are journal identities, not filesystem enumeration/following.
+        let file_paths: std::collections::BTreeSet<_> = nodes
+            .iter()
+            .filter(|node| !node.directory)
+            .map(|node| node.path.clone())
+            .collect();
+        let now = received::now();
+
+        let mut dirs: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(index, node)| {
+                node.directory
+                    && !complete.contains(index)
+                    && (cancelled
+                        || days != 0
+                            && now.saturating_sub(node.life.last_used) >= days * received::DAY
+                            && !self.received.lock().unwrap().refetchable(id, *index)
+                        || file_paths
+                            .range(node.path.clone()..)
+                            .next()
+                            .is_some_and(|path| path.starts_with(&node.path)))
+            })
+            .map(|(index, node)| (self.root.join(&node.path), index))
+            .collect();
+        if let Some(node) = nodes.first() {
+            let batch: PathBuf = node.path.components().take(2).collect();
+            dirs.push((self.root.join(batch), usize::MAX));
+        }
+        dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        dirs.dedup();
+        for (path, index) in dirs {
+            let result = exclusive_delete_handle(&self.api, &path, |handle| {
+                self.handle_identity(handle, 0)
+                    .is_ok_and(|(owner, slot, _)| owner == id && slot == index)
+            });
+            if cleanup_finished(&result) {
+                self.cleanup_done(id, index, &path);
+            } else if result.is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)) {
+                self.queue.retry(|work| {
+                    work.batches.insert(id);
+                });
+            }
+        }
+        self.received.lock().unwrap().cleanup_inflight.remove(&(id, usize::MAX));
+        // The plain source grouping directory has no native identity. Leave
+        // an empty group rather than unlink a possible replacement by path.
     }
     pub(super) fn cleanup_done(&self, id: u64, index: usize, path: &Path) {
         let mut journal = self.received.lock().unwrap();
@@ -1678,7 +1990,10 @@ impl Service {
             }
             node.deleted = true;
         }
-        journal.cleanup_complete.insert((id, index));
+        if journal.deliveries.contains_key(&id) {
+            journal.cleanup_complete.insert((id, index));
+            journal.dirty.set(true);
+        }
     }
 }
 

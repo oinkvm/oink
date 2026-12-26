@@ -102,6 +102,7 @@ mod tests {
             phase,
             progress: 0.2,
             velocity: 0.0,
+            inverted: None,
         }
     }
     #[test]

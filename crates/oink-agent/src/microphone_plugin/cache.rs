@@ -69,6 +69,12 @@ impl Cache {
         state.in_flight = false;
         // A query started before an operation must never overwrite its result.
         if state.generation == generation && !state.operation_pending {
+            // A failed Windows inspection is not a removal. Publish its
+            // status, but keep the last known endpoint until a valid result.
+            #[cfg(any(windows, test))]
+            if value.status.error_kind == Some(MicrophonePluginErrorKind::QueryFailed) {
+                value.render_id.clone_from(&state.value.render_id);
+            }
             state.value = value;
         }
     }
@@ -200,6 +206,16 @@ mod tests {
         };
         cache.refresh(ready);
         assert!(cache.snapshot().feed_loaded);
+        assert_eq!(cache.state.lock().unwrap().value.render_id.as_deref(), Some("fixture"));
+        cache.refresh(|| {
+            MicrophonePluginStatus {
+                state: MicrophonePluginState::Error,
+                error_kind: Some(MicrophonePluginErrorKind::QueryFailed),
+                ..Default::default()
+            }
+            .into()
+        });
+        assert_eq!(cache.snapshot().state, MicrophonePluginState::Error);
         assert_eq!(cache.state.lock().unwrap().value.render_id.as_deref(), Some("fixture"));
         cache.begin(Action::Uninstall).unwrap();
         cache.refresh(|| panic!("pending operation cannot publish partial inspection"));

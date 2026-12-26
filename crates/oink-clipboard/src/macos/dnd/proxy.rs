@@ -4,6 +4,7 @@ use super::*;
 use crate::content::{self, namespace::Namespace};
 use crate::macos::gate;
 use crate::model::{FileNode, NativeFormat, NodeId, NodeKind, RepresentationData, Unavailable};
+use objc2::{Message, rc::Weak};
 use objc2_app_kit::{NSPasteboardItemDataProvider, NSPasteboardType};
 #[cfg(all(test, debug_assertions))]
 use oink_foundation::content::OfferId;
@@ -230,6 +231,9 @@ struct ModernIvars {
     extra_types: Option<Vec<String>>,
     link_drag: bool,
     _delegate: Retained<Delegate>,
+    // The companion item this provider serves, set once when it is created
+    // (companion_item). Weak: the item retains this provider.
+    item: OnceLock<Weak<NSPasteboardItem>>,
 }
 define_class!(
     #[unsafe(super(NSFilePromiseProvider))]
@@ -239,8 +243,17 @@ define_class!(
     unsafe impl NSObjectProtocol for Modern {}
     unsafe impl NSPasteboardItemDataProvider for Modern {
         #[unsafe(method(pasteboard:item:provideDataForType:))]
-        fn provide(&self, board: Option<&NSPasteboard>, item: &NSPasteboardItem, ty: &NSPasteboardType) {
-            if self.ivars().link_drag && ty.to_string() == FILE_URL_PROMISE {
+        fn provide(&self, board: Option<&NSPasteboard>, callback_item: *mut NSPasteboardItem, ty: &NSPasteboardType) {
+            // A late promise can carry a newer publication's item or a freed
+            // one: never touch the callback's pointer, serve only the companion
+            // item this provider was registered on, held across the receive
+            // and the setter. Only companion_item registers this provider, so
+            // an unset item is ignored as well. See pasteboard::promised_item.
+            let this = self.retain();
+            let Some(item) = super::super::pasteboard::promised_item(this.ivars().item.get(), callback_item) else {
+                return;
+            };
+            if this.ivars().link_drag && ty.to_string() == FILE_URL_PROMISE {
                 let result = (|| {
                     // Pasteboard Manager supplies this receiver-local context
                     // only for a real promise read with a paste destination.
@@ -251,7 +264,7 @@ define_class!(
                         .and_then(|url| url.path())
                         .map(|path| PathBuf::from(path.to_string()))
                         .ok_or(io::ErrorKind::InvalidData)?;
-                    let names = self.ivars()._delegate.ivars().proxy.receive(&destination)?;
+                    let names = this.ivars()._delegate.ivars().proxy.receive(&destination)?;
                     if names.len() != 1 {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
@@ -268,9 +281,9 @@ define_class!(
                         "native linked file promise delivery failed"
                     ),
                 }
-            } else if let Some(value) = self.pasteboardPropertyListForType(ty) {
+            } else if let Some(value) = this.pasteboardPropertyListForType(ty) {
                 let _turn = gate::enter();
-                set_property(item, ty, &value);
+                set_property(&item, ty, &value);
             }
         }
     }
@@ -364,11 +377,36 @@ define_class!(
 );
 
 impl Modern {
+    fn provider(ivars: ModernIvars, candidate: &str) -> io::Result<Retained<Self>> {
+        // Launch Services synthesizes dyn.* identifiers for unknown extensions.
+        // AppKit raises NSInvalidArgumentException for them (and for any other
+        // identifier this Mac does not declare) in initWithFileType:delegate:,
+        // even when lookup succeeded: seen on macOS 26.6.2 and 27.0.1.
+        // Peer-supplied identifiers must therefore also be declared locally.
+        // SAFETY: this is a registry query on a live CFString.
+        #[allow(deprecated)]
+        let declared =
+            unsafe { objc2_core_services::UTTypeIsDeclared(&objc2_core_foundation::CFString::from_str(candidate)) };
+        let ty = NSString::from_str(if declared { candidate } else { "public.data" });
+        let delegate = ivars._delegate.clone();
+        let this = Self::alloc().set_ivars(ivars);
+        // SAFETY: ivars retain the delegate. Catch the native initializer's
+        // exception here before it can reach the blocking task's panic handler.
+        let writer: Option<Retained<Self>> = super::super::pasteboard::item_call(|| unsafe {
+            msg_send![super(this), initWithFileType: &*ty, delegate: ProtocolObject::<dyn NSFilePromiseProviderDelegate>::from_ref(&*delegate)]
+        })?;
+        writer.ok_or_else(|| content::unavailable(Unavailable::InvalidData))
+    }
+
     fn companion_item(this: Retained<Self>, board: &NSPasteboard) -> io::Result<Retained<CompanionItem>> {
         let item = CompanionItem::alloc().set_ivars(this.clone());
         // SAFETY: initialize the NSPasteboardItem subclass with its retained
         // native promise provider/delegate. It must outlive receiver requests.
         let item: Retained<CompanionItem> = unsafe { msg_send![super(item), init] };
+        this.ivars()
+            .item
+            .set(Weak::new(&item))
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         for ty in this.writableTypesForPasteboard(board) {
             let ok = if this
                 .writingOptionsForType_pasteboard(&ty, board)
@@ -466,6 +504,8 @@ struct LegacyIvars {
     extra: Retained<ProtocolObject<dyn NSPasteboardWriting>>,
     proxy: Arc<Proxy>,
     values: Vec<(String, Vec<u8>)>,
+    // The item this provider was registered on. Weak: the item retains it.
+    item: Weak<NSPasteboardItem>,
 }
 define_class!(
     #[unsafe(super(NSObject))]
@@ -475,9 +515,17 @@ define_class!(
     unsafe impl NSObjectProtocol for Legacy {}
     unsafe impl NSPasteboardItemDataProvider for Legacy {
         #[unsafe(method(pasteboard:item:provideDataForType:))]
-        fn provide(&self, board: Option<&NSPasteboard>, item: &NSPasteboardItem, ty: &NSString) {
+        fn provide(&self, board: Option<&NSPasteboard>, callback_item: *mut NSPasteboardItem, ty: &NSString) {
+            // A late promise can carry a newer publication's item or a freed
+            // one: never touch the callback's pointer, serve only our own
+            // registered item, held across the receive and the setter. See
+            // pasteboard::promised_item.
+            let this = self.retain();
+            let Some(item) = super::super::pasteboard::promised_item(Some(&this.ivars().item), callback_item) else {
+                return;
+            };
             let name = ty.to_string();
-            if let Some((_, bytes)) = self.ivars().values.iter().find(|(name, _)| name == &ty.to_string()) {
+            if let Some((_, bytes)) = this.ivars().values.iter().find(|(name, _)| name == &ty.to_string()) {
                 if name == "NSFilesPromisePboardType" || name == "Apple files promise pasteboard type" {
                     let _turn = gate::enter();
                     item.setData_forType(&NSData::with_bytes(bytes), ty);
@@ -490,7 +538,7 @@ define_class!(
                         .and_then(|url| url.path())
                         .map(|path| PathBuf::from(path.to_string()))
                         .ok_or(io::ErrorKind::InvalidData)?;
-                    let names = self.ivars().proxy.receive(&destination)?;
+                    let names = this.ivars().proxy.receive(&destination)?;
                     if names.len() != 1 {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
@@ -503,7 +551,7 @@ define_class!(
                     }
                     Err(_) => tracing::warn!("native legacy promise delivery failed"),
                 }
-            } else if let Some(value) = self.ivars().extra.pasteboardPropertyListForType(ty) {
+            } else if let Some(value) = this.ivars().extra.pasteboardPropertyListForType(ty) {
                 let _turn = gate::enter();
                 // NSData is already the native byte representation. Passing it
                 // through setPropertyList wraps it in a binary plist and changes
@@ -522,6 +570,14 @@ define_class!(
         }
     }
 );
+
+impl Legacy {
+    fn new(ivars: LegacyIvars) -> Retained<Self> {
+        let provider = Self::alloc().set_ivars(ivars);
+        // SAFETY: initialize NSObject with valid retained ivars.
+        unsafe { msg_send![super(provider), init] }
+    }
+}
 
 type Writers = Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>>;
 pub(in crate::macos) fn wrap(
@@ -582,7 +638,7 @@ pub(in crate::macos) fn wrap_with_urls(
             let ty = std::str::from_utf8(ty)
                 .ok()
                 .filter(|ty| !ty.is_empty())
-                .ok_or(io::ErrorKind::InvalidData)?;
+                .ok_or_else(|| content::unavailable(Unavailable::InvalidData))?;
             let queue = NSOperationQueue::new();
             queue.setMaxConcurrentOperationCount(4);
             let delegate = Delegate::alloc().set_ivars(DelegateIvars {
@@ -591,23 +647,23 @@ pub(in crate::macos) fn wrap_with_urls(
             });
             // SAFETY: initialize the NSObject subclass and its valid Rust ivars.
             let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
-            let this = Modern::alloc().set_ivars(ModernIvars {
-                extra,
-                controls: controls.iter().map(|(name, _)| name.clone()).collect(),
-                extra_types: None,
-                link_drag: false,
-                _delegate: delegate.clone(),
-            });
-            // SAFETY: Modern's ivars retain the native delegate for its whole lifetime.
-            let writer: Retained<Modern> = unsafe {
-                msg_send![super(this), initWithFileType: &*NSString::from_str(ty), delegate: ProtocolObject::<dyn NSFilePromiseProviderDelegate>::from_ref(&*delegate)]
-            };
+            let writer = Modern::provider(
+                ModernIvars {
+                    extra,
+                    controls: controls.iter().map(|(name, _)| name.clone()).collect(),
+                    extra_types: None,
+                    link_drag: false,
+                    _delegate: delegate,
+                    item: OnceLock::new(),
+                },
+                ty,
+            )?;
             // As in wrap_virtual below, AppKit 26.6.2 needs an item relay for
             // a clipboard promise's lazy companions. Drag retains its writer.
             if urls.is_some() {
                 let board = NSPasteboard::pasteboardWithUniqueName();
                 output.push(ProtocolObject::from_retained(
-                    Modern::companion_item(writer, &board)?.into_super(),
+                    super::super::pasteboard::item_call(|| Modern::companion_item(writer, &board))??.into_super(),
                 ));
             } else {
                 output.push(ProtocolObject::from_retained(writer));
@@ -615,14 +671,13 @@ pub(in crate::macos) fn wrap_with_urls(
         } else {
             let board = NSPasteboard::pasteboardWithUniqueName();
             let types = extra.writableTypesForPasteboard(&board);
-            let provider = Legacy::alloc().set_ivars(LegacyIvars {
+            let item = NSPasteboardItem::new();
+            let provider = Legacy::new(LegacyIvars {
                 extra,
                 proxy: proxy.clone(),
                 values: controls,
+                item: Weak::new(&item),
             });
-            // SAFETY: initialize NSObject with valid retained ivars.
-            let provider: Retained<Legacy> = unsafe { msg_send![super(provider), init] };
-            let item = NSPasteboardItem::new();
             if !item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -775,7 +830,7 @@ mod tests {
         );
     }
     #[test]
-    fn foreign_virtual_file_offers_promise_and_url_from_the_same_received_copy() {
+    fn unknown_extension_offers_declared_promise_and_url_from_the_same_received_copy() {
         use crate::content::Provider;
         use crate::model::{ContentItem, Inventory, Medium, Representation, RepresentationId};
         use oink_foundation::clipboard::ClipPlatform;
@@ -843,7 +898,7 @@ mod tests {
         }
         objc2::rc::autoreleasepool(|_| {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("received.txt");
+            let path = dir.path().join("received.oink78unknownextension");
             fs::write(&path, b"only received bytes").unwrap();
             let reads = Arc::new(AtomicUsize::new(0));
             let files: Arc<dyn Namespace> = Arc::new(Received {
@@ -904,6 +959,8 @@ mod tests {
                     let native = super::super::super::content::writers(&spec, &urls).unwrap();
                     let (native, _) = wrap(&spec, native).unwrap();
                     let modern = native[0].clone().downcast::<Modern>().unwrap();
+                    assert!(file_type(&spec.inventory.roots[0]).starts_with("dyn."));
+                    assert_eq!(modern.fileType().to_string(), "public.data");
                     let target = dir.path().join("promised.txt");
                     let target_url = NSURL::fileURLWithPath(&NSString::from_str(&target.to_string_lossy()));
                     let complete = Arc::new(AtomicBool::new(false));
@@ -1252,18 +1309,17 @@ fn wrap_virtual(
         });
         // SAFETY: initialize NSObject with valid retained Rust ivars.
         let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
-        let this = Modern::alloc().set_ivars(ModernIvars {
-            extra,
-            controls: Vec::new(),
-            extra_types: Some(extra_types),
-            link_drag,
-            _delegate: delegate.clone(),
-        });
-        let ty = file_type(root);
-        // SAFETY: the native writer owns its weak delegate through Rust ivars.
-        let writer: Retained<Modern> = unsafe {
-            msg_send![super(this), initWithFileType: &*NSString::from_str(&ty), delegate: ProtocolObject::<dyn NSFilePromiseProviderDelegate>::from_ref(&*delegate)]
-        };
+        let writer = Modern::provider(
+            ModernIvars {
+                extra,
+                controls: Vec::new(),
+                extra_types: Some(extra_types),
+                link_drag,
+                _delegate: delegate,
+                item: OnceLock::new(),
+            },
+            &file_type(root),
+        )?;
         if link_drag || urls.is_some() {
             // Clipboard promises now also carry delayed file URLs. Publishing
             // an NSFilePromiseProvider directly declares companions but AppKit
@@ -1276,7 +1332,7 @@ fn wrap_virtual(
             // fulfilled only after the receiver supplies its paste location.
             // Finder/browser desktop acceptance remains a separate check.
             writers.push(ProtocolObject::from_retained(
-                Modern::companion_item(writer, &board)?.into_super(),
+                super::super::pasteboard::item_call(|| Modern::companion_item(writer, &board))??.into_super(),
             ));
         } else {
             writers.push(ProtocolObject::from_retained(writer));

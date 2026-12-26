@@ -18,69 +18,10 @@ pub(crate) const DATAGRAM_SEND_BUFFER: usize = 8 * 1024;
 /// 连接的发送窗口（已发出未确认 + 缓冲待发的数据，字节）。quinn 默认 10 MiB。
 pub(crate) const SEND_WINDOW: u64 = 2 * 1024 * 1024;
 
-/// The service classes used by product sockets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ServiceType {
-    Voice,
-    #[cfg(all(test, target_os = "macos"))]
-    BestEffort,
-}
-impl ServiceType {
-    #[cfg(target_os = "macos")]
-    fn net_service_type(self) -> i32 {
-        match self {
-            Self::Voice => 4,
-            #[cfg(test)]
-            Self::BestEffort => 0,
-        }
-    }
-}
-
-/// Set once while the socket is owned here. Low uses separate TCP sockets.
-pub(crate) fn set_service_type(sock: &std::net::UdpSocket, service: ServiceType) {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        let v: libc::c_int = service.net_service_type();
-        // SAFETY: sock owns a live descriptor and v is an initialized c_int.
-        let r = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                0x1116,
-                (&v as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if r != 0 {
-            tracing::warn!(
-                "设置 QUIC 套接字服务类型 {service:?} 失败：{}",
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (sock, service); // Windows needs qWAVE or group policy.
-}
-
-/// 读回套接字当前的服务类型（测试用）。
-#[cfg(all(test, target_os = "macos"))]
-fn read_service_type(sock: &std::net::UdpSocket) -> i32 {
-    use std::os::fd::AsRawFd;
-    let mut v: libc::c_int = -1;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: 有效的套接字描述符；`len` 是输出缓冲的长度。
-    unsafe {
-        libc::getsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_SOCKET,
-            0x1116,
-            (&mut v as *mut libc::c_int).cast(),
-            &mut len,
-        );
-    }
-    v
-}
+#[cfg(target_os = "macos")]
+mod priority;
+#[cfg(target_os = "macos")]
+pub use priority::{AudioPriority, NetworkPriority};
 
 #[cfg(any(target_os = "macos", test))]
 mod datagram;
@@ -151,12 +92,31 @@ fn send_error(error: std::io::Error, destination: std::net::SocketAddr) -> std::
         std::io::Error::new(error.kind(), SendError { destination, error })
     }
 }
+#[cfg(windows)]
+const MESSAGE_TOO_LONG: i32 = 10040; // WSAEMSGSIZE
+#[cfg(target_os = "macos")]
+const MESSAGE_TOO_LONG: i32 = libc::EMSGSIZE;
+
 impl quinn::AsyncUdpSocket for DestinationSocket {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
         self.0.clone().create_io_poller()
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
-        self.0.try_send(transmit).map_err(|e| {
+        let result = self.0.try_send(transmit);
+        // A 1280-byte IPv4 path carries 1252 UDP bytes. Quinn starts at 1200
+        // and probes above that. A local size rejection must look like a lost
+        // packet so Quinn can lower the probe size. In particular, a connected
+        // manual lookup would otherwise record a terminal error and close.
+        // Use the individual datagram size for a segmented transmit. Failure
+        // even at QUIC's minimum payload is still terminal for a manual lookup.
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Err(error) = &result
+            && error.raw_os_error() == Some(MESSAGE_TOO_LONG)
+            && transmit.segment_size.unwrap_or(transmit.contents.len()) > 1200
+        {
+            return Ok(());
+        }
+        result.map_err(|e| {
             if let Some(errors) = &self.1 {
                 errors
                     .lock()
@@ -188,45 +148,51 @@ impl quinn::AsyncUdpSocket for DestinationSocket {
     }
 }
 
-/// EF protects interactive traffic under TCP bulk load. Unmarked TCP roughly
-/// doubled p99; BK protected input but cost 35% single-stream throughput.
-/// AP queue mapping is not inferred from DSCP.
-/// Verified unprivileged on macOS 14.7.8 / 26.6.2, both directions in IP captures.
-/// AP WMM mapping and other routers are NOT proven. Service types stay VO / BE.
-/// Quinn's per-packet TOS contains only ECN and overwrites socket-level DSCP;
-/// therefore the Darwin sendmsg adapter combines EF with ECN on every datagram.
-/// Receive processing, ECN, TLS and the AP input/audio route stay unchanged.
-/// Windows documents QoS APIs, not IP_TOS, as the supported marking interface.
-/// Windows 11 build 26200 does retain socket TOS/TCLASS on loopback, even with a
-/// limited token; that does not establish NIC egress or Quinn per-packet marking.
-/// No Windows marking is configured here. Arbitrary QOSSetOutgoingDSCPValue needs
-/// Administrators/Network Configuration Operators.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn wrap_udp_socket(socket: std::net::UdpSocket) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
-    Ok(Arc::new(DestinationSocket(wrap_udp_socket_inner(socket)?, None)))
-}
 pub(crate) fn observe_udp_socket(
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     errors: SendErrors,
 ) -> Arc<dyn quinn::AsyncUdpSocket> {
     Arc::new(DestinationSocket(inner, Some(errors)))
 }
+/// EF protects interactive traffic under TCP bulk load. Unmarked TCP roughly
+/// doubled p99; BK protected input but cost 35% single-stream throughput.
+/// AP queue mapping is not inferred from DSCP.
+/// Verified unprivileged on macOS 14.7.8 / 26.6.2, both directions in IP captures.
+/// AP WMM mapping and other routers are NOT proven. On macOS 27.2.1 either VO or EF alone
+/// shrank unrelated TCP receive windows even during idle keepalives. Keep the
+/// socket BE and request both per message only during input or audio forwarding.
+/// Quinn's per-packet TOS contains only ECN and overwrites socket-level DSCP;
+/// therefore the Darwin sendmsg adapter combines EF with ECN on marked datagrams.
+/// Receive processing, ECN, TLS and the AP input/audio route stay unchanged.
+/// Windows documents QoS APIs, not IP_TOS, as the supported marking interface.
+/// Windows 11 build 26200 does retain socket TOS/TCLASS on loopback, even with a
+/// limited token; that does not establish NIC egress or Quinn per-packet marking.
+/// No Windows marking is configured here. Arbitrary QOSSetOutgoingDSCPValue needs
+/// Administrators/Network Configuration Operators.
 pub(crate) fn wrap_udp_socket_observed(
     socket: std::net::UdpSocket,
     errors: SendErrors,
+    #[cfg(target_os = "macos")] priority: Arc<NetworkPriority>,
 ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
     Ok(Arc::new(DestinationSocket(
-        wrap_udp_socket_inner(socket)?,
+        wrap_udp_socket_inner(
+            socket,
+            #[cfg(target_os = "macos")]
+            priority,
+        )?,
         Some(errors),
     )))
 }
 /// Manual lookups must surface native unreachability instead of treating it as
 /// packet loss until Quinn's idle timeout. This socket is dedicated/connected;
 /// the shared endpoint retains its existing transient-error recovery policy.
-pub(crate) fn wrap_probe_socket(socket: std::net::UdpSocket) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+pub(crate) fn wrap_probe_socket(
+    socket: std::net::UdpSocket,
+    #[cfg(target_os = "macos")] priority: Arc<NetworkPriority>,
+) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
     #[cfg(target_os = "macos")]
     {
-        udp::Socket::wrap_mode(socket, 46, true)
+        udp::Socket::wrap_mode(socket, priority, true)
     }
     #[cfg(windows)]
     {
@@ -237,10 +203,13 @@ pub(crate) fn wrap_probe_socket(socket: std::net::UdpSocket) -> std::io::Result<
         quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket)
     }
 }
-fn wrap_udp_socket_inner(socket: std::net::UdpSocket) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+fn wrap_udp_socket_inner(
+    socket: std::net::UdpSocket,
+    #[cfg(target_os = "macos")] priority: Arc<NetworkPriority>,
+) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
     #[cfg(target_os = "macos")]
     {
-        udp::Socket::wrap(socket, 46)
+        udp::Socket::wrap(socket, priority)
     }
     #[cfg(windows)]
     {
@@ -272,29 +241,19 @@ mod tests {
         );
         assert_eq!(error.to_string(), "would block");
     }
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn separate_sockets_keep_their_service_types() {
-        let interactive = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let bulk = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        set_service_type(&interactive, ServiceType::Voice);
-        set_service_type(&bulk, ServiceType::BestEffort);
-        assert_eq!(read_service_type(&interactive), 4);
-        assert_eq!(read_service_type(&bulk), 0);
-    }
 }
 
 #[cfg(test)]
 mod send_failure_tests {
     use super::*;
     #[derive(Debug)]
-    struct FailingSend;
+    struct FailingSend(fn() -> std::io::Error);
     impl quinn::AsyncUdpSocket for FailingSend {
         fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
             unreachable!("send-only fixture")
         }
         fn try_send(&self, _: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
-            Err(std::io::ErrorKind::NetworkUnreachable.into())
+            Err((self.0)())
         }
         fn poll_recv(
             &self,
@@ -311,7 +270,10 @@ mod send_failure_tests {
     #[test]
     fn observed_socket_preserves_terminal_error_and_records_destination() {
         let failures = SendErrors::default();
-        let socket = observe_udp_socket(Arc::new(FailingSend), failures.clone());
+        let socket = observe_udp_socket(
+            Arc::new(FailingSend(|| std::io::ErrorKind::NetworkUnreachable.into())),
+            failures.clone(),
+        );
         let destination = "127.0.0.1:47470".parse().unwrap();
         let error = socket
             .try_send(&quinn::udp::Transmit {
@@ -328,6 +290,30 @@ mod send_failure_tests {
         assert_eq!(failures.events.len(), 1);
         assert_eq!(failures.events[0].1, destination);
         assert_eq!(failures.dropped, 0);
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn size_rejection_at_minimum_udp_payload_is_terminal() {
+        let failures = SendErrors::default();
+        let socket = observe_udp_socket(
+            Arc::new(FailingSend(|| std::io::Error::from_raw_os_error(MESSAGE_TOO_LONG))),
+            failures.clone(),
+        );
+        for segment_size in [None, Some(1200)] {
+            let contents = vec![0; if segment_size.is_some() { 2400 } else { 1200 }];
+            assert!(
+                socket
+                    .try_send(&quinn::udp::Transmit {
+                        destination: "127.0.0.1:47470".parse().unwrap(),
+                        contents: &contents,
+                        ecn: None,
+                        segment_size,
+                        src_ip: None,
+                    })
+                    .is_err()
+            );
+        }
+        assert_eq!(failures.lock().unwrap().events.len(), 2);
     }
     #[test]
     fn error_observations_are_bounded_and_ignore_would_block() {

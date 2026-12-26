@@ -56,13 +56,25 @@ impl AsyncUdpSocket for FailingSocket {
 
 fn injected(wake: Arc<tokio::sync::Notify>) -> (Arc<Socket>, Arc<AtomicU8>) {
     let failure = Arc::new(AtomicU8::new(0));
-    let inner = crate::qos::wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+    let errors = crate::qos::SendErrors::default();
+    #[cfg(target_os = "macos")]
+    let priority = Arc::<crate::qos::NetworkPriority>::default();
+    let inner = crate::qos::wrap_udp_socket_observed(
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        errors.clone(),
+        #[cfg(target_os = "macos")]
+        priority.clone(),
+    )
+    .unwrap();
     let socket = Socket::wrap(
         Arc::new(FailingSocket {
             inner,
             failure: failure.clone(),
         }),
         wake,
+        errors,
+        #[cfg(target_os = "macos")]
+        priority,
     )
     .unwrap();
     (socket, failure)
@@ -99,10 +111,19 @@ async fn recovers(failure_kind: u8) {
             .unwrap();
     }
     wake.notified().await;
+    #[cfg(target_os = "macos")]
+    socket.priority.set_input(true);
     let replacement = socket
         .rebind(&recovering)
         .unwrap()
         .expect("EPIPE must rebind the endpoint");
+    assert!(Arc::ptr_eq(&replacement.send_errors, &socket.send_errors));
+    #[cfg(target_os = "macos")]
+    {
+        assert!(replacement.priority.marking());
+        socket.priority.set_enabled(false);
+        assert!(!replacement.priority.marking());
+    }
     assert_eq!(replacement.local_addr().unwrap(), address);
     assert_eq!(recovering.local_addr().unwrap(), address);
     assert_eq!(inbound.stable_id(), identity);
@@ -168,12 +189,24 @@ async fn failed_rebind_surfaces_error_without_retrying() {
     // An extra owner keeps the port occupied after the adapter releases its fd.
     let occupied = bound.try_clone().unwrap();
     let failure = Arc::new(AtomicU8::new(1));
+    let errors = crate::qos::SendErrors::default();
+    #[cfg(target_os = "macos")]
+    let priority = Arc::<crate::qos::NetworkPriority>::default();
     let socket = Socket::wrap(
         Arc::new(FailingSocket {
-            inner: crate::qos::wrap_udp_socket(bound).unwrap(),
+            inner: crate::qos::wrap_udp_socket_observed(
+                bound,
+                errors.clone(),
+                #[cfg(target_os = "macos")]
+                priority.clone(),
+            )
+            .unwrap(),
             failure,
         }),
         Arc::new(tokio::sync::Notify::new()),
+        errors,
+        #[cfg(target_os = "macos")]
+        priority,
     )
     .unwrap();
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
