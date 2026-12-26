@@ -2113,14 +2113,14 @@
       ]
     },
     {
-      "id": "cargo:cookie@0.18.2",
+      "id": "cargo:cookie@0.18.4",
       "name": "cookie",
-      "version": "0.18.2",
+      "version": "0.18.4",
       "ecosystem": "cargo",
       "repository": "https://github.com/SergioBenitez/cookie-rs",
       "source": {
-        "url": "https://crates.io/api/v1/crates/cookie/0.18.2/download",
-        "integrity": "sha256:1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+        "url": "https://crates.io/api/v1/crates/cookie/0.18.4/download",
+        "integrity": "sha256:6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
       },
       "licenseExpression": "MIT OR Apache-2.0",
       "selectedLicense": "MIT",
@@ -4379,14 +4379,14 @@
       ]
     },
     {
-      "id": "cargo:form_urlencoded@1.2.2",
+      "id": "cargo:form_urlencoded@1.2.3",
       "name": "form_urlencoded",
-      "version": "1.2.2",
+      "version": "1.2.3",
       "ecosystem": "cargo",
       "repository": "https://github.com/servo/rust-url",
       "source": {
-        "url": "https://crates.io/api/v1/crates/form_urlencoded/1.2.2/download",
-        "integrity": "sha256:cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+        "url": "https://crates.io/api/v1/crates/form_urlencoded/1.2.3/download",
+        "integrity": "sha256:afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
       },
       "licenseExpression": "MIT OR Apache-2.0",
       "selectedLicense": "MIT",
@@ -8937,14 +8937,14 @@
       ]
     },
     {
-      "id": "cargo:pin-project-lite@0.2.17",
+      "id": "cargo:pin-project-lite@0.2.19",
       "name": "pin-project-lite",
-      "version": "0.2.17",
+      "version": "0.2.19",
       "ecosystem": "cargo",
       "repository": "https://github.com/taiki-e/pin-project-lite",
       "source": {
-        "url": "https://crates.io/api/v1/crates/pin-project-lite/0.2.17/download",
-        "integrity": "sha256:a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+        "url": "https://crates.io/api/v1/crates/pin-project-lite/0.2.19/download",
+        "integrity": "sha256:f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
       },
       "licenseExpression": "Apache-2.0 OR MIT",
       "selectedLicense": "MIT",
@@ -11352,14 +11352,14 @@
       ]
     },
     {
-      "id": "cargo:serde@1.0.229",
+      "id": "cargo:serde@1.0.230",
       "name": "serde",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "ecosystem": "cargo",
       "repository": "https://github.com/serde-rs/serde",
       "source": {
-        "url": "https://crates.io/api/v1/crates/serde/1.0.229/download",
-        "integrity": "sha256:4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+        "url": "https://crates.io/api/v1/crates/serde/1.0.230/download",
+        "integrity": "sha256:8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
       },
       "licenseExpression": "MIT OR Apache-2.0",
       "selectedLicense": "MIT",
@@ -11387,14 +11387,14 @@
       ]
     },
     {
-      "id": "cargo:serde_core@1.0.229",
+      "id": "cargo:serde_core@1.0.230",
       "name": "serde_core",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "ecosystem": "cargo",
       "repository": "https://github.com/serde-rs/serde",
       "source": {
-        "url": "https://crates.io/api/v1/crates/serde_core/1.0.229/download",
-        "integrity": "sha256:67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+        "url": "https://crates.io/api/v1/crates/serde_core/1.0.230/download",
+        "integrity": "sha256:10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
       },
       "licenseExpression": "MIT OR Apache-2.0",
       "selectedLicense": "MIT",
@@ -11422,14 +11422,14 @@
       ]
     },
     {
-      "id": "cargo:serde_derive@1.0.229",
+      "id": "cargo:serde_derive@1.0.230",
       "name": "serde_derive",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "ecosystem": "cargo",
       "repository": "https://github.com/serde-rs/serde",
       "source": {
-        "url": "https://crates.io/api/v1/crates/serde_derive/1.0.229/download",
-        "integrity": "sha256:e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+        "url": "https://crates.io/api/v1/crates/serde_derive/1.0.230/download",
+        "integrity": "sha256:b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
       },
       "licenseExpression": "MIT OR Apache-2.0",
       "selectedLicense": "MIT",
@@ -11491,14 +11491,14 @@
       ]
     },
     {
-      "id": "cargo:serde_json@1.0.151",
+      "id": "cargo:serde_json@1.0.157",
       "name": "serde_json",
-      "version": "1.0.151",
+      "version": "1.0.157",
       "ecosystem": "cargo",
       "repository": "https://github.com/serde-rs/json",
       "source": {
-        "url": "https://crates.io/api/v1/crates/serde_json/1.0.151/download",
-        "integrity": "sha256:c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+        "url": "https://crates.io/api/v1/crates/serde_json/1.0.157/download",
+        "integrity": "sha256:debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
       },
       "licenseExpression": "MIT OR Apache-2.0",
       "selectedLicense": "MIT",
@@ -14671,14 +14671,14 @@
       ]
     },
     {
-      "id": "cargo:url@2.5.8",
+      "id": "cargo:url@2.5.9",
       "name": "url",
-      "version": "2.5.8",
+      "version": "2.5.9",
       "ecosystem": "cargo",
       "repository": "https://github.com/servo/rust-url",
       "source": {
-        "url": "https://crates.io/api/v1/crates/url/2.5.8/download",
-        "integrity": "sha256:ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+        "url": "https://crates.io/api/v1/crates/url/2.5.9/download",
+        "integrity": "sha256:f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
       },
       "licenseExpression": "MIT OR Apache-2.0",
       "selectedLicense": "MIT",

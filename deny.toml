@@ -7,7 +7,12 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # The AVX-512 backend of 4.1.3 exists only in nightly builds; Oink is built
+    # with the stable toolchain in rust-toolchain.toml. The fix needs 5.1, which
+    # changes the pairing (spake2) and update signature (ed25519-dalek) crates.
+    { id = "RUSTSEC-2026-0620", reason = "not compiled by a stable toolchain; remove with the move to curve25519-dalek 5.1" },
+]
 
 [licenses]
 version = 2

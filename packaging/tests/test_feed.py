@@ -27,7 +27,7 @@ class OpenSSLToolTests(unittest.TestCase):
 
     def test_incompatible_or_failed_version_probe_never_receives_crypto_arguments(self):
         for status, version in [(0, b'LibreSSL 3.3.6'), (0, b'OpenSSL 1.1.1w'),
-                                (0, b'OpenSSL 4.0.0'), (0, b''), (1, b'OpenSSL 3.0.0')]:
+                                (0, b'OpenSSL 5.0.0'), (0, b''), (1, b'OpenSSL 3.0.0')]:
             with self.subTest(status=status, version=version), \
                     patch.object(feed.shutil, 'which', return_value='selected-openssl'), \
                     patch.object(feed.subprocess, 'run', return_value=subprocess.CompletedProcess([], status, version)) as run:

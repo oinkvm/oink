@@ -289,7 +289,7 @@ Full terms: licenses/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d69
 Full terms: licenses/texts/9a3aeb3f63659c4c6302d315e1d98784d1e8559858a47ff9562e091bb922d28d.txt
 Full terms: licenses/texts/a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499.txt
 
-cookie 0.18.2 (MIT)
+cookie 0.18.4 (MIT)
 Copyright (c) 2014 Alex Crichton
 Copyright (c) 2017 Sergio Benitez
 Copyright 2014 Alex Chricton
@@ -602,7 +602,7 @@ Copyright (c) 2017 The foreign-types Developers
 Full terms: licenses/texts/333ea3aaa3cadb819f4acd9f9153f9feee060a995ca8710f32bc5bd9a4b91734.txt
 Full terms: licenses/texts/c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08.txt
 
-form_urlencoded 1.2.2 (MIT)
+form_urlencoded 1.2.3 (MIT)
 Copyright (c) 2013-2016 The rust-url developers
 Full terms: licenses/texts/20c7855c364d57ea4c97889a5e8d98470a9952dade37bd9248b9a54431670e5e.txt
 Full terms: licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt
@@ -1242,7 +1242,7 @@ pico-args 0.5.0 (MIT)
 Copyright (c) 2019 Yevhenii Reizner
 Full terms: licenses/texts/f71452d91682fdae0ca948b18cfed53a953d1237740dd80371c76a5c1c7bbe91.txt
 
-pin-project-lite 0.2.17 (MIT)
+pin-project-lite 0.2.19 (MIT)
 Full terms: licenses/texts/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt
 Full terms: licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt
 
@@ -1610,15 +1610,15 @@ serde-untagged 0.1.9 (MIT)
 Full terms: licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt
 Full terms: licenses/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt
 
-serde 1.0.229 (MIT)
+serde 1.0.230 (MIT)
 Full terms: licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt
 Full terms: licenses/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt
 
-serde_core 1.0.229 (MIT)
+serde_core 1.0.230 (MIT)
 Full terms: licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt
 Full terms: licenses/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt
 
-serde_derive 1.0.229 (MIT)
+serde_derive 1.0.230 (MIT)
 Full terms: licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt
 Full terms: licenses/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt
 
@@ -1626,7 +1626,7 @@ serde_derive_internals 0.29.1 (MIT)
 Full terms: licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt
 Full terms: licenses/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt
 
-serde_json 1.0.151 (MIT)
+serde_json 1.0.157 (MIT)
 Full terms: licenses/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt
 Full terms: licenses/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt
 
@@ -2058,7 +2058,7 @@ untrusted 0.9.0 (ISC)
 // Copyright 2015-2016 Brian Smith.
 Full terms: licenses/texts/7abd9b6960dcf7d4d0a48606a5b71bfe37d472db68d70637f3a58a56785f1621.txt
 
-url 2.5.8 (MIT)
+url 2.5.9 (MIT)
 Copyright (c) 2013-2025 The rust-url developers
 Full terms: licenses/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt
 Full terms: licenses/texts/b38f11f6096706e6de553dabe2a7ed142d59b6fa8c97e290c67496154745cdd5.txt
